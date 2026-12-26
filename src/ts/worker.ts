@@ -33,6 +33,7 @@ import {
   MAX_CONCURRENT_FONT_FETCHES,
   createFontAcquisition
 } from './font-acquisition'
+import { createStartupPrefetchPlan, type StartupFallbackFontInput, type StartupPrefetchPlan } from './startup-prefetch'
 
 import type {
   ASSEvent,
@@ -139,6 +140,8 @@ const requestedFontFamilies = new Set<string>()
 const requestedLocalFonts = new Set<string>()
 const missingLocalFonts = new Set<string>()
 let nativeFetch: typeof fetch | undefined
+let activeStartupPrefetch: StartupPrefetchPlan | null = null
+const workerLifecycleAbort = new AbortController()
 const LOCAL_FONT_WAIT_MS = 5_000
 const FONT_WAIT_TIMEOUT_MS = 30_000
 let fontWaiters: Array<() => void> = []
@@ -1621,7 +1624,7 @@ self.addFont = async ({ font, requestId }: { font: string | Uint8Array; requestI
     })
   }
   try {
-    respond(typeof font === 'string' ? await readBoundedFontUrl(font) : font)
+    respond(typeof font === 'string' ? await readBoundedFontUrl(font, workerLifecycleAbort.signal) : font)
   } catch (cause) {
     const error = cause instanceof Error ? cause.message : 'The font could not be read'
     postMessage({ target: 'addFont', requestId, success: false, error })
@@ -2104,7 +2107,11 @@ const loadSubtitleUrl = async (
       if (!isCurrent()) return
       seenBytes = Math.max(seenBytes, info.offset + chunk.byteLength)
       const { completeText, newComplete } = decoder.push(chunk)
-      if (akariSubHandle) scanAssFonts(newComplete)
+      // Defer font scanning and partial_ready until WASM/libass is ready so
+      // startup prefetch matches main's event ordering and never emits
+      // partial_ready if WASM loading fails.
+      if (!akariSubHandle) return
+      scanAssFonts(newComplete)
       const moreComing = info.total != null && seenBytes < info.total
       if (!moreComing || emittedPartialReady) return
       if (!announcePartial) return
@@ -3284,31 +3291,8 @@ self.init = async (data: any): Promise<void> => {
     }
   }
 
-  type SettledResult<T> = { ok: true; value: T } | { ok: false; error: unknown }
-  const settlePromise = <T>(promise: Promise<T>): Promise<SettledResult<T>> =>
-    promise.then(
-      (value) => ({ ok: true as const, value }),
-      (error) => ({ ok: false as const, error })
-    )
-
-  const startupFontFetches = new Map<string, Promise<SettledResult<Uint8Array>>>()
-  const prefetchStartupFont = (url: string): Promise<SettledResult<Uint8Array>> => {
-    let existing = startupFontFetches.get(url)
-    if (!existing) {
-      existing = settlePromise(readBoundedFontUrl(url))
-      startupFontFetches.set(url, existing)
-    }
-    return existing
-  }
-
-  // Stage A (concurrent): Kick off fallback font URL downloads immediately.
-  interface PrefetchedFallbackFont {
-    fontKey: string
-    identity: string
-    src: string | Uint8Array
-    fetchPromise?: Promise<SettledResult<Uint8Array>>
-  }
-  const prefetchedFallbackFonts: PrefetchedFallbackFont[] = []
+  activeStartupPrefetch?.abort()
+  const fallbackFontInputs: StartupFallbackFontInput[] = []
   for (const font of fallbackFonts) {
     const fontLower = font.trim().toLowerCase()
     const fontKey = fontLower.startsWith('@') ? fontLower.substring(1) : fontLower
@@ -3324,31 +3308,31 @@ self.init = async (data: any): Promise<void> => {
         }))
     for (const match of matches) {
       if (loadedFontSubsets.has(match.identity)) continue
-      const src = match.subset.src
-      prefetchedFallbackFonts.push({
+      fallbackFontInputs.push({
         fontKey,
         identity: match.identity,
-        src,
-        fetchPromise: typeof src === 'string' ? prefetchStartupFont(src) : undefined
+        src: match.subset.src
       })
     }
   }
 
-  // Stage B (concurrent): Kick off initial subtitle URL download immediately.
-  const prefetchedSubUrl: Promise<SettledResult<{ content: string; emittedPartialReady: boolean }>> | null =
-    !data.encryptedSubContent && !data.subContent && typeof data.subUrl === 'string' && data.subUrl
-      ? settlePromise(trackLifecycle.initialUrl(data.subUrl))
-      : null
-
-  // Stage C (concurrent): Kick off attached font URL downloads immediately.
-  interface PrefetchedAttachedFont {
-    font: string | Uint8Array
-    fetchPromise?: Promise<SettledResult<Uint8Array>>
-  }
-  const prefetchedAttachedFonts: PrefetchedAttachedFont[] = (data.fonts || []).map((font: string | Uint8Array) => ({
-    font,
-    fetchPromise: typeof font === 'string' ? prefetchStartupFont(font) : undefined
-  }))
+  const startupPrefetch = createStartupPrefetchPlan({
+    fallbackFonts: fallbackFontInputs,
+    attachedFonts: data.fonts || [],
+    subUrl: typeof data.subUrl === 'string' ? data.subUrl : null,
+    hasInlineSubContent: Boolean(data.subContent),
+    hasEncryptedSubContent: Boolean(data.encryptedSubContent),
+    fetchFont: readBoundedFontUrl,
+    fetchSubtitleUrl: (url) => trackLifecycle.initialUrl(url),
+    abortSubtitleUrl: () => {
+      try {
+        trackLifecycle.invalidate()
+      } catch {
+        // TrackLifecycle may already be destroyed.
+      }
+    }
+  })
+  activeStartupPrefetch = startupPrefetch
 
   const restoreFetch = (): void => {
     self.fetch = _fetch
@@ -3357,8 +3341,11 @@ self.init = async (data: any): Promise<void> => {
   const loadWasm = async (wasmUrl: string, glueUrl?: string): Promise<AkariSubModule> => {
     const jsGlueUrl = glueUrl || glueUrlFromWasmUrl(wasmUrl)
     const streamingSupported = !!(WebAssembly as any).instantiateStreaming
-    // Fetch the WASM binary concurrently with the JS glue module import.
-    const prefetchedWasm: Promise<Response> | null = streamingSupported ? _fetch(wasmUrl) : null
+    // Fetch the WASM binary concurrently with the JS glue module import,
+    // bound to startupPrefetch.signal so destroy() aborts it cleanly.
+    const prefetchedWasm: Promise<Response> | null = streamingSupported
+      ? _fetch(wasmUrl, { signal: startupPrefetch.signal })
+      : null
     prefetchedWasm?.catch(() => {})
     let wasmConsumed = false
 
@@ -3415,6 +3402,7 @@ self.init = async (data: any): Promise<void> => {
   }
 
   const onWasmLoaded = async (Module: AkariSubModule): Promise<void> => {
+    if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) return
     _Module = Module // Store module reference for FS access
 
     akariSubApi = {
@@ -3567,11 +3555,12 @@ self.init = async (data: any): Promise<void> => {
     const loadFallbackFontsAsync = async (): Promise<void> => {
       const fontPromises: Promise<void>[] = []
 
-      for (const item of prefetchedFallbackFonts) {
+      for (const item of startupPrefetch.fallbackFonts) {
         if (loadedFontSubsets.has(item.identity)) continue
         if (typeof item.src === 'string' && item.fetchPromise) {
           const srcUrl = item.src
           const promise = item.fetchPromise.then((result) => {
+            if (startupPrefetch.signal.aborted) return
             if (!result.ok) {
               console.error('Failed to load fallback font:', item.fontKey, result.error)
               return
@@ -3629,6 +3618,7 @@ self.init = async (data: any): Promise<void> => {
     // Admission requires a live libass handle. Admit prefetched fallback bytes only
     // after creation so rejected files are never retained in MEMFS or fontMap_.
     await loadFallbackFontsAsync()
+    if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) return
 
     if (fallbackFonts.length > 0) {
       withCString(fallbackFonts.join(','), (fontsPtr) => {
@@ -3647,12 +3637,17 @@ self.init = async (data: any): Promise<void> => {
     } else {
       protectedTrackContent = false
       if (subContent) assertSubtitleBudget(subContent, maxSubtitleBytes)
-      if (!subContent && prefetchedSubUrl) {
-        const subResult = await prefetchedSubUrl
+      if (!subContent && startupPrefetch.subUrl) {
+        const subResult = await startupPrefetch.subUrl
+        if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) return
         if (!subResult.ok) throw subResult.error
         subContent = subResult.value.content
         emittedPartialReady = subResult.value.emittedPartialReady
       }
+    }
+    if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) {
+      decryptedSubContent?.fill(0)
+      return
     }
 
     const isLargeSubtitle =
@@ -3676,10 +3671,11 @@ self.init = async (data: any): Promise<void> => {
     let hasAttachedFonts = false
     const attachedFontPromises: Promise<void>[] = []
 
-    for (const item of prefetchedAttachedFonts) {
+    for (const item of startupPrefetch.attachedFonts) {
       if (typeof item.font === 'string' && item.fetchPromise) {
         const fontUrl = item.font
         const promise = item.fetchPromise.then((result) => {
+          if (startupPrefetch.signal.aborted) return
           if (!result.ok) {
             console.error('Failed to load attached font:', fontUrl, result.error)
             return
@@ -3719,6 +3715,11 @@ self.init = async (data: any): Promise<void> => {
       if (!attachedTimedOut && debug) {
         console.log('[AkariSub] Attached font loading complete')
       }
+    }
+
+    if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) {
+      decryptedSubContent?.fill(0)
+      return
     }
 
     if (hasAttachedFonts) {
@@ -3781,6 +3782,12 @@ self.init = async (data: any): Promise<void> => {
     // painted by the final compositor.
     if (rawAssGpuAttach) await rawAssGpuAttach
 
+    if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) {
+      decryptedSubContent?.fill(0)
+      return
+    }
+    if (activeStartupPrefetch === startupPrefetch) activeStartupPrefetch = null
+
     markNextRenderForced()
 
     postMessage({ target: 'ready' })
@@ -3792,13 +3799,16 @@ self.init = async (data: any): Promise<void> => {
 
   loadWasm(data.wasmUrl, data.glueUrl)
     .catch((e) => {
-      if (!fallbackWasmUrl) throw e
+      if (!fallbackWasmUrl || startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) throw e
       console.warn('[AkariSub] Threaded WASM failed, falling back to single-thread:', e)
       wasmThreads = false
       return loadWasm(fallbackWasmUrl, fallbackGlueUrl)
     })
     .then(onWasmLoaded)
     .catch((e) => {
+      startupPrefetch.abort()
+      if (activeStartupPrefetch === startupPrefetch) activeStartupPrefetch = null
+      if (workerLifecycleAbort.signal.aborted) return
       console.error('[AkariSub] WASM loading failed:', e)
       postMessage({ target: 'error', error: 'WASM loading failed: ' + (e && e.message ? e.message : String(e)) })
     })
@@ -4165,6 +4175,9 @@ self.rawAssDebug = async ({
 }
 
 self.destroy = (): void => {
+  workerLifecycleAbort.abort()
+  activeStartupPrefetch?.abort()
+  activeStartupPrefetch = null
   stopWarmup()
   trackLifecycle.destroy()
   resetCueState(lastCurrentTime)

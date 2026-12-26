@@ -226,20 +226,22 @@ describe('fetchBoundedAsset (default streaming GET)', () => {
     expect(calls).toBe(1)
   })
 
-  test('does not retry HTTP error status codes or caller onChunk errors', async () => {
-    let httpCalls = 0
-    await expect(
-      fetchBoundedAsset('https://cdn.example/missing.ass', {
-        maxBytes: 1024,
-        timeoutMs: 1000,
-        label: 'Subtitle',
-        fetchImpl: (async () => {
-          httpCalls++
-          return new Response(null, { status: 404 })
-        }) as typeof fetch
-      })
-    ).rejects.toThrow('Subtitle request failed with HTTP 404')
-    expect(httpCalls).toBe(1)
+  test('does not retry HTTP 403/404/500/304 error status codes or caller onChunk errors', async () => {
+    for (const status of [304, 403, 404, 500]) {
+      let httpCalls = 0
+      await expect(
+        fetchBoundedAsset(`https://cdn.example/status-${status}.ass`, {
+          maxBytes: 1024,
+          timeoutMs: 1000,
+          label: 'Subtitle',
+          fetchImpl: (async () => {
+            httpCalls++
+            return new Response(null, { status })
+          }) as typeof fetch
+        })
+      ).rejects.toThrow(`Subtitle request failed with HTTP ${status}`)
+      expect(httpCalls).toBe(1)
+    }
 
     let cbCalls = 0
     await expect(
@@ -259,6 +261,127 @@ describe('fetchBoundedAsset (default streaming GET)', () => {
       })
     ).rejects.toThrow('decoder exploded')
     expect(cbCalls).toBe(1)
+  })
+
+  test('handles 204 No Content and zero-byte 200 responses cleanly without retrying', async () => {
+    let calls204 = 0
+    const chunks204: Uint8Array[] = []
+    const res204 = await fetchBoundedAsset('https://cdn.example/empty-204', {
+      maxBytes: 1024,
+      timeoutMs: 1000,
+      fetchImpl: (async () => {
+        calls204++
+        return new Response(null, { status: 204 })
+      }) as typeof fetch,
+      onChunk: (c) => {
+        chunks204.push(c)
+      }
+    })
+    expect(calls204).toBe(1)
+    expect(res204.byteLength).toBe(0)
+    expect(chunks204.length).toBe(0)
+
+    let callsZero = 0
+    const chunksZero: Uint8Array[] = []
+    const resZero = await fetchBoundedAsset('https://cdn.example/empty-200', {
+      maxBytes: 1024,
+      timeoutMs: 1000,
+      fetchImpl: (async () => {
+        callsZero++
+        return new Response(new Uint8Array(0), { status: 200, headers: { 'content-length': '0' } })
+      }) as typeof fetch,
+      onChunk: (c) => {
+        chunksZero.push(c)
+      }
+    })
+    expect(callsZero).toBe(1)
+    expect(resZero.byteLength).toBe(0)
+    expect(chunksZero.length).toBe(0)
+  })
+
+  test('aborts before calling fetch when AbortSignal is already aborted (0 network requests)', async () => {
+    let calls = 0
+    const controller = new AbortController()
+    controller.abort()
+
+    await expect(
+      fetchBoundedAsset('https://cdn.example/sub.ass', {
+        maxBytes: 1024,
+        timeoutMs: 1000,
+        signal: controller.signal,
+        fetchImpl: (async () => {
+          calls++
+          return new Response(bytesOf(8), { status: 200 })
+        }) as typeof fetch
+      })
+    ).rejects.toMatchObject({ name: 'AbortError' })
+    expect(calls).toBe(0)
+  })
+
+  test('cancels compressed streaming 200 immediately when expanded bytes exceed maxBytes without buffering or retrying', async () => {
+    for (const encoding of ['gzip', 'br', 'deflate']) {
+      let calls = 0
+      let cancelled = false
+      let pulled = 0
+      const emittedChunks: Uint8Array[] = []
+
+      await expect(
+        fetchBoundedAsset(`https://cdn.example/sub.${encoding}`, {
+          maxBytes: 100,
+          timeoutMs: 1000,
+          label: 'Subtitle',
+          fetchImpl: (async () => {
+            calls++
+            const stream = new ReadableStream<Uint8Array>({
+              pull(controller) {
+                pulled++
+                controller.enqueue(bytesOf(60))
+              },
+              cancel() {
+                cancelled = true
+              }
+            })
+            return new Response(stream, {
+              status: 200,
+              headers: {
+                'content-encoding': encoding,
+                // Compressed wire Content-Length is small (< maxBytes), but expanded stream exceeds maxBytes
+                'content-length': '20'
+              }
+            })
+          }) as typeof fetch,
+          onChunk: (chunk) => {
+            emittedChunks.push(chunk)
+          }
+        })
+      ).rejects.toThrow('Subtitle files are limited to 32 MiB')
+
+      expect(calls).toBe(1)
+      expect(cancelled).toBe(true)
+      expect(pulled).toBeLessThanOrEqual(3)
+      expect(concatBytes(emittedChunks).byteLength).toBe(60)
+    }
+  })
+
+  test('fetches data: and blob: URLs cleanly in a single GET without Range headers', async () => {
+    const payload = encoder.encode('[Script Info]\nTitle: inline\n')
+    const dataUrl = `data:text/plain;base64,${Buffer.from(payload).toString('base64')}`
+    const fromData = await fetchBoundedAsset(dataUrl, {
+      maxBytes: 1024,
+      timeoutMs: 1000
+    })
+    expect(fromData).toEqual(payload)
+
+    const blobUrl = URL.createObjectURL(new Blob([payload], { type: 'text/plain' }))
+    try {
+      const fromBlob = await fetchBoundedAsset(blobUrl, {
+        maxBytes: 1024,
+        timeoutMs: 1000
+      })
+      expect(fromBlob).toEqual(payload)
+    } finally {
+      URL.revokeObjectURL(blobUrl)
+    }
   })
 
   test('times out a hanging request without retrying', async () => {
@@ -487,12 +610,12 @@ describe('fetchBoundedAsset (dropped-connection recovery)', () => {
           if (getCount === 1) {
             return new Response(streamFromChunks([file.subarray(0, 200)], new TypeError('drop')), {
               status: 200,
-              headers: { 'content-length': '600', 'accept-ranges': 'bytes' }
+              headers: { 'content-length': '600', 'accept-ranges': 'bytes', etag: '"v1"' }
             })
           }
           return new Response(streamFromChunks([file]), {
             status: 200,
-            headers: { 'content-length': '600' }
+            headers: { 'content-length': '600', etag: '"v1"' }
           })
         }
         // Misbehaving server returns wrong start offset 150 instead of 200
@@ -500,7 +623,8 @@ describe('fetchBoundedAsset (dropped-connection recovery)', () => {
           status: 206,
           headers: {
             'content-length': '450',
-            'content-range': 'bytes 150-599/600'
+            'content-range': 'bytes 150-599/600',
+            etag: '"v1"'
           }
         })
       }) as typeof fetch
@@ -508,6 +632,156 @@ describe('fetchBoundedAsset (dropped-connection recovery)', () => {
 
     expect(requests).toEqual(['GET', 'bytes=200-', 'GET'])
     expect(bytes).toEqual(file)
+  })
+
+  test('rejects weak ETag (W/...) for Range byte-splicing and falls back to clean GET retry', async () => {
+    const file = patternedBytes(600, 12)
+    const requests: string[] = []
+    const emitted: Uint8Array[] = []
+    let attempt = 0
+
+    const bytes = await fetchBoundedAsset('https://cdn.example/weak.ass', {
+      maxBytes: 4096,
+      timeoutMs: 1000,
+      fetchImpl: (async (_input, init) => {
+        requests.push(new Headers(init?.headers).get('range') || 'GET')
+        attempt++
+        if (attempt === 1) {
+          return new Response(streamFromChunks([file.subarray(0, 250)], new TypeError('drop')), {
+            status: 200,
+            headers: {
+              'content-length': '600',
+              'accept-ranges': 'bytes',
+              etag: 'W/"weak-v1"',
+              'last-modified': 'Wed, 21 Oct 2025 07:28:00 GMT'
+            }
+          })
+        }
+        return new Response(streamFromChunks([file.subarray(0, 300), file.subarray(300)]), {
+          status: 200,
+          headers: { 'content-length': '600', 'accept-ranges': 'bytes', etag: 'W/"weak-v1"' }
+        })
+      }) as typeof fetch,
+      onChunk: (chunk) => {
+        emitted.push(chunk)
+      }
+    })
+
+    expect(requests).toEqual(['GET', 'GET'])
+    expect(bytes).toEqual(file)
+    expect(concatBytes(emitted)).toEqual(file)
+  })
+
+  test('does not byte-splice unvalidated dynamic responses lacking both ETag and Last-Modified', async () => {
+    const file = patternedBytes(600, 15)
+    const requests: string[] = []
+    const emitted: Uint8Array[] = []
+    let attempt = 0
+
+    const bytes = await fetchBoundedAsset('https://cdn.example/dynamic.ass', {
+      maxBytes: 4096,
+      timeoutMs: 1000,
+      fetchImpl: (async (_input, init) => {
+        requests.push(new Headers(init?.headers).get('range') || 'GET')
+        attempt++
+        if (attempt === 1) {
+          return new Response(streamFromChunks([file.subarray(0, 200)], new TypeError('drop')), {
+            status: 200,
+            headers: {
+              'content-length': '600',
+              'accept-ranges': 'bytes'
+              // Neither ETag nor Last-Modified present
+            }
+          })
+        }
+        return new Response(streamFromChunks([file]), {
+          status: 200,
+          headers: { 'content-length': '600', 'accept-ranges': 'bytes' }
+        })
+      }) as typeof fetch,
+      onChunk: (chunk) => {
+        emitted.push(chunk)
+      }
+    })
+
+    expect(requests).toEqual(['GET', 'GET'])
+    expect(bytes).toEqual(file)
+    expect(concatBytes(emitted)).toEqual(file)
+  })
+
+  test('cleanly retries compressed gzip stream on mid-stream drop without duplicating onChunk bytes', async () => {
+    const file = patternedBytes(700, 21)
+    const requests: string[] = []
+    const emitted: Uint8Array[] = []
+    const offsets: number[] = []
+    let attempt = 0
+
+    const bytes = await fetchBoundedAsset('https://cdn.example/sub.ass', {
+      maxBytes: 4096,
+      timeoutMs: 1000,
+      fetchImpl: (async (_input, init) => {
+        requests.push(new Headers(init?.headers).get('range') || 'GET')
+        attempt++
+        if (attempt === 1) {
+          return new Response(streamFromChunks([file.subarray(0, 300)], new TypeError('gzip drop')), {
+            status: 200,
+            headers: {
+              'content-encoding': 'gzip',
+              'accept-ranges': 'bytes',
+              etag: '"gz-v1"'
+            }
+          })
+        }
+        return new Response(streamFromChunks([file.subarray(0, 200), file.subarray(200, 450), file.subarray(450)]), {
+          status: 200,
+          headers: {
+            'content-encoding': 'gzip',
+            'accept-ranges': 'bytes',
+            etag: '"gz-v1"'
+          }
+        })
+      }) as typeof fetch,
+      onChunk: (chunk, info) => {
+        emitted.push(chunk)
+        offsets.push(info.offset)
+      }
+    })
+
+    expect(requests).toEqual(['GET', 'GET'])
+    expect(bytes).toEqual(file)
+    expect(concatBytes(emitted)).toEqual(file)
+    expect(offsets).toEqual([0, 300, 450])
+  })
+
+  test('times out cleanly when timeout fires during a mid-stream Range resume attempt', async () => {
+    const file = patternedBytes(800, 6)
+    const requests: string[] = []
+
+    await expect(
+      fetchBoundedAsset('https://cdn.example/font.woff2', {
+        maxBytes: 4096,
+        timeoutMs: 40,
+        label: 'Font',
+        fetchImpl: (async (_input, init) => {
+          const range = new Headers(init?.headers).get('range')
+          requests.push(range || 'GET')
+          if (!range) {
+            return new Response(streamFromChunks([file.subarray(0, 300)], new TypeError('drop')), {
+              status: 200,
+              headers: { 'content-length': '800', 'accept-ranges': 'bytes', etag: '"f1"' }
+            })
+          }
+          // Hang during resume until timeout aborts the signal
+          return new Promise((_, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('The operation was aborted.', 'AbortError'))
+            })
+          })
+        }) as typeof fetch
+      })
+    ).rejects.toThrow('Font request timed out')
+
+    expect(requests).toEqual(['GET', 'bytes=300-'])
   })
 
   test('performs one clean retry without duplicating onChunk bytes when server lacks Range support', async () => {

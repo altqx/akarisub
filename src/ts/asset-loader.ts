@@ -349,6 +349,10 @@ export const collectAssFontNames = (fragment: string): string[] => {
 }
 
 export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetOptions): Promise<Uint8Array> => {
+  if (options.signal?.aborted) {
+    throw new DOMException('The operation was aborted.', 'AbortError')
+  }
+
   const label = options.label || 'Asset'
   const rangeChunkBytes = options.rangeChunkBytes ?? RANGE_CHUNK_BYTES
   const rangeConcurrency = options.rangeConcurrency ?? RANGE_CONCURRENCY
@@ -556,7 +560,12 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
       const hasWeakEtag = Boolean(rawEtag && /^W\//i.test(rawEtag))
       const initialEtag = hasWeakEtag ? null : rawEtag
       const initialLastModified = response.headers.get('last-modified')?.trim() || null
-      const canRangeResumeBase = identityEncoding && acceptsByteRanges(response) && !hasWeakEtag
+      // Per RFC 9110 §13.1.5 / §14.2, safe byte-range splicing requires:
+      // 1) uncompressed identity transfer, 2) explicit Accept-Ranges: bytes,
+      // 3) no weak ETag (W/"..."), and 4) at least one validator (strong ETag or Last-Modified).
+      // Dynamic/unversioned endpoints without validators fall back to clean full-GET retry instead of splicing.
+      const hasValidator = initialEtag !== null || initialLastModified !== null
+      const canRangeResumeBase = identityEncoding && acceptsByteRanges(response) && !hasWeakEtag && hasValidator
 
       const pieces: Uint8Array[] = []
       let bytesRead = 0
@@ -643,8 +652,9 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
             }
 
             const resumedEtag = resumed.headers.get('etag')?.trim() || null
+            const resumedHasWeakEtag = Boolean(resumedEtag && /^W\//i.test(resumedEtag))
             const resumedLastModified = resumed.headers.get('last-modified')?.trim() || null
-            const etagMatches = initialEtag === null || resumedEtag === initialEtag
+            const etagMatches = !resumedHasWeakEtag && (initialEtag === null || resumedEtag === initialEtag)
             const lastModMatches = initialLastModified === null || resumedLastModified === initialLastModified
             const totalMatches =
               resumeTotal === null || parsedRange?.total == null || parsedRange.total === resumeTotal

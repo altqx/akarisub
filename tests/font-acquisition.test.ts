@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import AkariSub from '../src/ts/akarisub'
+import { fetchBoundedAsset } from '../src/ts/asset-loader'
 import { MAX_CONCURRENT_FONT_FETCHES, createFontAcquisition } from '../src/ts/font-acquisition'
+import { createStartupPrefetchPlan } from '../src/ts/startup-prefetch'
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
@@ -143,6 +145,187 @@ describe('createFontAcquisition', () => {
     expect(second).toBe(false)
     expect(acq.runtimeBytes).toBe(80)
     expect(errors.length).toBe(1)
+  })
+
+  test('never caches failed font URL fetches so a retry after transient offline error succeeds', async () => {
+    let attempts = 0
+    const acq = createFontAcquisition({
+      fetchFont: async () => {
+        attempts++
+        if (attempts === 1) throw new TypeError('offline')
+        return new Uint8Array(64)
+      },
+      admitFont: () => true,
+      onError: () => {}
+    })
+
+    const first = await new Promise<boolean>((r) => acq.fetch('https://cdn.example/flaky.woff2', true, r))
+    expect(first).toBe(false)
+    expect(acq.hasLoadedUrl('https://cdn.example/flaky.woff2')).toBe(false)
+
+    // Subsequent retry (or track switch) re-fetches and succeeds
+    const second = await new Promise<boolean>((r) => acq.fetch('https://cdn.example/flaky.woff2', true, r))
+    expect(second).toBe(true)
+    expect(attempts).toBe(2)
+    expect(acq.hasLoadedUrl('https://cdn.example/flaky.woff2')).toBe(true)
+
+    // Rejected admission must also not be cached as loaded
+    let rejectAttempts = 0
+    const acq2 = createFontAcquisition({
+      fetchFont: async () => {
+        rejectAttempts++
+        return new Uint8Array(32)
+      },
+      admitFont: () => rejectAttempts > 1,
+      onError: () => {}
+    })
+    const bad = await new Promise<boolean>((r) => acq2.fetch('https://cdn.example/bad.woff2', true, r))
+    expect(bad).toBe(false)
+    expect(acq2.hasLoadedUrl('https://cdn.example/bad.woff2')).toBe(false)
+    const recovered = await new Promise<boolean>((r) => acq2.fetch('https://cdn.example/bad.woff2', true, r))
+    expect(recovered).toBe(true)
+    expect(rejectAttempts).toBe(2)
+  })
+
+  test('supports data: and blob: font URLs cleanly with deduplication', async () => {
+    const fontBytes = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7])
+    const dataUrl = `data:font/woff2;base64,${Buffer.from(fontBytes).toString('base64')}`
+    const blobUrl = URL.createObjectURL(new Blob([fontBytes], { type: 'font/woff2' }))
+    const admitted: Uint8Array[] = []
+    let fetchCount = 0
+
+    try {
+      const acq = createFontAcquisition({
+        fetchFont: async (url, signal) => {
+          fetchCount++
+          return fetchBoundedAsset(url, { maxBytes: 1024, timeoutMs: 1000, signal })
+        },
+        admitFont: (bytes) => {
+          admitted.push(bytes)
+          return true
+        }
+      })
+
+      const [d1, d2, b1, b2] = await Promise.all([
+        new Promise<boolean>((r) => acq.fetch(dataUrl, true, r)),
+        new Promise<boolean>((r) => acq.fetch(dataUrl, true, r)),
+        new Promise<boolean>((r) => acq.fetch(blobUrl, true, r)),
+        new Promise<boolean>((r) => acq.fetch(blobUrl, true, r))
+      ])
+
+      expect([d1, d2, b1, b2]).toEqual([true, true, true, true])
+      expect(fetchCount).toBe(2)
+      expect(admitted).toEqual([fontBytes, fontBytes])
+    } finally {
+      URL.revokeObjectURL(blobUrl)
+    }
+  })
+})
+
+describe('createStartupPrefetchPlan', () => {
+  test('aborts all in-flight fallbackFonts, attachedFonts, and subUrl immediately on WASM failure or destroy', async () => {
+    const fontSignals: AbortSignal[] = []
+    let subAborted = false
+    const subController = new AbortController()
+
+    const plan = createStartupPrefetchPlan({
+      fallbackFonts: [{ fontKey: 'liberation sans', identity: 'liberation sans#0', src: 'https://cdn.example/fb.woff2' }],
+      attachedFonts: ['https://cdn.example/attached.woff2', 'https://cdn.example/fb.woff2'],
+      subUrl: 'https://cdn.example/ep1.ass',
+      hasInlineSubContent: false,
+      hasEncryptedSubContent: false,
+      fetchFont: (_url, signal) => {
+        fontSignals.push(signal)
+        return new Promise<Uint8Array>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+        })
+      },
+      fetchSubtitleUrl: () =>
+        new Promise((_resolve, reject) => {
+          subController.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+        }),
+      abortSubtitleUrl: () => {
+        subAborted = true
+        subController.abort()
+      }
+    })
+
+    // Shared URL between fallbackFonts and attachedFonts is deduplicated (2 unique font URLs)
+    expect(fontSignals.length).toBe(2)
+    expect(plan.subUrl).not.toBeNull()
+    expect(plan.signal.aborted).toBe(false)
+
+    // Simulate loadWasm() failure or mid-init destroy()
+    plan.abort()
+
+    expect(plan.signal.aborted).toBe(true)
+    expect(fontSignals.every((s) => s.aborted)).toBe(true)
+    expect(subAborted).toBe(true)
+
+    // All prefetched promises settle cleanly without unhandled rejections
+    const [fbRes, attRes, subRes] = await Promise.all([
+      plan.fallbackFonts[0].fetchPromise!,
+      plan.attachedFonts[0].fetchPromise!,
+      plan.subUrl!
+    ])
+    expect(fbRes.ok).toBe(false)
+    expect(attRes.ok).toBe(false)
+    expect(subRes.ok).toBe(false)
+  })
+
+  test('starts zero subtitle fetches when subContent or encryptedSubContent is provided', () => {
+    let subFetches = 0
+
+    const inlinePlan = createStartupPrefetchPlan({
+      fallbackFonts: [],
+      attachedFonts: [],
+      subUrl: 'https://cdn.example/ignored.ass',
+      hasInlineSubContent: true,
+      hasEncryptedSubContent: false,
+      fetchFont: async () => new Uint8Array(0),
+      fetchSubtitleUrl: async () => {
+        subFetches++
+        return { content: '', emittedPartialReady: false }
+      }
+    })
+    expect(inlinePlan.subUrl).toBeNull()
+
+    const encryptedPlan = createStartupPrefetchPlan({
+      fallbackFonts: [],
+      attachedFonts: [],
+      subUrl: 'https://cdn.example/ignored.ass',
+      hasInlineSubContent: false,
+      hasEncryptedSubContent: true,
+      fetchFont: async () => new Uint8Array(0),
+      fetchSubtitleUrl: async () => {
+        subFetches++
+        return { content: '', emittedPartialReady: false }
+      }
+    })
+    expect(encryptedPlan.subUrl).toBeNull()
+    expect(subFetches).toBe(0)
+  })
+
+  test('propagates subUrl 404 or timeout errors cleanly without unhandled rejections', async () => {
+    const plan = createStartupPrefetchPlan({
+      fallbackFonts: [],
+      attachedFonts: [],
+      subUrl: 'https://cdn.example/missing.ass',
+      hasInlineSubContent: false,
+      hasEncryptedSubContent: false,
+      fetchFont: async () => new Uint8Array(0),
+      fetchSubtitleUrl: async () => {
+        throw new Error('Subtitle request failed with HTTP 404')
+      }
+    })
+
+    // Allow microtasks to run before awaiting (verifies no unhandled rejection while WASM is loading)
+    await sleep(5)
+    const result = await plan.subUrl!
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect((result.error as Error).message).toBe('Subtitle request failed with HTTP 404')
+    }
   })
 })
 
