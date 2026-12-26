@@ -394,23 +394,31 @@ export function subtitleImageDataSettings(): ImageDataSettings | undefined {
 
 /** Create sRGB-tagged ImageData so WCG canvases convert from authored ASS RGB. */
 export function imageDataCompatiblePixels(
-  data: Uint8ClampedArray
+  data: Uint8ClampedArray,
+  scratch?: Uint8ClampedArray<ArrayBuffer>
 ): Uint8ClampedArray<ArrayBuffer> {
   // The threaded WASM heap is SharedArrayBuffer-backed, but the ImageData
   // constructor requires an owned ArrayBuffer. Copy only that path; regular
   // decoded planes retain their existing zero-copy behavior.
-  return typeof SharedArrayBuffer !== 'undefined' && data.buffer instanceof SharedArrayBuffer
-    ? data.slice()
-    : data as Uint8ClampedArray<ArrayBuffer>
+  if (typeof SharedArrayBuffer !== 'undefined' && data.buffer instanceof SharedArrayBuffer) {
+    if (scratch && scratch.buffer instanceof ArrayBuffer && scratch.byteLength >= data.byteLength) {
+      const target = scratch.byteLength === data.byteLength ? scratch : scratch.subarray(0, data.byteLength)
+      target.set(data)
+      return target
+    }
+    return data.slice()
+  }
+  return data as Uint8ClampedArray<ArrayBuffer>
 }
 
 export function createSubtitleImageData(
   data: Uint8ClampedArray,
   width: number,
-  height: number
+  height: number,
+  scratch?: Uint8ClampedArray<ArrayBuffer>
 ): ImageData {
   const settings = subtitleImageDataSettings()
-  const pixels = imageDataCompatiblePixels(data)
+  const pixels = imageDataCompatiblePixels(data, scratch)
   return settings ? new ImageData(pixels, width, height, settings) : new ImageData(pixels, width, height)
 }
 

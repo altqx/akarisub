@@ -341,8 +341,9 @@ describe('PreparedPresentation 2D stage canvas pooling and snapshot gating', () 
       expect(snapshots).toBe(0)
 
       // Destroy zeroes pooled and retired stage canvas backing stores.
+      renderer._destroyed = true
       renderer._presentation.destroy()
-      renderer._clearStage2dPool()
+      renderer._clearStagePools()
       for (const stage of allStages) {
         expect(stage.width).toBe(0)
         expect(stage.height).toBe(0)
@@ -353,7 +354,7 @@ describe('PreparedPresentation 2D stage canvas pooling and snapshot gating', () 
     }
   })
 
-  test('still invokes _snapshotRenderedCanvas on commit when a GPU renderer is active', () => {
+  test('commits a lazy GPUStageFrameSnapshot on commit without eager GPU->2D readback when a GPU renderer is active', () => {
     const renderer = Object.create(AkariSub.prototype) as any
     let snapshots = 0
     const committedSnapshots: unknown[] = []
@@ -369,6 +370,7 @@ describe('PreparedPresentation 2D stage canvas pooling and snapshot gating', () 
         return { canvas: stage, sequence: 1, colorManaged }
       },
       _gpuRecoveryOwner: {
+        sequence: () => 1,
         commit: (snap: unknown) => committedSnapshots.push(snap)
       }
     })
@@ -377,7 +379,9 @@ describe('PreparedPresentation 2D stage canvas pooling and snapshot gating', () 
     renderer._presentation.register(stage, 1)
     renderer._presentation.commit(frame)
 
-    expect(snapshots).toBe(1)
-    expect(committedSnapshots).toHaveLength(1)
+    expect(snapshots).toBe(0)
+    expect(committedSnapshots).toEqual([
+      { stage, width: 1920, height: 1080, sequence: 1, colorManaged: true }
+    ])
   })
 })

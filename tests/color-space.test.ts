@@ -39,6 +39,26 @@ describe('video color-space mapping', () => {
     expect(imageDataCompatiblePixels(pixels)).toBe(pixels)
   })
 
+  test('copies shared WASM pixels into a reusable scratch buffer without allocating', () => {
+    const shared = new SharedArrayBuffer(8)
+    const pixels = new Uint8ClampedArray(shared)
+    pixels.set([10, 20, 30, 40, 50, 60, 70, 80])
+
+    const scratch = new Uint8ClampedArray(16)
+    const compatible = imageDataCompatiblePixels(pixels, scratch)
+
+    expect(compatible.buffer).toBe(scratch.buffer)
+    expect(compatible.byteLength).toBe(8)
+    expect([...compatible]).toEqual([10, 20, 30, 40, 50, 60, 70, 80])
+
+    // Falls back to allocating a fresh copy when scratch is too small.
+    const tinyScratch = new Uint8ClampedArray(4)
+    const fallback = imageDataCompatiblePixels(pixels, tinyScratch)
+    expect(fallback.buffer).not.toBe(tinyScratch.buffer)
+    expect(fallback.buffer).toBeInstanceOf(ArrayBuffer)
+    expect([...fallback]).toEqual([10, 20, 30, 40, 50, 60, 70, 80])
+  })
+
   test('maps BT.601 / BT.709 / BT.2020 matrices', () => {
     expect(mapVideoMatrix('bt709')).toBe('BT709')
     expect(mapVideoMatrix('bt470bg')).toBe('BT601')
