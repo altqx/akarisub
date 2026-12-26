@@ -97,9 +97,12 @@ export interface TextureExtent {
  * Next allocation for a grow-only R8 array texture that must hold `needed`,
  * or null when `current` already does. Every dimension grows to the larger
  * of both (rounded like the other compositors) while that fits the texture
- * budget; otherwise the texture is sized for this frame only. Throws when
- * even that exceeds the budget. `maxDimension` caps the rounding at the
- * device's 2D texture limit.
+ * budget; when the full union exceeds the budget, preserves as much of the
+ * previous extent as still fits (clamping layers or preserving one larger
+ * edge) before sizing for this frame alone, reducing reallocation oscillation
+ * between large-page and multi-page frames. Throws when even `needed` alone
+ * exceeds the budget. `maxDimension` caps the rounding at the device's 2D
+ * texture limit.
  */
 export const growAtlasTexture = (
   current: TextureExtent | null,
@@ -114,16 +117,37 @@ export const growAtlasTexture = (
     throw new Error('Raw ASS atlas exceeds the GPU texture limits')
   }
   const round = (n: number): number => Math.min(roundTextureDim(n), maxDimension)
+  const neededW = round(needed.width)
+  const neededH = round(needed.height)
+  if (textureArrayLayerCap(neededW, neededH, 1, layerLimit) < needed.layers) {
+    throw new Error('Raw ASS atlas exceeds the GPU texture budget')
+  }
+
   let width = round(Math.max(needed.width, current?.width ?? 0))
   let height = round(Math.max(needed.height, current?.height ?? 0))
   let layers = Math.max(needed.layers, current?.layers ?? 0)
-  if (textureArrayLayerCap(width, height, 1, layerLimit) < layers) {
-    // Growing every dimension would exceed the budget: fit this frame only.
-    width = round(needed.width)
-    height = round(needed.height)
-    layers = needed.layers
-    if (textureArrayLayerCap(width, height, 1, layerLimit) < layers) {
-      throw new Error('Raw ASS atlas exceeds the GPU texture budget')
+  const unionCap = textureArrayLayerCap(width, height, 1, layerLimit)
+  if (unionCap < layers) {
+    // Full union exceeds the budget: preserve prior capacity that still fits
+    // alongside `needed` instead of immediately collapsing every dimension.
+    if (unionCap >= needed.layers) {
+      layers = Math.min(layers, unionCap)
+    } else {
+      const keepWCap = width > neededW ? textureArrayLayerCap(width, neededH, 1, layerLimit) : 0
+      const keepHCap = height > neededH ? textureArrayLayerCap(neededW, height, 1, layerLimit) : 0
+      const canKeepW = keepWCap >= needed.layers
+      const canKeepH = keepHCap >= needed.layers
+      if (canKeepW && (!canKeepH || width * neededH >= neededW * height)) {
+        height = neededH
+        layers = Math.min(layers, keepWCap)
+      } else if (canKeepH) {
+        width = neededW
+        layers = Math.min(layers, keepHCap)
+      } else {
+        width = neededW
+        height = neededH
+        layers = needed.layers
+      }
     }
   }
   return { width, height, layers }

@@ -117,6 +117,31 @@ describe('raw ASS atlas texture growth', () => {
       layers: 1
     })
   })
+
+  test('preserves budget-clamped capacity instead of collapsing layers on large-page growth', () => {
+    // 2048x2048 x32 (128 MiB) -> 4096x4096 x4 (64 MiB): full union 4096x4096 x32 exceeds 256 MiB,
+    // but 4096x4096 x16 (256 MiB) fits, so subsequent <=16-layer frames avoid reallocation.
+    const grown = growAtlasTexture(
+      { width: 2048, height: 2048, layers: 32 },
+      { width: 4096, height: 4096, layers: 4 },
+      256
+    )
+    expect(grown).toEqual({ width: 4096, height: 4096, layers: 16 })
+    expect(growAtlasTexture(grown, { width: 2048, height: 2048, layers: 16 }, 256)).toBeNull()
+    expect(growAtlasTexture(grown, { width: 4096, height: 4096, layers: 4 }, 256)).toBeNull()
+  })
+
+  test('preserves one larger edge when only that partial union fits the budget', () => {
+    // 4096x4096 x4 -> 1024x1024 x32: full union 4096x4096 x32 (512 MiB) exceeds budget,
+    // but keeping width=4096 with height=1024 x32 (128 MiB) fits.
+    const next = growAtlasTexture(
+      { width: 4096, height: 4096, layers: 4 },
+      { width: 1024, height: 1024, layers: 32 },
+      256
+    )
+    expect(next).toEqual({ width: 4096, height: 1024, layers: 32 })
+    expect(next!.width * next!.height * next!.layers).toBeLessThanOrEqual(MAX_GPU_TEXTURE_ARRAY_BYTES)
+  })
 })
 
 describe('raw ASS instance helpers', () => {
