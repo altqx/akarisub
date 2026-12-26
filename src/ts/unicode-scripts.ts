@@ -235,11 +235,11 @@ const fastScriptAtBmp = (codepoint: number): UnicodeScript | null => {
  * is O(R) bitwise work instead of rescanning the text per subset.
  */
 export class CodepointIndex {
-  readonly bmp = new Uint32Array(2048)
+  readonly bmp: Uint32Array = new Uint32Array(2048)
   astral: Set<number> | null = null
-  minCp = 0x110000
-  maxCp = -1
-  hasAny = false
+  minCp: number = 0x110000
+  maxCp: number = -1
+  hasAny: boolean = false
 
   static fromText(text: string, scripts?: Set<string>): CodepointIndex {
     return new CodepointIndex().addText(text, { skipAssOverrides: false, scripts, recordAscii: true })
