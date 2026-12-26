@@ -864,4 +864,295 @@ describe.skipIf(!hasWasm)('WASM render core optimizations & parity', () => {
       H.mod._akarisub_destroy(handle)
     }
   })
+
+  test('adversarial differential fuzz: static-window (force=0) matches uncached oracle (force=1) with 0 byte diffs across 250+ timestamps and mutations', async () => {
+    const H = await getHarness()
+    let curW = 320
+    let curH = 180
+    const instCached = H.createInstance(curW, curH)
+    const instOracle = H.createInstance(curW, curH)
+
+    // Deterministic xorshift32 PRNG for reproducible adversarial fuzzing
+    let seed = 0x10f7a9c3
+    const nextU32 = () => {
+      seed ^= seed << 13
+      seed ^= seed >>> 17
+      seed ^= seed << 5
+      return seed >>> 0
+    }
+    const randInt = (lo: number, hi: number) => lo + (nextU32() % (hi - lo + 1))
+
+    const fmtMs = (ms: number) => {
+      const clamped = Math.max(0, ms)
+      const cs = Math.floor(clamped / 10)
+      const cc = cs % 100
+      const totS = Math.floor(cs / 100)
+      const ss = totS % 60
+      const mm = Math.floor(totS / 60) % 60
+      const hh = Math.floor(totS / 3600)
+      return `${hh}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(cc).padStart(2, '0')}`
+    }
+
+    // Build an adversarial track combining static cues, staggered collisions,
+    // all animated tags, effects, malformed/nested braces, and zero-duration cues.
+    const adversarialLines: string[] = [
+      assHeader(curW, curH).replace(',48,', ',20,'),
+      // Long static cue + staggered colliding cues on same layer
+      'Dialogue: 0,0:00:01.00,0:00:12.00,Default,,0,0,0,,Base Static Cue A',
+      'Dialogue: 0,0:00:03.00,0:00:07.00,Default,,0,0,0,,Colliding Static B',
+      'Dialogue: 0,0:00:05.00,0:00:09.00,Default,,0,0,0,,Colliding Static C',
+      // Zero-duration event right inside static window
+      'Dialogue: 0,0:00:02.00,0:00:02.00,Default,,0,0,0,,Zero Duration',
+      // Unclosed brace (literal text, static)
+      'Dialogue: 0,0:00:01.50,0:00:03.50,Default,,0,0,0,,{\\t(0,2000,\\fs36)UnclosedBrace',
+      // Nested brace hiding \t
+      'Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{comment {\\t(0,2000,\\fs34)}NestedT',
+      // \r reset followed by \t
+      'Dialogue: 0,0:00:06.50,0:00:08.50,Default,,0,0,0,,{\\rDefault\\t(0,2000,\\fs32)}ResetThenT',
+      // Double backslash before brace
+      'Dialogue: 0,0:00:07.50,0:00:09.50,Default,,0,0,0,,\\\\{\\t(0,2000,\\fs32)}DoubleSlashT',
+      // Spaced \ t
+      'Dialogue: 0,0:00:09.00,0:00:11.00,Default,,0,0,0,,{\\ t(0,2000,\\fs30)}SpacedT',
+      // \move, \fad, \fade
+      'Dialogue: 0,0:00:10.00,0:00:13.00,Default,,0,0,0,,{\\move(40,40,260,140,0,3000)}MoveCue',
+      'Dialogue: 0,0:00:12.00,0:00:15.00,Default,,0,0,0,,{\\fad(1200,1200)}FadCue',
+      'Dialogue: 0,0:00:13.00,0:00:16.00,Default,,0,0,0,,{\\fade(255,0,255,0,1000,2000,3000)}Fade7Cue',
+      // Karaoke variants including \kt and bare \k
+      'Dialogue: 0,0:00:14.00,0:00:17.00,Default,,0,0,0,,{\\kt10\\k80}Ka{\\kf80}ra{\\ko80}o{\\K50}ke{\\k}End',
+      // Transition effects: Banner, Scroll up, Scroll down, mixed-case/unknown effect
+      'Dialogue: 0,0:00:16.00,0:00:19.00,Default,,0,0,0,Banner;15,BannerEffectText',
+      'Dialogue: 0,0:00:17.00,0:00:20.00,Default,,0,0,0,Scroll up;0;180;15,ScrollUpText',
+      'Dialogue: 0,0:00:18.00,0:00:21.00,Default,,0,0,0,Scroll down;0;180;15,ScrollDownText',
+      'Dialogue: 0,0:00:19.00,0:00:22.00,Default,,0,0,0,CustomMixedCase,CustomEffectText'
+    ]
+
+    // Add 40 pseudo-random cues (mix of static and animated) across [0, 30s]
+    const templates = [
+      (i: number) => `{\\an7\\pos(${randInt(10, 200)},${randInt(10, 120)})}RandStatic ${i}`,
+      (i: number) => `{\\c&H${(nextU32() & 0xffffff).toString(16).padStart(6, '0')}&}ColorStatic ${i}`,
+      (i: number) => `{\\t(0,1500,\\fscx140)}RandT ${i}`,
+      (i: number) => `{\\move(20,20,240,140)}RandMove ${i}`,
+      (i: number) => `{\\fad(500,500)}RandFad ${i}`,
+      (i: number) => `{\\k40}K1{\\kf40}K2 ${i}`
+    ]
+    for (let i = 0; i < 40; i++) {
+      const startMs = randInt(0, 26_000)
+      const durMs = i % 9 === 0 ? 0 : randInt(400, 4000)
+      const text = templates[i % templates.length](i)
+      adversarialLines.push(`Dialogue: ${i % 3},${fmtMs(startMs)},${fmtMs(startMs + durMs)},Default,,0,0,0,,${text}`)
+    }
+
+    const ass = adversarialLines.join('\n')
+    try {
+      H.loadTrack(instCached, ass)
+      H.loadTrack(instOracle, ass)
+
+      let cachedFb = new Uint8Array(curW * curH * 4)
+      let checkedSteps = 0
+
+      const checkTime = (tm: number, label: string) => {
+        const resCached = H.renderBlend(instCached, tm, 0)
+        const resOracle = H.renderBlend(instOracle, tm, 1)
+        const oracleFb = compositePlanes(curW, curH, resOracle.planes)
+        if (resCached.changed !== 0) {
+          cachedFb = compositePlanes(curW, curH, resCached.planes)
+        }
+        const diffs = countDiffBytes(cachedFb, oracleFb)
+        expect(diffs, `${label} @ t=${tm.toFixed(4)}s (changed=${resCached.changed})`).toBe(0)
+        checkedSteps++
+      }
+
+      const applyBoth = (fn: (h: number) => void) => {
+        fn(instCached)
+        fn(instOracle)
+      }
+
+      // Phase 1: Negative timestamps + exact cue boundaries + dense sweep across [0, 24s]
+      const deterministicProbes = [
+        -1.0, -0.25, -0.001, 0.0, 0.5, 0.999, 1.0, 1.25, 1.5, 1.999, 2.0, 2.001, 2.5,
+        2.999, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 9.5,
+        10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0, 14.5, 15.0, 15.5, 16.0,
+        16.5, 17.0, 17.5, 18.0, 18.5, 19.0, 19.5, 20.0, 21.0, 22.0, 25.0, 35.0
+      ]
+      for (const tm of deterministicProbes) {
+        checkTime(tm, 'sweep')
+      }
+
+      // Phase 2: 200+ random seeks (forward, backward, micro-steps within same window, boundary jumps)
+      // interleaved with every mutator!
+      let curT = 1.2
+      for (let step = 0; step < 210; step++) {
+        // Interleave mutations at deterministic steps
+        if (step === 20) {
+          applyBoth((h) => {
+            const p = H.allocStr('Mutated Base Cue!')
+            H.mod._akarisub_event_set_str(h, 0, 2, p)
+            H.mod._free(p)
+          })
+        } else if (step === 40) {
+          applyBoth((h) => {
+            const p = H.allocStr('Banner;20')
+            H.mod._akarisub_event_set_str(h, 0, 1, p)
+            H.mod._free(p)
+          })
+        } else if (step === 55) {
+          applyBoth((h) => {
+            const p = H.allocStr('')
+            H.mod._akarisub_event_set_str(h, 0, 1, p)
+            H.mod._free(p)
+          })
+        } else if (step === 70) {
+          applyBoth((h) => {
+            H.mod._akarisub_event_set_int(h, 0, 0, 500)
+            H.mod._akarisub_event_set_int(h, 0, 1, 20_000)
+          })
+        } else if (step === 85) {
+          applyBoth((h) => {
+            H.mod._akarisub_style_set_num(h, 1, 1, 0x0044ff88)
+            H.mod._akarisub_style_set_num(h, 1, 0, 24)
+          })
+        } else if (step === 100) {
+          applyBoth((h) => H.mod._akarisub_style_override_index(h, 1))
+        } else if (step === 115) {
+          applyBoth((h) => H.mod._akarisub_disable_style_override(h))
+        } else if (step === 130) {
+          curW = 240
+          curH = 136
+          cachedFb = new Uint8Array(curW * curH * 4)
+          applyBoth((h) => H.mod._akarisub_resize_canvas(h, curW, curH, curW, curH))
+        } else if (step === 145) {
+          applyBoth((h) => {
+            const n = H.mod._akarisub_get_event_count(h)
+            if (n > 5) H.mod._akarisub_remove_event(h, 2)
+          })
+        } else if (step === 160) {
+          applyBoth((h) => {
+            const chunk = '7777,0,Default,,0,0,0,,Streamed Static Chunk'
+            const p = H.allocStr(chunk)
+            H.mod._akarisub_process_chunk(h, p, chunk.length, 4000, 12_000)
+            H.mod._free(p)
+          })
+        } else if (step === 170) {
+          applyBoth((h) => H.mod._akarisub_set_adaptive_blend_layouts(h, 0))
+        } else if (step === 175) {
+          applyBoth((h) => H.mod._akarisub_set_adaptive_blend_layouts(h, 1))
+        } else if (step === 180) {
+          applyBoth((h) => H.mod._akarisub_set_memory_limits(h, 64, 16))
+        } else if (step === 185) {
+          applyBoth((h) => H.mod._akarisub_configure_prune(h, 2000))
+        } else if (step === 195) {
+          applyBoth((h) => H.mod._akarisub_prune_events(h, 8000))
+        } else if (step === 200) {
+          applyBoth((h) => H.mod._akarisub_set_drop_animations(h, 1))
+        }
+
+        // Mix micro-steps (stay inside static window) and random seeks
+        if (step % 3 !== 0) {
+          curT += (randInt(1, 80) / 1000)
+        } else {
+          curT = randInt(-200, 28_000) / 1000
+        }
+        checkTime(curT, `fuzz-step-${step}`)
+      }
+
+      expect(checkedSteps).toBeGreaterThan(250)
+    } finally {
+      H.mod._akarisub_destroy(instCached)
+      H.mod._akarisub_destroy(instOracle)
+    }
+  })
+
+  test('handles zero-duration events, negative timestamps, huge durations, and empty-window transitions safely', async () => {
+    const H = await getHarness()
+    const w = 640
+    const h = 360
+    const handle = H.createInstance(w, h)
+    try {
+      const ass =
+        assHeader(w, h) +
+        [
+          'Dialogue: 0,0:00:02.00,0:00:02.00,Default,,0,0,0,,ZeroDurAt2s',
+          'Dialogue: 0,0:00:05.00,0:00:08.00,Default,,0,0,0,,RealCueAt5s'
+        ].join('\n')
+      H.loadTrack(handle, ass)
+
+      // Negative timestamp: empty frame, should cache [LLONG_MIN, 2000)
+      const fNeg1 = H.renderBlend(handle, -2.5, 0)
+      expect(fNeg1.planes.length).toBe(0)
+      const fNeg2 = H.renderBlend(handle, -0.1, 0)
+      expect(fNeg2.changed).toBe(0)
+      expect(fNeg2.planes.length).toBe(0)
+
+      // Empty frame at 1.0s clamps static_until_ms to future event start (2.0s / 5.0s)
+      const f1 = H.renderBlend(handle, 1.0, 0)
+      expect(f1.planes.length).toBe(0)
+      expect(H.renderBlend(handle, 3.0, 0).planes.length).toBe(0)
+
+      // At 5.0s, RealCueAt5s MUST appear (empty static window must not skip over it!)
+      const f5 = H.renderBlend(handle, 5.0, 0)
+      expect(f5.changed).not.toBe(0)
+      expect(f5.planes.length).toBeGreaterThan(0)
+
+      // At 8.0s, transitions back to empty (0 active events) and must not return stale non-empty last_images
+      const f8 = H.renderBlend(handle, 8.0, 0)
+      expect(f8.changed).not.toBe(0)
+      expect(f8.planes.length).toBe(0)
+      const f9 = H.renderBlend(handle, 9.0, 0)
+      expect(f9.changed).toBe(0)
+      expect(f9.planes.length).toBe(0)
+
+      // Huge duration near INT32_MAX must not overflow or break static window / empty window
+      H.mod._akarisub_event_set_int(handle, 1, 0, 10_000)
+      H.mod._akarisub_event_set_int(handle, 1, 1, 0x7fffffff)
+      const fHuge1 = H.renderBlend(handle, 10.5, 0)
+      expect(fHuge1.changed).not.toBe(0)
+      expect(fHuge1.planes.length).toBeGreaterThan(0)
+      const fHuge2 = H.renderBlend(handle, 100_000.0, 0)
+      expect(fHuge2.changed).toBe(0)
+      expect(H.getEmptyWindow(handle, 100_000.0).empty).toBe(false)
+      expect(H.getEmptyWindow(handle, 1.0)).toEqual({ empty: true, nextStartMs: 2000 })
+    } finally {
+      H.mod._akarisub_destroy(handle)
+    }
+  })
+
+  test('4K full-screen scratch idle hysteresis and lifecycle release preserve bit-exact output', async () => {
+    const H = await getHarness()
+    const w = 3840
+    const h = 2160
+    const handle = H.createInstance(w, h)
+    try {
+      const fullScreenAss =
+        assHeader(w, h).replace(',48,', ',120,') +
+        [
+          'Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(20,20)\\bord0\\shad0\\alpha&HB0&\\c&H201010&\\p1}m 0 0 l 3800 0 l 3800 2120 l 0 2120{\\p0}',
+          'Dialogue: 1,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an5\\pos(1920,1080)\\blur2}4K Overlay',
+          'Dialogue: 0,0:00:02.00,0:00:10.00,Default,,0,0,0,,{\\an2}Small Subtitle Only',
+          'Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,{\\an7\\pos(20,20)\\bord0\\shad0\\alpha&HB0&\\c&H201010&\\p1}m 0 0 l 3800 0 l 3800 2120 l 0 2120{\\p0}',
+          'Dialogue: 1,0:00:10.00,0:00:12.00,Default,,0,0,0,,{\\an5\\pos(1920,1080)\\blur2}4K Overlay'
+        ].join('\n')
+      H.loadTrack(handle, fullScreenAss)
+
+      // Initial 4K full-screen render (allocates ~128.9 MiB scratch)
+      const first4k = H.renderBlend(handle, 1.0, 1)
+      expect(first4k.planes.length).toBeGreaterThan(0)
+      const firstCanvas = compositePlanes(w, h, first4k.planes)
+
+      // 65 consecutive smaller/static frames trigger OVERSIZED_SCRATCH_IDLE_FRAMES (60) release
+      for (let i = 0; i < 65; i++) {
+        H.renderBlend(handle, 2.5 + i * 0.05, i === 0 ? 1 : 0)
+      }
+
+      // Re-rendering the identical 4K overlay after scratch release must be bit-exact
+      const second4k = H.renderBlend(handle, 11.0, 1)
+      expect(countDiffBytes(compositePlanes(w, h, second4k.planes), firstCanvas)).toBe(0)
+
+      // Lifecycle cleanup (flushEvents + resizeCanvas downscale + removeTrack) must not crash or corrupt
+      H.mod._akarisub_flush_events(handle)
+      H.mod._akarisub_resize_canvas(handle, 1280, 720, 1280, 720)
+      H.mod._akarisub_remove_track(handle)
+    } finally {
+      H.mod._akarisub_destroy(handle)
+    }
+  })
 })

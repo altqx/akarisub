@@ -85,6 +85,7 @@ static const size_t MAX_BLEND_PART_PIXELS =
     MAX_RENDER_BUFFER_BYTES / (4 * sizeof(float));
 static const size_t MAX_RETAINED_BLEND_SCRATCH_BYTES = 64 * 1024 * 1024;
 static const size_t MAX_RETAINED_BLEND_SCRATCH_BYTES_CEILING = 140 * 1024 * 1024;
+static const int OVERSIZED_SCRATCH_IDLE_FRAMES = 60;
 static const int EVENT_BLOCK_SHIFT = 6;
 static const int EVENT_BLOCK_SIZE = 1 << EVENT_BLOCK_SHIFT;
 
@@ -434,6 +435,7 @@ private:
   bool last_images_valid;
   bool last_render_from_static_cache;
   long long prune_delay_ms;
+  int oversized_scratch_idle_frames;
 #ifdef LIBASS_HAS_FRAME_ATLAS
   const ASS_Atlas *last_atlas;
   ASS_Image *last_atlas_img;
@@ -576,10 +578,41 @@ private:
     }
   }
 
+  void releaseOversizedBlendScratch() {
+    for (int i = 0; i < MAX_BLEND_STORAGES; i++) {
+      if (m_blendScratch[i].size > MAX_RETAINED_BLEND_SCRATCH_BYTES)
+        m_blendScratch[i].clear();
+    }
+    oversized_scratch_idle_frames = 0;
+  }
+
+  void noteBlendScratchUsage(size_t maxPartScratchBytes) {
+    const size_t primaryRetainedCap = retainedBlendScratchCap();
+    if (m_blendScratch[0].size > primaryRetainedCap) {
+      m_blendScratch[0].clear();
+      oversized_scratch_idle_frames = 0;
+    } else if (m_blendScratch[0].size > MAX_RETAINED_BLEND_SCRATCH_BYTES) {
+      if (maxPartScratchBytes > MAX_RETAINED_BLEND_SCRATCH_BYTES) {
+        oversized_scratch_idle_frames = 0;
+      } else if (++oversized_scratch_idle_frames >=
+                 OVERSIZED_SCRATCH_IDLE_FRAMES) {
+        m_blendScratch[0].clear();
+        oversized_scratch_idle_frames = 0;
+      }
+    } else {
+      oversized_scratch_idle_frames = 0;
+    }
+    for (int i = 1; i < MAX_BLEND_STORAGES; i++) {
+      if (blend_threads <= 1 ||
+          m_blendScratch[i].size > MAX_RETAINED_BLEND_SCRATCH_BYTES)
+        m_blendScratch[i].clear();
+    }
+  }
+
   void updateStaticWindow(long long now_ms, ASS_Image *img) {
     static_valid = false;
     last_images = img;
-    if (!track)
+    if (!track || canvas_w <= 0 || canvas_h <= 0)
       return;
 
     const int n_events = track->n_events;
@@ -686,6 +719,7 @@ public:
     last_images_valid = false;
     last_render_from_static_cache = false;
     prune_delay_ms = -1;
+    oversized_scratch_idle_frames = 0;
 #ifdef LIBASS_HAS_FRAME_ATLAS
     last_atlas = NULL;
     last_atlas_img = NULL;
@@ -771,14 +805,17 @@ public:
 
   void setDropAnimations(int value) {
     drop_animations = !!value;
+    invalidateStaticFrame();
     if (drop_animations) {
       scanAnimations(scanned_events);
       event_animated_size = 0;
-      invalidateStaticFrame();
     }
   }
 
-  void setAdaptiveBlendLayouts(int value) { adaptive_blend_layouts = !!value; }
+  void setAdaptiveBlendLayouts(int value) {
+    adaptive_blend_layouts = !!value;
+    invalidateStaticFrame();
+  }
 
   void setBlendThreads(int value) {
     if (value < 1)
@@ -789,6 +826,7 @@ public:
     value = 1;
 #endif
     blend_threads = value;
+    invalidateStaticFrame();
     if (blend_threads <= 1) {
       for (int i = 1; i < MAX_BLEND_STORAGES; i++)
         m_blendScratch[i].clear();
@@ -821,7 +859,6 @@ public:
     const long long now_ms = toLibassTimestampMs(tm);
     if (force == 0 && static_valid && now_ms >= static_from_ms &&
         now_ms < static_until_ms) {
-      ASS_Image *cached = last_images;
       bool pruned = false;
       if (prune_delay_ms >= 0 &&
           now_ms >= std::numeric_limits<long long>::min() + prune_delay_ms) {
@@ -832,10 +869,12 @@ public:
           pruned = true;
         }
       }
-      last_render_from_static_cache = !pruned;
-      if (changed_out)
-        *changed_out = 0;
-      return cached;
+      if (!pruned) {
+        last_render_from_static_cache = true;
+        if (changed_out)
+          *changed_out = 0;
+        return last_images;
+      }
     }
 
     last_render_from_static_cache = false;
@@ -880,6 +919,7 @@ public:
 
   void removeTrack() {
     invalidateAllTrackCaches();
+    releaseOversizedBlendScratch();
     prune_delay_ms = -1;
     if (track != NULL) {
       ass_free_track(track);
@@ -894,8 +934,10 @@ public:
     this->canvas_h = canvas_h;
     this->canvas_w = canvas_w;
     const size_t primaryCap = retainedBlendScratchCap();
-    if (m_blendScratch[0].size > primaryCap)
+    if (m_blendScratch[0].size > primaryCap) {
       m_blendScratch[0].clear();
+      oversized_scratch_idle_frames = 0;
+    }
   }
   bool getBufferSize(ASS_Image *img, size_t *outSize) {
     size_t size = 0;
@@ -1232,6 +1274,7 @@ public:
   }
 
   void addFallbackFont(const std::string &font) {
+    invalidateStaticFrame();
     if (!fallbackFonts.empty()) {
       fallbackFonts += ",";
     }
@@ -1245,6 +1288,7 @@ public:
 
   void setUseFontconfigProvider(int enabled) {
     bool next = !!enabled;
+    invalidateStaticFrame();
     if (useFontconfigProvider == next)
       return;
     useFontconfigProvider = next;
@@ -1278,8 +1322,8 @@ public:
       FT_Done_Face(face);
     if (library)
       FT_Done_FreeType(library);
+    invalidateStaticFrame();
     if (accepted) {
-      invalidateStaticFrame();
       ass_add_font(ass_library, name.c_str(), (char *)data, (size_t)data_size);
     }
     free((char *)data);
@@ -1355,6 +1399,7 @@ public:
     if (!track)
       return;
     invalidateAllTrackCaches();
+    releaseOversizedBlendScratch();
     ass_flush_events(track);
     scanned_events = 0;
   }
@@ -1382,6 +1427,7 @@ public:
   void setCheckReadOrder(int check) {
     if (!ensureTrack())
       return;
+    invalidateStaticFrame();
     ass_set_check_readorder(track, check);
   }
 
@@ -1449,6 +1495,7 @@ public:
   void removeAllEvents() { flushEvents(); }
 
   void setMemoryLimits(int glyph_limit, int bitmap_cache_limit) {
+    invalidateStaticFrame();
     printf("AkariSub: setting total libass memory limits to: glyph=%d MiB, "
            "bitmap cache=%d MiB\n",
            glyph_limit, bitmap_cache_limit);
@@ -1461,6 +1508,7 @@ public:
 
     ASS_Image *img = renderFrame(tm, &changed, force);
     if (img == NULL || (changed == 0 && !force)) {
+      noteBlendScratchUsage(0);
       return NULL;
     }
     if (!validateImageList(img)) {
@@ -1570,6 +1618,7 @@ public:
     int jobBoxes[MAX_BLEND_STORAGES];
     int jobCount = 0;
     size_t blendPixels = 0;
+    size_t maxPartScratchBytes = 0;
     for (int box = 0; box < MAX_BLEND_STORAGES; box++) {
       if (boxes[box].empty())
         continue;
@@ -1583,6 +1632,9 @@ public:
           return NULL;
         }
         blendPixels += partPixels;
+        const size_t partScratchBytes = partPixels * 4 * sizeof(float);
+        if (partScratchBytes > maxPartScratchBytes)
+          maxPartScratchBytes = partScratchBytes;
       }
       jobBoxes[jobCount++] = box;
     }
@@ -1649,16 +1701,10 @@ public:
     }
 
     // Retain the primary scratch buffer up to one full-canvas float plane
-    // (capped at 140 MiB) so 4K overlays do not malloc/free on every frame,
-    // while keeping secondary multi-thread scratch slots bounded.
-    const size_t primaryRetainedCap = retainedBlendScratchCap();
-    if (m_blendScratch[0].size > primaryRetainedCap)
-      m_blendScratch[0].clear();
-    for (int i = 1; i < MAX_BLEND_STORAGES; i++) {
-      if (blend_threads <= 1 ||
-          m_blendScratch[i].size > MAX_RETAINED_BLEND_SCRATCH_BYTES)
-        m_blendScratch[i].clear();
-    }
+    // (capped at 140 MiB) during active 4K full-screen playback, releasing it
+    // after OVERSIZED_SCRATCH_IDLE_FRAMES consecutive smaller/empty frames
+    // while keeping secondary multi-thread scratch slots bounded at 64 MiB.
+    noteBlendScratchUsage(maxPartScratchBytes);
 
     return renderResult;
   }
