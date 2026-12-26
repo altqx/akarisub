@@ -2,23 +2,14 @@
 
 import { TrackLifecycle } from './track-lifecycle'
 import { decryptEncryptedContent } from './encrypted-payload'
-import { textureArrayLayerCap } from './gpu-budget'
+import { Canvas2DDirtyRectTracker } from './canvas2d-dirty-rects'
 import {
   RAW_ASS_ATLAS_HEADER_INTS,
-  RAW_ASS_ATLAS_INSTANCE_BYTES,
-  RAW_ASS_ATLAS_INSTANCE_INTS,
-  assertAtlasInHeap,
-  atlasInstancePixels,
-  atlasLayerLimit,
-  atlasPackLimits,
   decodeAtlasHeader,
-  growAtlasTexture,
-  growInstanceCapacity,
-  rawAssByteUnitTable,
   type RawASSAtlasFrame,
-  type RawASSAtlasHeader,
-  type RawASSAtlasStats
+  type RawASSAtlasHeader
 } from './raw-ass-atlas'
+import { RawASSImageWebGL2Renderer } from './raw-ass-webgl2'
 import { RawASSImageWebGPURenderer, isWorkerWebGPUSupported } from './raw-ass-webgpu'
 import {
   DEFAULT_STREAM_PRUNE_SECONDS,
@@ -28,6 +19,13 @@ import {
   assertSubtitleBudget
 } from './subtitle-budget'
 import { createFontReloadScheduler } from './font-reload'
+import { admitAndPersistFontBytes, runPrewarmRender } from './font-admission'
+import {
+  DEFAULT_MAX_RUNTIME_FONT_BYTES,
+  MAX_CONCURRENT_FONT_FETCHES,
+  createFontAcquisition
+} from './font-acquisition'
+import { createStartupPrefetchPlan, type StartupFallbackFontInput, type StartupPrefetchPlan } from './startup-prefetch'
 
 import type {
   ASSEvent,
@@ -40,27 +38,32 @@ import type {
   RawASSImage,
   StreamingTrackOptions,
   SubtitleColorSpace,
+  WebYCbCrColorSpace,
   WorkerInboundMessage
 } from './types'
 import {
-  parseAss,
   dropBlur,
   fixPlayRes,
   libassYCbCrMap,
   stripEmbeddedAssetSections,
   stripEmbeddedAssetSectionsBytes,
-  findEventsSectionBounds,
   endsInsideEmbeddedAssets,
   stripLeadingEmbeddedAssetTail
 } from './utils'
 import {
-  applyWebGL2ColorSpace,
+  IDENTITY_COLOR_MATRIX,
+  applyColorMatrixToRgba,
   canvas2dContextSettings,
   createSubtitleImageData,
-  type CanvasColorSpace
+  getColorMatrix3,
+  isIdentityColorMatrix,
+  normalizeVideoColorSpace,
+  type CanvasColorSpace,
+  type ColorMatrix3
 } from './color-space'
 import { glueUrlFromWasmUrl } from './wasm'
 import { compensatedMediaTime, isStalePresentation, updateTimingCompensation } from './timing'
+import { createRafFallback, createWorkerRenderScheduler } from './worker-scheduler'
 import {
   AssStreamDecoder,
   LARGE_SUBTITLE_BYTES,
@@ -69,15 +72,20 @@ import {
   fetchBoundedAsset,
   hasRenderableAssPrefix
 } from './asset-loader'
-import { diffActiveCues, isCueActiveAt, resolveCueTracking, toLibassTimestampMs } from './cue-events'
+import { CueIntervalIndex, diffActiveCues, resolveCueTracking, toLibassTimestampMs } from './cue-events'
 import {
-  collectNeededScripts,
-  fontFamilyHasSubsets,
+  availableFontsHaveAsciiUnicodeRange,
+  availableFontsHaveSubsets,
+  extractAssFontFamilies,
+  extractEventFontFamilies,
   matchFontSubsets,
-  normalizeFontFamilySource
+  normalizeFontFamilySource,
+  subsetIdentity
 } from './font-subsets'
+import { CodepointIndex } from './unicode-scripts'
 import { parseStreamingTrackOptions } from './streaming'
 import { bitmapFailureAction, collectSettledBitmaps } from './bitmap-settlements'
+import { ScratchBuffer, TransferBufferPool } from './buffer-pool'
 
 interface WorkerMetrics {
   framesRendered: number
@@ -109,8 +117,8 @@ let lastCurrentTime = 0
 let lastRenderedRequestTime = Number.NaN
 let lastRenderedRequestWidth = 0
 let lastRenderedRequestHeight = 0
+let lastRenderTarget: 'demand' | 'prepare' | null = null
 let rate = 1
-let rafId: number | null = null
 let nextIsRaf = false
 const nowMs = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now())
 let lastCurrentTimeReceivedAt = nowMs()
@@ -132,6 +140,8 @@ let maxSubtitleBytes = MAX_SUBTITLE_BYTES
 let useFontconfigProvider = true
 let blendMode: 'js' | 'wasm' = 'wasm'
 let availableFonts: Record<string, FontFamilySource> = {}
+let hasSubsettedAvailableFonts = false
+let hasAsciiUnicodeRangeSubsets = false
 const fontMap_: Record<string, boolean> = {}
 const loadedFontSubsets = new Set<string>()
 const neededFontScripts = new Set<string>(['latn'])
@@ -144,15 +154,13 @@ const pendingFontFamilies = new Set<string>()
 // Subtitle-driven font acquisition budgets.
 const MAX_FONT_FAMILIES_PER_TRACK = 256
 const MAX_LOCAL_FONT_REQUESTS_PER_TRACK = 32
-const MAX_RUNTIME_FONT_BYTES = 256 * 1024 * 1024
-const MAX_CONCURRENT_FONT_FETCHES = 4
+const MAX_RUNTIME_FONT_BYTES = DEFAULT_MAX_RUNTIME_FONT_BYTES
 const requestedFontFamilies = new Set<string>()
 const requestedLocalFonts = new Set<string>()
 const missingLocalFonts = new Set<string>()
-let runtimeFontBytes = 0
-let fontGeneration = 0
-let activeFontFetches = 0
-const queuedFontFetches: Array<() => void> = []
+let nativeFetch: typeof fetch | undefined
+let activeStartupPrefetch: StartupPrefetchPlan | null = null
+const workerLifecycleAbort = new AbortController()
 const LOCAL_FONT_WAIT_MS = 5_000
 const FONT_WAIT_TIMEOUT_MS = 30_000
 let fontWaiters: Array<() => void> = []
@@ -160,6 +168,7 @@ const EMPTY_CUE_TIMES = new Int32Array(0)
 let cueTracking = true
 let cueTimes = EMPTY_CUE_TIMES
 let cueTimeCount = 0
+const cueIndex = new CueIntervalIndex()
 let lastActiveCues = new Map<number, CueEvent>()
 let lastReportedDroppedFrames = 0
 let demandRenderTime: number | undefined
@@ -229,12 +238,22 @@ let bufferCanvas: OffscreenCanvas | null = null
 let bufferCtx: OffscreenCanvasRenderingContext2D | null = null
 let preparedCanvas: OffscreenCanvas | null = null
 let preparedCtx: OffscreenCanvasRenderingContext2D | null = null
+let preparedCanvasClean = false
 let preparedBufferCanvas: OffscreenCanvas | null = null
 let preparedBufferCtx: OffscreenCanvasRenderingContext2D | null = null
+const transferBufferPool = new TransferBufferPool()
+const preparedScratch = new ScratchBuffer()
+const sabScratch = new ScratchBuffer()
+const offCanvasDirtyRects = new Canvas2DDirtyRectTracker()
+const preparedDirtyRects = new Canvas2DDirtyRectTracker()
 let akariSubHandle = 0
 let subtitleColorSpace: SubtitleColorSpace = null
+let videoColorSpace: WebYCbCrColorSpace | null = null
+let applyColorMatrixInWorker = true
+let activeColorMatrix: ColorMatrix3 | null = null
 let canvasColorSpace: CanvasColorSpace = 'srgb'
 let hdrCanvas = false
+let rawAssColorMatrix: ColorMatrix3 = IDENTITY_COLOR_MATRIX
 let wasmSimd = false
 let wasmThreads = false
 let dropAllBlur = false
@@ -247,24 +266,28 @@ let fullTrackWarmupGeneration = 0
 const TEXT_ENCODER = new TextEncoder()
 const TEXT_DECODER = new TextDecoder()
 
-const workerCanvas2dSettings = (): CanvasRenderingContext2DSettings =>
+const workerCanvas2dSettings = (willReadFrequently: boolean = false): CanvasRenderingContext2DSettings =>
   canvas2dContextSettings({
     colorSpace: canvasColorSpace,
     hdr: hdrCanvas,
-    alpha: true
+    alpha: true,
+    willReadFrequently
   })
 
 const resetSoftwareCanvasContexts = (): void => {
   preparedCanvas = null
   preparedCtx = null
+  preparedCanvasClean = false
   preparedBufferCanvas = null
   preparedBufferCtx = null
+  preparedDirtyRects.invalidate()
+  offCanvasDirtyRects.invalidate()
   rawAssGpuRenderer?.setCanvasColorSpace(canvasColorSpace, hdrCanvas)
   if (bufferCanvas) {
     const width = Math.max(1, bufferCanvas.width || self.width || 1)
     const height = Math.max(1, bufferCanvas.height || self.height || 1)
     bufferCanvas = new OffscreenCanvas(width, height)
-    bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings())
+    bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings(true))
   }
   if (offscreenRender === 'hybrid' && offCanvas) {
     offCanvas = new OffscreenCanvas(Math.max(1, offCanvas.width || self.width || 1), Math.max(1, offCanvas.height || self.height || 1))
@@ -285,6 +308,36 @@ const applyCanvasColorSpace = (space?: CanvasColorSpace, hdr?: boolean): void =>
   if (changed) resetSoftwareCanvasContexts()
 }
 
+const updateActiveColorMatrix = (): boolean => {
+  const candidate =
+    applyColorMatrixInWorker && subtitleColorSpace && videoColorSpace && subtitleColorSpace !== videoColorSpace
+      ? getColorMatrix3(subtitleColorSpace, videoColorSpace)
+      : null
+  const next = candidate && !isIdentityColorMatrix(candidate) ? candidate : null
+  const changed = activeColorMatrix !== next
+  activeColorMatrix = next
+  return changed
+}
+
+const applyVideoColorConversion = (
+  nextVideoColorSpace?: string | null,
+  nextApplyInWorker?: boolean,
+  triggerRender: boolean = false
+): void => {
+  if (nextVideoColorSpace !== undefined) {
+    videoColorSpace = normalizeVideoColorSpace(nextVideoColorSpace)
+  }
+  if (nextApplyInWorker !== undefined) {
+    applyColorMatrixInWorker = !!nextApplyInWorker
+  }
+  if (updateActiveColorMatrix()) {
+    markNextRenderForced()
+    if (triggerRender && akariSubHandle && !rawAssGpuRenderer && self.width > 0 && self.height > 0) {
+      render(getRenderClockTime(), 1)
+    }
+  }
+}
+
 interface AkariSubApi {
   create: (width: number, height: number, fallbackFontPtr: number, debug: number) => number
   destroy: (handle: number) => void
@@ -303,6 +356,14 @@ interface AkariSubApi {
   setCheckReadOrder: (handle: number, check: number) => void
   resizeCanvas: (handle: number, width: number, height: number, videoWidth: number, videoHeight: number) => void
   addFont: (handle: number, namePtr: number, dataPtr: number, dataSize: number) => number
+  addFontFile?: (
+    handle: number,
+    namePtr: number,
+    dirPathPtr: number,
+    dataPtr: number,
+    dataSize: number,
+    maxRetainedBytes: number
+  ) => number
   reloadFonts: (handle: number) => void
   setDefaultFont: (handle: number, fontPtr: number) => void
   setFallbackFonts: (handle: number, fontsPtr: number) => void
@@ -384,7 +445,6 @@ let warmupTimer: ReturnType<typeof setTimeout> | null = null
 let warmupCursorTime = 0
 let warmupEndTime = 0
 let warmupEnabled = false
-let firstTrackEventStartTime: number | null = null
 let fullTrackWarmupPromise: Promise<void> | null = null
 let fullTrackWarmupStarted = false
 let blockingFullTrackWarmup = false
@@ -399,754 +459,6 @@ interface RenderResultItem {
   x: number
   y: number
   image: number | ImageBitmap | Uint8ClampedArray
-}
-
-const RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS = 128
-const RAW_ASS_INSTANCE_FLOATS = 12
-
-const RAW_ASS_VERTEX_SHADER = `#version 300 es
-precision highp float;
-
-in vec4 a_destRect;
-in vec4 a_texInfo;
-in vec4 a_color;
-
-uniform vec2 u_resolution;
-
-out vec2 v_destXY;
-flat out int v_texIndex;
-flat out vec2 v_texSize;
-flat out vec4 v_color;
-
-vec2 quadPos(int id) {
-  if (id == 0) return vec2(0.0, 0.0);
-  if (id == 1) return vec2(1.0, 0.0);
-  if (id == 2) return vec2(0.0, 1.0);
-  if (id == 3) return vec2(1.0, 0.0);
-  if (id == 4) return vec2(1.0, 1.0);
-  return vec2(0.0, 1.0);
-}
-
-void main() {
-  vec2 qp = quadPos(gl_VertexID);
-  vec2 pixelPos = a_destRect.xy + qp * a_destRect.zw;
-  vec2 clip = (pixelPos / u_resolution) * 2.0 - 1.0;
-  clip.y = -clip.y;
-  gl_Position = vec4(clip, 0.0, 1.0);
-  v_destXY = a_destRect.xy;
-  v_texIndex = int(a_texInfo.z);
-  v_texSize = a_destRect.zw;
-  v_color = a_color;
-}
-`
-
-const RAW_ASS_FRAGMENT_SHADER = `#version 300 es
-precision highp float;
-precision highp sampler2DArray;
-
-uniform sampler2DArray u_maskArray;
-uniform vec2 u_resolution;
-
-in vec2 v_destXY;
-flat in int v_texIndex;
-flat in vec2 v_texSize;
-flat in vec4 v_color;
-
-out vec4 fragColor;
-
-void main() {
-  vec2 fragPos = vec2(gl_FragCoord.x, u_resolution.y - gl_FragCoord.y);
-  ivec2 texCoord = ivec2(floor(fragPos - v_destXY));
-  ivec2 texSizeI = ivec2(v_texSize);
-  if (texCoord.x < 0 || texCoord.y < 0 || texCoord.x >= texSizeI.x || texCoord.y >= texSizeI.y) {
-    discard;
-  }
-  float coverage = texelFetch(u_maskArray, ivec3(texCoord, v_texIndex), 0).r;
-  float alpha = coverage * v_color.a;
-  fragColor = vec4(v_color.rgb * alpha, alpha);
-}
-`
-
-// Frame atlas path: libass packs every mask of a frame into R8 pages and
-// describes each quad with a 32-byte ASS_AtlasInstance that is uploaded
-// unchanged (layout and limits in raw-ass-atlas.ts).
-
-// Same position, bounds and blend math as RAW_ASS_*_SHADER. Color channels
-// come from u_byteUnit, which holds Math.fround(i / 255) exactly as the
-// per-image path stores them in its Float32Array, so both paths feed the
-// fragment stage bit-identical values (a GPU-side division by 255 may round
-// differently).
-const RAW_ASS_ATLAS_VERTEX_SHADER = `#version 300 es
-precision highp float;
-precision highp int;
-
-layout(location = 0) in ivec4 a_dest;
-layout(location = 1) in ivec3 a_atlas;
-layout(location = 2) in uint a_color;
-
-uniform vec2 u_resolution;
-uniform vec4 u_byteUnit[64];
-
-out vec2 v_destXY;
-flat out ivec3 v_atlas;
-flat out ivec2 v_texSize;
-flat out vec4 v_color;
-
-vec2 quadPos(int id) {
-  if (id == 0) return vec2(0.0, 0.0);
-  if (id == 1) return vec2(1.0, 0.0);
-  if (id == 2) return vec2(0.0, 1.0);
-  if (id == 3) return vec2(1.0, 0.0);
-  if (id == 4) return vec2(1.0, 1.0);
-  return vec2(0.0, 1.0);
-}
-
-float byteUnit(uint b) {
-  return u_byteUnit[b >> 2u][b & 3u];
-}
-
-void main() {
-  vec4 destRect = vec4(a_dest);
-  vec2 qp = quadPos(gl_VertexID);
-  vec2 pixelPos = destRect.xy + qp * destRect.zw;
-  vec2 clip = (pixelPos / u_resolution) * 2.0 - 1.0;
-  clip.y = -clip.y;
-  gl_Position = vec4(clip, 0.0, 1.0);
-  v_destXY = destRect.xy;
-  v_atlas = a_atlas;
-  v_texSize = a_dest.zw;
-  v_color = vec4(
-    byteUnit((a_color >> 24u) & 255u),
-    byteUnit((a_color >> 16u) & 255u),
-    byteUnit((a_color >> 8u) & 255u),
-    byteUnit(255u - (a_color & 255u))
-  );
-}
-`
-
-const RAW_ASS_ATLAS_FRAGMENT_SHADER = `#version 300 es
-precision highp float;
-precision highp int;
-precision highp sampler2DArray;
-
-uniform sampler2DArray u_atlas;
-uniform vec2 u_resolution;
-
-in vec2 v_destXY;
-flat in ivec3 v_atlas;
-flat in ivec2 v_texSize;
-flat in vec4 v_color;
-
-out vec4 fragColor;
-
-void main() {
-  vec2 fragPos = vec2(gl_FragCoord.x, u_resolution.y - gl_FragCoord.y);
-  ivec2 texCoord = ivec2(floor(fragPos - v_destXY));
-  if (texCoord.x < 0 || texCoord.y < 0 || texCoord.x >= v_texSize.x || texCoord.y >= v_texSize.y) {
-    discard;
-  }
-  float coverage = texelFetch(u_atlas, ivec3(texCoord + v_atlas.xy, v_atlas.z), 0).r;
-  float alpha = coverage * v_color.a;
-  fragColor = vec4(v_color.rgb * alpha, alpha);
-}
-`
-
-function compileRawAssShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
-  const shader = gl.createShader(type)
-  if (!shader) throw new Error('Failed to create WebGL2 shader')
-  gl.shaderSource(shader, source)
-  gl.compileShader(shader)
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    const info = gl.getShaderInfoLog(shader)
-    gl.deleteShader(shader)
-    throw new Error(`Raw ASS WebGL2 shader compilation failed: ${info}`)
-  }
-  return shader
-}
-
-function linkRawAssProgram(gl: WebGL2RenderingContext, vertexSource: string, fragmentSource: string): WebGLProgram {
-  const vert = compileRawAssShader(gl, gl.VERTEX_SHADER, vertexSource)
-  const frag = compileRawAssShader(gl, gl.FRAGMENT_SHADER, fragmentSource)
-  const program = gl.createProgram()
-  if (!program) throw new Error('Failed to create WebGL2 program')
-  gl.attachShader(program, vert)
-  gl.attachShader(program, frag)
-  gl.linkProgram(program)
-  gl.deleteShader(vert)
-  gl.deleteShader(frag)
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    const info = gl.getProgramInfoLog(program)
-    gl.deleteProgram(program)
-    throw new Error(`Raw ASS WebGL2 program link failed: ${info}`)
-  }
-  return program
-}
-
-class RawASSImageWebGL2Renderer {
-  readonly kind = 'webgl2' as const
-  private _canvas: OffscreenCanvas | null = null
-  private _gl: WebGL2RenderingContext | null = null
-  private _program: WebGLProgram | null = null
-  private _vao: WebGLVertexArrayObject | null = null
-  private _instanceBuffer: WebGLBuffer | null = null
-  private _maskArray: WebGLTexture | null = null
-  private _resolutionLoc: WebGLUniformLocation | null = null
-  private _texWidth = 0
-  private _texHeight = 0
-  private _texLayers = 0
-  private _lastWidth = 0
-  private _lastHeight = 0
-  private readonly _instanceData = new Float32Array(RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS * RAW_ASS_INSTANCE_FLOATS)
-  private _maskScratch = new Uint8Array(0)
-
-  // Frame atlas path; a separate program, VAO and texture so the per-image
-  // path above stays intact as the fallback.
-  private _atlasProgram: WebGLProgram | null = null
-  private _atlasVao: WebGLVertexArrayObject | null = null
-  private _atlasInstanceBuffer: WebGLBuffer | null = null
-  private _atlasTexture: WebGLTexture | null = null
-  private _atlasResolutionLoc: WebGLUniformLocation | null = null
-  private _atlasTexWidth = 0
-  private _atlasTexHeight = 0
-  private _atlasTexLayers = 0
-  private _atlasInstanceCapacity = 0
-  // The GPU copy no longer matches the last pack libass reported (texture
-  // reallocated, context restored, or a pack result that was not uploaded).
-  private _atlasPixelsDirty = true
-  private _atlasInstancesDirty = true
-  private _maxTextureSize = 0
-  private _maxArrayLayers = 0
-  private _contextLost = false
-  private _onContextLost: ((event: Event) => void) | null = null
-  private _onContextRestored: (() => void) | null = null
-  readonly atlasStats: RawASSAtlasStats = {
-    pixelUploads: 0,
-    instanceUploads: 0,
-    textureAllocations: 0,
-    contextLosses: 0,
-    contextRestores: 0
-  }
-  /** Called after the WebGL context was lost; the GPU atlas copy is gone. */
-  onContextLost: (() => void) | null = null
-  /** Called once GPU state was rebuilt after a context restore. */
-  onContextRestored: (() => void) | null = null
-
-  init(canvas: OffscreenCanvas, width: number, height: number): boolean {
-    this._canvas = canvas
-    const gl = canvas.getContext('webgl2', {
-      alpha: true,
-      premultipliedAlpha: true,
-      antialias: false,
-      depth: false,
-      preserveDrawingBuffer: false,
-      stencil: false,
-      powerPreference: 'high-performance'
-    }) as WebGL2RenderingContext | null
-    if (!gl) return false
-    this._gl = gl
-    this._setupGL(width, height)
-
-    this._onContextLost = (event: Event) => {
-      // Allow the browser to restore the context.
-      event.preventDefault()
-      this._contextLost = true
-      this.atlasStats.contextLosses++
-      this._markAtlasDirty()
-      this.onContextLost?.()
-    }
-    this._onContextRestored = () => {
-      this._contextLost = false
-      try {
-        this._setupGL(this._lastWidth, this._lastHeight)
-      } catch (error) {
-        console.error('[AkariSub] Raw ASS WebGL2 context restore failed:', error)
-        return
-      }
-      this.atlasStats.contextRestores++
-      this.onContextRestored?.()
-    }
-    canvas.addEventListener('webglcontextlost', this._onContextLost)
-    canvas.addEventListener('webglcontextrestored', this._onContextRestored)
-    return true
-  }
-
-  /** (Re)creates every GPU object; used at init and after a context restore. */
-  private _setupGL(width: number, height: number): void {
-    const gl = this._gl!
-    applyWebGL2ColorSpace(gl, canvasColorSpace)
-
-    const program = linkRawAssProgram(gl, RAW_ASS_VERTEX_SHADER, RAW_ASS_FRAGMENT_SHADER)
-    this._program = program
-    this._resolutionLoc = gl.getUniformLocation(program, 'u_resolution')
-
-    this._vao = gl.createVertexArray()
-    this._instanceBuffer = gl.createBuffer()
-    if (!this._vao || !this._instanceBuffer) throw new Error('Failed to create WebGL2 buffers')
-    gl.bindVertexArray(this._vao)
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._instanceBuffer)
-    gl.bufferData(gl.ARRAY_BUFFER, this._instanceData.byteLength, gl.DYNAMIC_DRAW)
-
-    const stride = RAW_ASS_INSTANCE_FLOATS * Float32Array.BYTES_PER_ELEMENT
-    const aDestRect = gl.getAttribLocation(program, 'a_destRect')
-    gl.enableVertexAttribArray(aDestRect)
-    gl.vertexAttribPointer(aDestRect, 4, gl.FLOAT, false, stride, 0)
-    gl.vertexAttribDivisor(aDestRect, 1)
-
-    const aTexInfo = gl.getAttribLocation(program, 'a_texInfo')
-    gl.enableVertexAttribArray(aTexInfo)
-    gl.vertexAttribPointer(aTexInfo, 4, gl.FLOAT, false, stride, 4 * Float32Array.BYTES_PER_ELEMENT)
-    gl.vertexAttribDivisor(aTexInfo, 1)
-
-    const aColor = gl.getAttribLocation(program, 'a_color')
-    gl.enableVertexAttribArray(aColor)
-    gl.vertexAttribPointer(aColor, 4, gl.FLOAT, false, stride, 8 * Float32Array.BYTES_PER_ELEMENT)
-    gl.vertexAttribDivisor(aColor, 1)
-    gl.bindVertexArray(null)
-
-    this._maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number
-    this._maxArrayLayers = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) as number
-    this._setupAtlasGL()
-
-    gl.enable(gl.BLEND)
-    gl.blendEquation(gl.FUNC_ADD)
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
-    this._maskArray = null
-    this._allocateTextureArray(256, 256, 8)
-    this._lastWidth = 0
-    this._lastHeight = 0
-    this.updateSize(width, height)
-  }
-
-  /** Atlas program and VAO; the atlas path stays off if they fail to build. */
-  private _setupAtlasGL(): void {
-    const gl = this._gl!
-    this._atlasProgram = null
-    this._atlasVao = null
-    this._atlasInstanceBuffer = null
-    this._atlasTexture = null
-    this._atlasTexWidth = 0
-    this._atlasTexHeight = 0
-    this._atlasTexLayers = 0
-    this._atlasInstanceCapacity = 0
-    this._markAtlasDirty()
-    try {
-      const program = linkRawAssProgram(gl, RAW_ASS_ATLAS_VERTEX_SHADER, RAW_ASS_ATLAS_FRAGMENT_SHADER)
-      const vao = gl.createVertexArray()
-      const buffer = gl.createBuffer()
-      if (!vao || !buffer) throw new Error('Failed to create WebGL2 atlas buffers')
-      gl.useProgram(program)
-      gl.uniform4fv(gl.getUniformLocation(program, 'u_byteUnit'), rawAssByteUnitTable())
-      gl.uniform1i(gl.getUniformLocation(program, 'u_atlas'), 0)
-      gl.useProgram(null)
-
-      gl.bindVertexArray(vao)
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
-      const stride = RAW_ASS_ATLAS_INSTANCE_BYTES
-      gl.enableVertexAttribArray(0)
-      gl.vertexAttribIPointer(0, 4, gl.INT, stride, 0)
-      gl.vertexAttribDivisor(0, 1)
-      gl.enableVertexAttribArray(1)
-      gl.vertexAttribIPointer(1, 3, gl.INT, stride, 16)
-      gl.vertexAttribDivisor(1, 1)
-      gl.enableVertexAttribArray(2)
-      gl.vertexAttribIPointer(2, 1, gl.UNSIGNED_INT, stride, 28)
-      gl.vertexAttribDivisor(2, 1)
-      gl.bindVertexArray(null)
-
-      this._atlasProgram = program
-      this._atlasVao = vao
-      this._atlasInstanceBuffer = buffer
-      this._atlasResolutionLoc = gl.getUniformLocation(program, 'u_resolution')
-    } catch (error) {
-      console.warn('[AkariSub] Raw ASS WebGL2 atlas path unavailable:', error)
-    }
-  }
-
-  private _markAtlasDirty(): void {
-    this._atlasPixelsDirty = true
-    this._atlasInstancesDirty = true
-  }
-
-  get contextLost(): boolean {
-    return this._contextLost
-  }
-
-  get atlasAvailable(): boolean {
-    return !!this._atlasProgram && !this._contextLost
-  }
-
-  /**
-   * Page edge and page count to request from ass_frame_pack_atlas: bounded by
-   * the GPU limits and by the texture budget for max-size pages, so any
-   * successful pack can be uploaded. `maxSizeOverride` (tests) lowers the
-   * page edge to force tiling and several pages.
-   */
-  atlasLimits(maxSizeOverride: number = 0): { maxSize: number; maxPages: number } {
-    return atlasPackLimits(this._maxTextureSize, this._maxArrayLayers, maxSizeOverride)
-  }
-
-  /**
-   * Records a pack result that is not drawn (unchanged frame): its changes
-   * must still reach the GPU before the next draw reuses it.
-   */
-  noteUndrawnAtlas(frame: RawASSAtlasFrame): void {
-    if (frame.pixelsChanged) this._atlasPixelsDirty = true
-    if (frame.instancesChanged) this._atlasInstancesDirty = true
-  }
-
-  /** Marks the GPU atlas copy stale, e.g. after a frame took the fallback path. */
-  invalidateAtlas(): void {
-    this._markAtlasDirty()
-  }
-
-  /** Grow-only R8 array texture holding at least width x height x layers. */
-  private _ensureAtlasTexture(width: number, height: number, layers: number): void {
-    const gl = this._gl!
-    const next = growAtlasTexture(
-      this._atlasTexture
-        ? { width: this._atlasTexWidth, height: this._atlasTexHeight, layers: this._atlasTexLayers }
-        : null,
-      { width, height, layers },
-      atlasLayerLimit(this._maxArrayLayers),
-      this._maxTextureSize || Number.POSITIVE_INFINITY
-    )
-    if (!next) return
-    const { width: w, height: h, layers: l } = next
-    if (this._atlasTexture) gl.deleteTexture(this._atlasTexture)
-    this._atlasTexture = gl.createTexture()
-    if (!this._atlasTexture) throw new Error('Failed to create WebGL2 atlas texture')
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._atlasTexture)
-    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R8, w, h, l)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    this._atlasTexWidth = w
-    this._atlasTexHeight = h
-    this._atlasTexLayers = l
-    this._atlasPixelsDirty = true
-    this.atlasStats.textureAllocations++
-  }
-
-  /**
-   * Draws a packed frame with one instanced call. Pages and instances are
-   * uploaded only when libass reports them changed or the GPU copy is stale.
-   * `heap` must be a view taken after the WASM call that packed the frame.
-   * Returns the number of mask pixels drawn.
-   */
-  renderAtlas(frame: RawASSAtlasFrame, heap: Uint8Array, width: number, height: number): number {
-    const gl = this._gl
-    if (!gl || !this._atlasProgram || !this._atlasVao || !this._atlasInstanceBuffer) {
-      throw new Error('Raw ASS atlas renderer is not initialized')
-    }
-    if (this._contextLost) throw new Error('WebGL2 context lost')
-    assertAtlasInHeap(frame, heap.length)
-    this.updateSize(width, height)
-
-    const count = frame.instanceCount
-    if (count > 0) {
-      this._ensureAtlasTexture(frame.pageWidth, frame.pageHeight, frame.pages)
-      gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._atlasTexture)
-      if (frame.pixelsChanged || this._atlasPixelsDirty) {
-        // Pages are one tightly packed width x height x n_pages R8 volume.
-        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
-        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0)
-        gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, 0)
-        gl.texSubImage3D(
-          gl.TEXTURE_2D_ARRAY,
-          0,
-          0,
-          0,
-          0,
-          frame.pageWidth,
-          frame.pageHeight,
-          frame.pages,
-          gl.RED,
-          gl.UNSIGNED_BYTE,
-          heap,
-          frame.bufferPtr
-        )
-        this._atlasPixelsDirty = false
-        this.atlasStats.pixelUploads++
-      }
-      if (frame.instancesChanged || this._atlasInstancesDirty) {
-        const bytes = count * RAW_ASS_ATLAS_INSTANCE_BYTES
-        gl.bindBuffer(gl.ARRAY_BUFFER, this._atlasInstanceBuffer)
-        if (bytes > this._atlasInstanceCapacity) {
-          const capacity = growInstanceCapacity(this._atlasInstanceCapacity, bytes)
-          gl.bufferData(gl.ARRAY_BUFFER, capacity, gl.DYNAMIC_DRAW)
-          this._atlasInstanceCapacity = capacity
-        }
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, heap, frame.instancesPtr, bytes)
-        this._atlasInstancesDirty = false
-        this.atlasStats.instanceUploads++
-      }
-    }
-
-    gl.clearColor(0, 0, 0, 0)
-    gl.clear(gl.COLOR_BUFFER_BIT)
-    if (count === 0) return 0
-
-    gl.useProgram(this._atlasProgram)
-    gl.uniform2f(this._atlasResolutionLoc, width, height)
-    gl.bindVertexArray(this._atlasVao)
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count)
-    gl.bindVertexArray(null)
-
-    return atlasInstancePixels(
-      new Int32Array(heap.buffer, frame.instancesPtr, count * RAW_ASS_ATLAS_INSTANCE_INTS),
-      count
-    )
-  }
-
-  /** Reads the drawing buffer back as RGBA rows, bottom row first (tests). */
-  readPixels(): Uint8Array | null {
-    const gl = this._gl
-    if (!gl || this._contextLost) return null
-    const pixels = new Uint8Array(this._lastWidth * this._lastHeight * 4)
-    gl.readPixels(0, 0, this._lastWidth, this._lastHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
-    return pixels
-  }
-
-  /** WEBGL_lose_context, kept across the loss so tests can restore (tests). */
-  loseContextExtension(): WEBGL_lose_context | null {
-    return this._gl?.getExtension('WEBGL_lose_context') ?? null
-  }
-
-  private _roundDim(n: number): number {
-    return (Math.max(n, 64) + 63) & ~63
-  }
-
-  private _roundLayers(n: number): number {
-    return Math.min((Math.max(n, 8) + 7) & ~7, RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS)
-  }
-
-  private _allocateTextureArray(width: number, height: number, layers: number): void {
-    const gl = this._gl!
-    const w = this._roundDim(width)
-    const h = this._roundDim(height)
-    const l = Math.min(this._roundLayers(layers), textureArrayLayerCap(w, h, 1, RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS))
-    if (this._maskArray) gl.deleteTexture(this._maskArray)
-    this._maskArray = gl.createTexture()
-    if (!this._maskArray) throw new Error('Failed to create WebGL2 mask texture array')
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._maskArray)
-    gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.R8, w, h, l, 0, gl.RED, gl.UNSIGNED_BYTE, null)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    this._texWidth = w
-    this._texHeight = h
-    this._texLayers = l
-  }
-
-  /** Returns the layers one batch may use; 0 when one mask layer exceeds the GPU budget. */
-  private _ensureTextureArray(maxW: number, maxH: number, count: number): number {
-    const newW = Math.max(this._texWidth, maxW)
-    const newH = Math.max(this._texHeight, maxH)
-    const cap = textureArrayLayerCap(newW, newH, 1, RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS)
-    if (cap === 0) return 0
-    const c = Math.min(count, cap)
-    if (maxW <= this._texWidth && maxH <= this._texHeight && c <= this._texLayers) {
-      return Math.min(cap, this._texLayers)
-    }
-    this._allocateTextureArray(newW, newH, Math.max(this._texLayers, c))
-    return Math.min(cap, this._texLayers)
-  }
-
-  updateSize(width: number, height: number): void {
-    if (!this._gl || !this._canvas || width <= 0 || height <= 0) return
-    if (this._lastWidth === width && this._lastHeight === height) return
-    this._canvas.width = width
-    this._canvas.height = height
-    this._gl.viewport(0, 0, width, height)
-    this._lastWidth = width
-    this._lastHeight = height
-  }
-
-  private _uploadMaskRegion(w: number, h: number, stride: number, ptr: number, layer: number, heap: Uint8Array): void {
-    const gl = this._gl!
-    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, stride > 0 ? stride : w)
-    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, w, h, 1, gl.RED, gl.UNSIGNED_BYTE, heap, ptr)
-  }
-
-  private _uploadMask(img: RawASSImage, layer: number, heap: Uint8Array): void {
-    this._uploadMaskRegion(img.w, img.h, img.stride, img.bitmap, layer, heap)
-  }
-
-  renderRawAssImages(images: RawASSImage[], heap: Uint8Array, width: number, height: number): void {
-    if (!this._gl || !this._program || !this._maskArray || !this._instanceBuffer || !this._vao) return
-    this.updateSize(width, height)
-    let maxW = 0
-    let maxH = 0
-    for (const img of images) {
-      if (img.w > maxW) maxW = img.w
-      if (img.h > maxH) maxH = img.h
-    }
-    const layerCap = this._ensureTextureArray(maxW, maxH, Math.min(images.length, RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS))
-    if (layerCap === 0) throw new Error('Raw ASS masks exceed the GPU texture budget')
-
-    const gl = this._gl
-    gl.clearColor(0, 0, 0, 0)
-    gl.clear(gl.COLOR_BUFFER_BIT)
-    if (!images.length) return
-    gl.useProgram(this._program)
-    gl.uniform2f(this._resolutionLoc, width, height)
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._maskArray)
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
-
-    let imageIndex = 0
-    while (imageIndex < images.length) {
-      let count = 0
-      while (imageIndex < images.length && count < layerCap) {
-        const img = images[imageIndex++]
-        if (img.w <= 0 || img.h <= 0 || img.bitmap <= 0) continue
-        const color = img.color >>> 0
-        const opacity = (255 - (color & 0xff)) / 255
-        if (opacity <= 0) continue
-        this._uploadMask(img, count, heap)
-        const off = count * RAW_ASS_INSTANCE_FLOATS
-        this._instanceData[off] = img.dst_x
-        this._instanceData[off + 1] = img.dst_y
-        this._instanceData[off + 2] = img.w
-        this._instanceData[off + 3] = img.h
-        this._instanceData[off + 4] = img.w
-        this._instanceData[off + 5] = img.h
-        this._instanceData[off + 6] = count
-        this._instanceData[off + 7] = 0
-        this._instanceData[off + 8] = ((color >>> 24) & 0xff) / 255
-        this._instanceData[off + 9] = ((color >>> 16) & 0xff) / 255
-        this._instanceData[off + 10] = ((color >>> 8) & 0xff) / 255
-        this._instanceData[off + 11] = opacity
-        count++
-      }
-      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0)
-      if (count === 0) continue
-      gl.bindBuffer(gl.ARRAY_BUFFER, this._instanceBuffer)
-      gl.bufferData(gl.ARRAY_BUFFER, this._instanceData.subarray(0, count * RAW_ASS_INSTANCE_FLOATS), gl.DYNAMIC_DRAW)
-      gl.bindVertexArray(this._vao)
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count)
-      gl.bindVertexArray(null)
-    }
-  }
-
-  renderRawAssMetadata(meta: Int32Array, imageCount: number, heap: Uint8Array, width: number, height: number): number {
-    if (!this._gl || !this._program || !this._maskArray || !this._instanceBuffer || !this._vao) return 0
-    this.updateSize(width, height)
-
-    let maxW = 0
-    let maxH = 0
-    let validImages = 0
-    for (let i = 0; i < imageCount; i++) {
-      const off = i * RAW_RRC_IMG_STRIDE
-      const w = meta[off + 2]
-      const h = meta[off + 3]
-      const ptr = meta[off + 4]
-      if (w <= 0 || h <= 0 || ptr <= 0) continue
-      const color = meta[off + 5] >>> 0
-      if (255 - (color & 0xff) <= 0) continue
-      if (w > maxW) maxW = w
-      if (h > maxH) maxH = h
-      validImages++
-    }
-
-    const layerCap = this._ensureTextureArray(maxW, maxH, Math.min(validImages, RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS))
-    if (layerCap === 0) throw new Error('Raw ASS masks exceed the GPU texture budget')
-
-    const gl = this._gl
-    gl.clearColor(0, 0, 0, 0)
-    gl.clear(gl.COLOR_BUFFER_BIT)
-    if (validImages === 0) return 0
-
-    gl.useProgram(this._program)
-    gl.uniform2f(this._resolutionLoc, width, height)
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._maskArray)
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
-
-    let imageIndex = 0
-    let pixels = 0
-    while (imageIndex < imageCount) {
-      let count = 0
-      while (imageIndex < imageCount && count < layerCap) {
-        const metaOffset = imageIndex++ * RAW_RRC_IMG_STRIDE
-        const w = meta[metaOffset + 2]
-        const h = meta[metaOffset + 3]
-        const ptr = meta[metaOffset + 4]
-        if (w <= 0 || h <= 0 || ptr <= 0) continue
-        const color = meta[metaOffset + 5] >>> 0
-        const opacity = (255 - (color & 0xff)) / 255
-        if (opacity <= 0) continue
-
-        const stride = meta[metaOffset + 6]
-        this._uploadMaskRegion(w, h, stride, ptr, count, heap)
-
-        const off = count * RAW_ASS_INSTANCE_FLOATS
-        this._instanceData[off] = meta[metaOffset]
-        this._instanceData[off + 1] = meta[metaOffset + 1]
-        this._instanceData[off + 2] = w
-        this._instanceData[off + 3] = h
-        this._instanceData[off + 4] = w
-        this._instanceData[off + 5] = h
-        this._instanceData[off + 6] = count
-        this._instanceData[off + 7] = 0
-        this._instanceData[off + 8] = ((color >>> 24) & 0xff) / 255
-        this._instanceData[off + 9] = ((color >>> 16) & 0xff) / 255
-        this._instanceData[off + 10] = ((color >>> 8) & 0xff) / 255
-        this._instanceData[off + 11] = opacity
-        pixels += w * h
-        count++
-      }
-      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0)
-      if (count === 0) continue
-      gl.bindBuffer(gl.ARRAY_BUFFER, this._instanceBuffer)
-      gl.bufferData(gl.ARRAY_BUFFER, this._instanceData.subarray(0, count * RAW_ASS_INSTANCE_FLOATS), gl.DYNAMIC_DRAW)
-      gl.bindVertexArray(this._vao)
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count)
-      gl.bindVertexArray(null)
-    }
-
-    return pixels
-  }
-
-  setCanvasColorSpace(colorSpace: CanvasColorSpace, _hdr?: boolean): void {
-    if (this._gl) applyWebGL2ColorSpace(this._gl, colorSpace)
-  }
-
-  destroy(): void {
-    const gl = this._gl
-    if (gl) {
-      gl.deleteProgram(this._program)
-      gl.deleteVertexArray(this._vao)
-      gl.deleteBuffer(this._instanceBuffer)
-      gl.deleteTexture(this._maskArray)
-      gl.deleteProgram(this._atlasProgram)
-      gl.deleteVertexArray(this._atlasVao)
-      gl.deleteBuffer(this._atlasInstanceBuffer)
-      gl.deleteTexture(this._atlasTexture)
-    }
-    if (this._canvas && this._onContextLost && this._onContextRestored) {
-      this._canvas.removeEventListener('webglcontextlost', this._onContextLost)
-      this._canvas.removeEventListener('webglcontextrestored', this._onContextRestored)
-    }
-    this._onContextLost = null
-    this._onContextRestored = null
-    this.onContextLost = null
-    this.onContextRestored = null
-    this._canvas = null
-    this._gl = null
-    this._program = null
-    this._vao = null
-    this._instanceBuffer = null
-    this._maskArray = null
-    this._atlasProgram = null
-    this._atlasVao = null
-    this._atlasInstanceBuffer = null
-    this._atlasTexture = null
-  }
 }
 
 /** Worker compositor of the raw ASS_Image path; both draw the libass atlas. */
@@ -1253,11 +565,7 @@ const prewarmRenderer = (time: number, generation: number = trackLifecycle.gener
   const handle = requireHandle()
   ensureRenderCollectBuffer(PREWARM_MAX_IMAGES)
 
-  if (blendMode === 'wasm') {
-    api.renderBlendCollect(handle, time, 0, rrcBufPtr, rrcBufCapacity)
-  } else {
-    api.renderImageCollect(handle, time, 0, rrcBufPtr, rrcBufCapacity)
-  }
+  runPrewarmRender(api, handle, time, blendMode, rrcBufPtr, rrcBufCapacity, RRC_HEADER_INTS)
 
   // Prewarming uses the visible libass renderer and can advance libass'
   // internal changed-frame baseline without painting the result. Force the next
@@ -1289,17 +597,18 @@ const getTrackEventTimeRange = (): { start: number; end: number } | null => {
   }
 }
 
-const getFirstEventStartTime = (): number | null => {
-  return getTrackEventTimeRange()?.start ?? null
-}
-
-let emptyWindowFrom = -1
-let emptyWindowUntil = -1
+let emptyWindowValid = false
+let emptyWindowFromMs = 0
+let emptyWindowUntilMs = 0
+let lastFrameWasEmpty = false
 
 const invalidateEmptyWindow = (): void => {
-  emptyWindowFrom = -1
-  emptyWindowUntil = -1
+  emptyWindowValid = false
+  emptyWindowFromMs = 0
+  emptyWindowUntilMs = 0
+  lastFrameWasEmpty = false
   lastRenderedRequestTime = Number.NaN
+  lastRenderTarget = null
 }
 
 const markNextRenderForced = (): void => {
@@ -1313,18 +622,30 @@ const consumeNextRenderForce = (): 0 | 1 => {
   return 1
 }
 
-const computeEmptyWindow = (time: number): void => {
-  if (!akariSubHandle || !_Module) return
+const computeEmptyWindow = (time: number, nowMs: number): boolean => {
+  if (!akariSubHandle) return false
 
+  if (cueTracking) {
+    const window = cueIndex.findEmptyWindow(nowMs)
+    if (!window) return false
+    emptyWindowValid = true
+    emptyWindowFromMs = window.fromMs
+    emptyWindowUntilMs = window.untilMs
+    return false
+  }
+
+  if (!_Module) return false
   const outPtr = _Module._malloc(Int32Array.BYTES_PER_ELEMENT)
-  if (!outPtr) return
+  if (!outPtr) return false
 
   try {
-    if (!requireApi().getEmptyWindow(requireHandle(), time, outPtr)) return
+    if (!requireApi().getEmptyWindow(requireHandle(), time, outPtr)) return false
 
     const nextStart = new Int32Array(self.wasmMemory.buffer, outPtr, 1)[0]
-    emptyWindowFrom = time
-    emptyWindowUntil = nextStart < 0 ? Number.POSITIVE_INFINITY : nextStart / ASS_TIME_SCALE
+    emptyWindowValid = true
+    emptyWindowFromMs = nowMs
+    emptyWindowUntilMs = nextStart < 0 ? Number.POSITIVE_INFINITY : nextStart
+    return true
   } finally {
     _Module._free(outPtr)
   }
@@ -1359,12 +680,6 @@ const prewarmEntireTrack = async (generation: number): Promise<void> => {
   }
 
   prewarmRenderer(cappedEnd, generation)
-}
-
-const getWarmupAnchorTime = (fallbackTime: number): number => {
-  if (firstTrackEventStartTime == null) return fallbackTime
-  if (fallbackTime < firstTrackEventStartTime) return firstTrackEventStartTime
-  return fallbackTime
 }
 
 const stopWarmup = (): void => {
@@ -1661,11 +976,13 @@ const requireHandle = (): number => {
 
 // Fonts added via addFont are explicitly requested, so they should be attached (high priority).
 // A correlated acknowledgement prevents callers from treating rejected bytes as loaded.
-const readBoundedFontUrl = (url: string): Promise<Uint8Array> =>
+const readBoundedFontUrl = (url: string, signal?: AbortSignal): Promise<Uint8Array> =>
   fetchBoundedAsset(url, {
     maxBytes: MAX_FONT_BYTES,
     timeoutMs: FONT_FETCH_TIMEOUT_MS,
-    label: 'Font'
+    signal,
+    label: 'Font',
+    fetchImpl: nativeFetch
   })
 
 self.addFont = async ({ font, requestId }: { font: string | Uint8Array; requestId: number }): Promise<void> => {
@@ -1674,7 +991,17 @@ self.addFont = async ({ font, requestId }: { font: string | Uint8Array; requestI
       postMessage({ target: 'addFont', requestId, success: false, error: 'Font files are limited to 32 MiB' })
       return
     }
-    const success = writeFontToFS(bytes, false)
+    const remainingBudget = fontAcquisition.remainingBytes
+    if (remainingBudget <= 0 || bytes.byteLength > remainingBudget) {
+      postMessage({ target: 'addFont', requestId, success: false, error: 'Font budget exceeded' })
+      return
+    }
+    const retainedBytes = writeFontToFS(bytes, false, remainingBudget)
+    const success = retainedBytes > 0
+    if (success) {
+      fontAcquisition.chargeBytes(retainedBytes)
+      if (typeof font === 'string') fontAcquisition.markLoadedUrl(font, true)
+    }
     postMessage({
       target: 'addFont',
       requestId,
@@ -1683,7 +1010,7 @@ self.addFont = async ({ font, requestId }: { font: string | Uint8Array; requestI
     })
   }
   try {
-    respond(typeof font === 'string' ? await readBoundedFontUrl(font) : font)
+    respond(typeof font === 'string' ? await readBoundedFontUrl(font, workerLifecycleAbort.signal) : font)
   } catch (cause) {
     const error = cause instanceof Error ? cause.message : 'The font could not be read'
     postMessage({ target: 'addFont', requestId, success: false, error })
@@ -1692,6 +1019,7 @@ self.addFont = async ({ font, requestId }: { font: string | Uint8Array; requestI
 
 const notifyFontsSettled = (): void => {
   if (pendingFontFamilies.size > 0) return
+  fontReload.onBatchIdle()
   const waiters = fontWaiters
   fontWaiters = []
   for (const resolve of waiters) resolve()
@@ -1726,56 +1054,79 @@ const requireStreamingApi = (): AkariSubApi => {
 }
 
 const contentToText = (content: string | Uint8Array | ArrayBuffer): string => {
-  return typeof content === 'string' ? content : new TextDecoder('utf-8').decode(toUint8Array(content))
+  return typeof content === 'string' ? content : TEXT_DECODER.decode(toUint8Array(content))
 }
 
-const hasAnySubsetFonts = (): boolean => {
-  if (!availableFonts || !lazyFonts) return false
-  for (const source of Object.values(availableFonts)) {
-    if (fontFamilyHasSubsets(source)) return true
+const allAvailableFontsLoaded = (): boolean => {
+  if (!availableFonts) return true
+  for (const family in availableFonts) {
+    if (!Object.prototype.hasOwnProperty.call(availableFonts, family)) continue
+    const subsets = normalizeFontFamilySource(availableFonts[family])
+    for (let i = 0; i < subsets.length; i++) {
+      if (!loadedFontSubsets.has(subsetIdentity(family, i, subsets[i]))) return false
+    }
   }
-  return false
-}
-
-const hasUnloadedAvailableFonts = (): boolean => {
-  if (!availableFonts) return false
-  for (const [family, source] of Object.entries(availableFonts)) {
-    if (!fontMap_[family] || (lazyFonts && fontFamilyHasSubsets(source))) return true
-  }
-  return false
+  return true
 }
 
 const needsSubtitleFontScan = (): boolean => {
-  return useLocalFonts || hasUnloadedAvailableFonts()
+  return useLocalFonts || !allAvailableFontsLoaded()
 }
 
-const ingestSubtitleText = (content: string): void => {
+const ingestSubtitleText = (
+  content: string,
+  options?: { isFragment?: boolean; scanStyles?: boolean; scanFn?: boolean; scanCodepoints?: boolean }
+): void => {
+  if (!content) return
   if (!needsSubtitleFontScan()) return
   const scanText = stripEmbeddedAssetSections(content)
   if (!scanText) return
-  if (hasAnySubsetFonts()) {
-    const next = collectNeededScripts(scanText, neededFontScripts)
-    neededFontScripts.clear()
-    for (const script of next) neededFontScripts.add(script)
+  let codepoints: CodepointIndex | undefined
+  if (hasSubsettedAvailableFonts && lazyFonts && options?.scanCodepoints !== false) {
+    const recordAscii = hasAsciiUnicodeRangeSubsets || !neededFontScripts.has('latn')
+    codepoints = CodepointIndex.fromAss(scanText, neededFontScripts, recordAscii)
   }
-  processAvailableFonts(scanText)
-  if (hasAnySubsetFonts()) {
-    loadMatchingFontSubsets(scanText)
+  processAvailableFonts(scanText, options, codepoints)
+  if (hasSubsettedAvailableFonts && lazyFonts && options?.scanCodepoints !== false) {
+    loadMatchingFontSubsets(codepoints)
   }
 }
 
-const loadMatchingFontSubsets = (text?: string): void => {
+const ingestEventTexts = (texts: readonly string[]): void => {
+  if (texts.length === 0) return
+  if (!useLocalFonts && allAvailableFontsLoaded()) return
+  let codepoints: CodepointIndex | undefined
+  if (hasSubsettedAvailableFonts && lazyFonts) {
+    const recordAscii = hasAsciiUnicodeRangeSubsets || !neededFontScripts.has('latn')
+    codepoints = new CodepointIndex()
+    for (let i = 0; i < texts.length; i++) {
+      const text = texts[i]
+      if (text) codepoints.addAssText(text, neededFontScripts, recordAscii)
+    }
+  }
+  const families = extractEventFontFamilies(texts)
+  for (const family of families) {
+    findAvailableFonts(family, codepoints)
+  }
+  if (hasSubsettedAvailableFonts && lazyFonts) {
+    loadMatchingFontSubsets(codepoints)
+  }
+}
+
+const loadMatchingFontSubsets = (codepoints?: CodepointIndex): void => {
   if (!availableFonts) return
   for (const [family, source] of Object.entries(availableFonts)) {
     if (!fontMap_[family]) continue
     const subsets = lazyFonts
-      ? matchFontSubsets(family, source, neededFontScripts, text)
-      : normalizeFontFamilySource(source).map((subset, index) => ({
-          family,
-          index,
-          subset,
-          identity: `${family}#${index}`
-        }))
+      ? matchFontSubsets(family, source, neededFontScripts, codepoints, loadedFontSubsets)
+      : normalizeFontFamilySource(source)
+          .map((subset, index) => ({
+            family,
+            index,
+            subset,
+            identity: subsetIdentity(family, index, subset)
+          }))
+          .filter((match) => !loadedFontSubsets.has(match.identity))
     for (const match of subsets) {
       loadFontSubset(match.family, match.identity, match.subset.src)
     }
@@ -1802,24 +1153,33 @@ self.localFontResult = ({ font, success }: { font: string; success: boolean }): 
   else missingLocalFonts.add(font)
 }
 
-/** Start a new font-acquisition generation: drop queued fetches and reset per-track budgets. */
+const fontAcquisition = createFontAcquisition({
+  fetchFont: readBoundedFontUrl,
+  admitFont: (bytes, isFallback) => writeFontToFS(bytes, isFallback) > 0,
+  admitFontBytes: (bytes, isFallback, remainingBudget) => writeFontToFS(bytes, isFallback, remainingBudget),
+  onBatchIdle: () => fontReload.onBatchIdle(),
+  maxConcurrent: MAX_CONCURRENT_FONT_FETCHES,
+  maxRuntimeBytes: MAX_RUNTIME_FONT_BYTES
+})
+
+/** Start a new font-acquisition generation: abort in-flight fetches, drop queued ones, and reset per-track budgets. */
 const resetFontAcquisition = (): void => {
-  fontGeneration++
   requestedFontFamilies.clear()
   requestedLocalFonts.clear()
-  for (const start of queuedFontFetches.splice(0)) start()
+  fontAcquisition.reset()
 }
 
-const findAvailableFonts = (font: string): void => {
+const findAvailableFonts = (font: string, codepoints?: CodepointIndex): void => {
   font = font.trim().toLowerCase()
   if (font.startsWith('@')) font = font.substring(1)
+  if (!font) return
 
   if (!requestedFontFamilies.has(font)) {
     if (requestedFontFamilies.size >= MAX_FONT_FAMILIES_PER_TRACK) return
     requestedFontFamilies.add(font)
   }
 
-  const source = availableFonts[font]
+  const source = availableFonts?.[font]
   if (!source) {
     if (fontMap_[font]) return
     if (
@@ -1840,19 +1200,19 @@ const findAvailableFonts = (font: string): void => {
   }
 
   const matches = lazyFonts
-    ? matchFontSubsets(font, source, neededFontScripts)
-    : normalizeFontFamilySource(source).map((subset, index) => ({
-        family: font,
-        index,
-        subset,
-        identity: `${font}#${index}`
-      }))
+    ? matchFontSubsets(font, source, neededFontScripts, codepoints, loadedFontSubsets)
+    : normalizeFontFamilySource(source)
+        .map((subset, index) => ({
+          family: font,
+          index,
+          subset,
+          identity: subsetIdentity(font, index, subset)
+        }))
+        .filter((match) => !loadedFontSubsets.has(match.identity))
 
   if (matches.length === 0) {
-    const unconstrained = normalizeFontFamilySource(source).filter(
-      (subset) => subset.unicodeRange == null && (subset.scripts == null || subset.scripts.length === 0)
-    )
-    if (unconstrained.length === 0) return
+    if (hasSubsettedAvailableFonts) fontMap_[font] = true
+    return
   }
 
   for (const match of matches) {
@@ -1866,181 +1226,139 @@ const asyncWrite = (
   settled?: (success: boolean) => void
 ): void => {
   if (typeof font === 'string') {
-    const generation = fontGeneration
-    const run = (): void => {
-      if (generation !== fontGeneration) {
-        settled?.(false)
-        return
-      }
-      activeFontFetches++
-      void readBoundedFontUrl(font)
-        .then((fontData) => {
-          runtimeFontBytes += fontData.byteLength
-          if (runtimeFontBytes > MAX_RUNTIME_FONT_BYTES) {
-            runtimeFontBytes -= fontData.byteLength
-            throw new Error('Font budget exceeded')
-          }
-          const success = writeFontToFS(fontData, isFallback)
-          if (!success) runtimeFontBytes -= fontData.byteLength
-          settled?.(success)
-        })
-        .catch((error) => {
-          console.error(error)
-          settled?.(false)
-        })
-        .finally(() => {
-          activeFontFetches--
-          queuedFontFetches.shift()?.()
-        })
-    }
-    if (activeFontFetches < MAX_CONCURRENT_FONT_FETCHES) run()
-    else queuedFontFetches.push(run)
+    fontAcquisition.fetch(font, isFallback, settled)
   } else {
-    const success = writeFontToFS(font, isFallback)
-    settled?.(success)
+    const remainingBudget = fontAcquisition.remainingBytes
+    const retainedBytes =
+      remainingBudget > 0 && font.byteLength <= remainingBudget ? writeFontToFS(font, isFallback, remainingBudget) : 0
+    if (retainedBytes > 0) fontAcquisition.chargeBytes(retainedBytes)
+    settled?.(retainedBytes > 0)
   }
 }
 
-const fontReload = createFontReloadScheduler(() => {
-  if (akariSubHandle) {
-    requireApi().reloadFonts(akariSubHandle)
-    markNextRenderForced()
+const isFontBatchActive = (): boolean =>
+  fontAcquisition.activeFetches > 0 || fontAcquisition.queuedFetches > 0 || pendingFontFamilies.size > 0
+
+const fontReload = createFontReloadScheduler(
+  () => {
+    if (akariSubHandle) {
+      requireApi().reloadFonts(akariSubHandle)
+      markNextRenderForced()
+    }
+  },
+  {
+    delayMs: 16,
+    batchDelayMs: 250,
+    isBatchActive: isFontBatchActive
   }
-})
+)
 const scheduleReloadFonts = fontReload.schedule
 // Every runtime font write schedules a reload, so flushing only reloads when one is pending.
 const flushFontReload = fontReload.flush
 
-/**
- * Add a font as an embedded font via ass_add_font.
- * Embedded fonts have higher priority than fontconfig fonts in libass.
- */
-const addFontAsEmbedded = (uint8: Uint8Array, name: string): boolean => {
-  if (!_Module || !akariSubHandle) {
-    if (debug) console.warn('[AkariSub] Cannot add embedded font, module or AkariSub not ready:', name)
-    return false
+const allocateFontSlot = (isFallback: boolean): { parentDir: string; subDir: string; fontName: string } => {
+  if (isFallback) {
+    const id = fallbackFontId++
+    return { parentDir: '/fonts/fallback', subDir: `f-${id}`, fontName: `fallback-${id}` }
   }
-  if (uint8.byteLength > MAX_FONT_BYTES) {
-    if (debug) console.warn('[AkariSub] Rejected oversized embedded font:', name)
-    return false
-  }
-
-  try {
-    const api = requireApi()
-    const ptr = _Module._malloc(uint8.length)
-    if (!ptr) {
-      console.warn('[AkariSub] Failed to allocate memory for embedded font:', name)
-      return false
-    }
-
-    self.HEAPU8.set(uint8, ptr)
-
-    let handedToNative = false
-    let accepted = false
-    try {
-      accepted = withCString(name, (namePtr) => {
-        handedToNative = true
-        return api.addFont(akariSubHandle!, namePtr, ptr, uint8.length) === 1
-      })
-    } finally {
-      if (!handedToNative) _Module._free(ptr)
-    }
-    if (!accepted) {
-      if (debug) console.warn('[AkariSub] Rejected embedded font:', name)
-      return false
-    }
-    if (debug) console.log('[AkariSub] Added embedded font:', name, 'size:', uint8.length)
-    return true
-  } catch (e) {
-    console.warn('[AkariSub] Failed to add embedded font:', name, e)
-    return false
-  }
+  const id = attachedFontId++
+  return { parentDir: '/fonts/attached', subDir: `a-${id}`, fontName: `attached-${id}` }
 }
 
 /**
  * Admit a font through FreeType/libass before retaining a MEMFS copy.
+ * Returns the exact retained byte count (> 0 on success, 0 on rejection) so
+ * callers charge `runtimeFontBytes` accurately even when WOFF2 fonts are
+ * retained as decompressed SFNT.
  */
-const admitAndPersistFont = (uint8: Uint8Array, fontDir: string, fontFileName: string): boolean => {
-  if (!_Module || !akariSubHandle || !addFontAsEmbedded(uint8, fontFileName)) return false
-  try {
-    _Module.FS_createDataFile(fontDir, fontFileName, uint8, true, true, true)
-  } catch (e) {
-    console.warn('Failed to write font to filesystem:', fontDir + '/' + fontFileName, e)
+const admitAndPersistFont = (
+  uint8: Uint8Array,
+  parentDir: string,
+  subDir: string,
+  fontName: string,
+  maxRetainedBytes: number = 0
+): number => {
+  if (!_Module || !akariSubHandle) {
+    if (debug) console.warn('[AkariSub] Cannot add embedded font, module or AkariSub not ready:', fontName)
+    return 0
   }
-  return true
+  const result = admitAndPersistFontBytes(
+    {
+      api: requireApi(),
+      handle: akariSubHandle,
+      malloc: _Module._malloc,
+      free: _Module._free,
+      writeBytes: (bytes, ptr) => self.HEAPU8.set(bytes, ptr),
+      withCString,
+      createPath: _Module.FS_createPath,
+      createDataFile: _Module.FS_createDataFile
+    },
+    uint8,
+    parentDir,
+    subDir,
+    fontName,
+    MAX_FONT_BYTES,
+    maxRetainedBytes,
+    (message, cause) => {
+      if (cause !== undefined) console.warn(`[AkariSub] ${message}`, cause)
+      else console.warn(`[AkariSub] ${message}`)
+    }
+  )
+  if (!result.accepted) {
+    if (debug) console.warn('[AkariSub] Rejected embedded font:', fontName)
+    return 0
+  }
+  if (debug) console.log('[AkariSub] Added embedded font:', fontName, 'retained:', result.retainedBytes)
+  return result.retainedBytes
 }
 
 /**
  * Write an admitted font to the virtual filesystem so fontconfig can index it.
  * Fonts are written to separate directories based on priority:
- * - /fonts/attached: For attached/preloaded fonts (highest priority)
- * - /fonts/fallback: For fallback fonts
+ * - /fonts/attached/a-<id>/font: For attached/preloaded fonts (highest priority)
+ * - /fonts/fallback/f-<id>/font: For fallback fonts
+ * Returns the exact retained byte count (0 if rejected).
  */
-const writeFontToFS = (uint8: Uint8Array, isFallback: boolean = true): boolean => {
-  const fontDir = isFallback ? '/fonts/fallback' : '/fonts/attached'
-  const fontFileName = isFallback ? 'fallback-' + fallbackFontId++ : 'attached-' + attachedFontId++
+const writeFontToFS = (uint8: Uint8Array, isFallback: boolean = true, maxRetainedBytes: number = 0): number => {
+  const { parentDir, subDir, fontName } = allocateFontSlot(isFallback)
 
-  if (!admitAndPersistFont(uint8, fontDir, fontFileName)) return false
+  const retainedBytes = admitAndPersistFont(uint8, parentDir, subDir, fontName, maxRetainedBytes)
+  if (retainedBytes <= 0) return 0
   scheduleReloadFonts()
-  return true
+  return retainedBytes
 }
 
 /**
  * Immediate admitted-font write without debounced reload (for synchronous loading).
  */
 const writeFontToFSImmediate = (uint8: Uint8Array, isFallback: boolean = true): boolean => {
-  const fontDir = isFallback ? '/fonts/fallback' : '/fonts/attached'
-  const fontFileName = isFallback ? 'fallback-' + fallbackFontId++ : 'attached-' + attachedFontId++
+  const remainingBudget = fontAcquisition.remainingBytes
+  if (remainingBudget <= 0 || uint8.byteLength > remainingBudget) return false
 
-  const success = admitAndPersistFont(uint8, fontDir, fontFileName)
-  if (success && debug)
-    console.log('[AkariSub] Wrote admitted font to FS:', fontDir + '/' + fontFileName, 'size:', uint8.length)
-  return success
+  const { parentDir, subDir, fontName } = allocateFontSlot(isFallback)
+
+  const retainedBytes = admitAndPersistFont(uint8, parentDir, subDir, fontName, remainingBudget)
+  if (retainedBytes <= 0) return false
+  fontAcquisition.chargeBytes(retainedBytes)
+  if (debug)
+    console.log(
+      '[AkariSub] Wrote admitted font to FS:',
+      `${parentDir}/${subDir}/font`,
+      'retained:',
+      retainedBytes
+    )
+  return true
 }
 
-const processAvailableFonts = (content: string): void => {
-  if (!availableFonts) return
-  const cleanContent = stripEmbeddedAssetSections(content)
-  const isLargeFile = cleanContent.length > 500000
-  const eventsBounds = findEventsSectionBounds(cleanContent)
-  const eventsContent = eventsBounds ? cleanContent.slice(eventsBounds.start, eventsBounds.end) : ''
-
-  if (isLargeFile) {
-    const stylesMatch = cleanContent.match(/\[V4\+?\s*Styles?\][^\[]*(?=\[|$)/i)
-    if (stylesMatch) {
-      const stylesSection = stylesMatch[0]
-      const styleFontMatches = stylesSection.matchAll(/^Style:[^,]*,([^,]+)/gm)
-      for (const match of styleFontMatches) {
-        findAvailableFonts(match[1].trim())
-      }
-    }
-
-    if (eventsContent) {
-      const fnMatches = eventsContent.matchAll(/\\fn([^\\}]*?)[\\}]/g)
-      let count = 0
-      for (const match of fnMatches) {
-        findAvailableFonts(match[1])
-        if (++count >= 1000) break
-      }
-    }
-  } else {
-    const sections = parseAss(cleanContent, true)
-
-    for (let i = 0; i < sections.length; i++) {
-      for (let j = 0; j < sections[i].body.length; j++) {
-        const entry = sections[i].body[j]
-        if (entry.key === 'Style' && typeof entry.value === 'object' && !Array.isArray(entry.value)) {
-          findAvailableFonts((entry.value as Record<string, string>).Fontname)
-        }
-      }
-    }
-
-    if (eventsContent) {
-      const fnMatches = eventsContent.matchAll(/\\fn([^\\}]*?)[\\}]/g)
-      for (const match of fnMatches) {
-        findAvailableFonts(match[1])
-      }
-    }
+const processAvailableFonts = (
+  content: string,
+  options?: { isFragment?: boolean; scanStyles?: boolean; scanFn?: boolean },
+  codepoints?: CodepointIndex
+): void => {
+  if (!availableFonts && !useLocalFonts) return
+  const families = extractAssFontFamilies(content, options)
+  for (const family of families) {
+    findAvailableFonts(family, codepoints)
   }
 }
 
@@ -2062,22 +1380,26 @@ const publishPartialTrack = (text: string): boolean => {
   createTrackFromString(content)
   syncTotalEventsMetric()
   rebuildCueTimes()
-  firstTrackEventStartTime = getFirstEventStartTime()
   subtitleColorSpace = libassYCbCrMap[requireApi().getTrackColorSpace(requireHandle())]
+  updateActiveColorMatrix()
   markNextRenderForced()
   postMessage({ target: 'verifyColorSpace', subtitleColorSpace })
   return true
 }
 
-const scanAssFonts = (fragment: string): void => {
+const scanAssFonts = (
+  fragment: string,
+  options?: { isFragment?: boolean; scanStyles?: boolean; scanFn?: boolean; scanCodepoints?: boolean }
+): void => {
   if (!fragment) return
-  ingestSubtitleText(fragment)
+  ingestSubtitleText(fragment, options)
 }
 
 const rebuildCueTimes = (): void => {
   if (!cueTracking || !akariSubHandle) {
     cueTimes = EMPTY_CUE_TIMES
     cueTimeCount = 0
+    cueIndex.clear()
     return
   }
 
@@ -2091,6 +1413,7 @@ const rebuildCueTimes = (): void => {
   }
   cueTimes = next
   cueTimeCount = count
+  cueIndex.setSource(cueTimes, count)
 }
 
 /**
@@ -2109,14 +1432,17 @@ const extendCueTimes = (): void => {
     const last = known - 1
     if (
       api.eventGetInt(handle, last, EVENT_INT_FIELDS.Start) !== cueTimes[last * 2] ||
-      api.eventGetInt(handle, last, EVENT_INT_FIELDS.Duration) !== cueTimes[last * 2 + 1]
+      api.eventGetInt(handle, last, EVENT_INT_FIELDS.Duration) !== cueTimes[last * 2 + 1] ||
+      (known > 1 &&
+        (api.eventGetInt(handle, 0, EVENT_INT_FIELDS.Start) !== cueTimes[0] ||
+          api.eventGetInt(handle, 0, EVENT_INT_FIELDS.Duration) !== cueTimes[1]))
     ) {
       return rebuildCueTimes()
     }
   }
   if (count === known) return
   if (count * 2 > cueTimes.length) {
-    const grown = new Int32Array(Math.max(count * 2, cueTimes.length * 2))
+    const grown = new Int32Array(Math.max(count * 2, cueTimes.length * 2, 32))
     grown.set(cueTimes.subarray(0, known * 2))
     cueTimes = grown
   }
@@ -2125,6 +1451,20 @@ const extendCueTimes = (): void => {
     cueTimes[i * 2 + 1] = api.eventGetInt(handle, i, EVENT_INT_FIELDS.Duration)
   }
   cueTimeCount = count
+  cueIndex.appendFromSource(cueTimes, count)
+}
+
+const updateCueTime = (index: number): void => {
+  if (!cueTracking || !akariSubHandle) return
+  if (index < 0 || index >= cueTimeCount) {
+    rebuildCueTimes()
+    return
+  }
+  const api = requireApi()
+  const handle = requireHandle()
+  cueTimes[index * 2] = api.eventGetInt(handle, index, EVENT_INT_FIELDS.Start)
+  cueTimes[index * 2 + 1] = api.eventGetInt(handle, index, EVENT_INT_FIELDS.Duration)
+  cueIndex.invalidate()
 }
 
 const readCueEvent = (index: number): CueEvent => {
@@ -2153,10 +1493,20 @@ const readCueEvent = (index: number): CueEvent => {
 const emitCueChanges = (time: number): void => {
   if (!cueTracking) return
   const nowMs = toLibassTimestampMs(time)
+  if (cueIndex.isActiveWindowHit(nowMs)) return
+
+  const activeIndices = cueIndex.queryActive(nowMs)
+  if (activeIndices.length === 0) {
+    if (lastActiveCues.size === 0) return
+    const exited = [...lastActiveCues.values()]
+    lastActiveCues.clear()
+    postMessage({ target: 'cues', time, entered: [], exited })
+    return
+  }
+
   const next = new Map<number, CueEvent>()
-  for (let i = 0; i < cueTimeCount * 2; i += 2) {
-    if (!isCueActiveAt(cueTimes[i], cueTimes[i + 1], nowMs)) continue
-    const index = i / 2
+  for (let i = 0; i < activeIndices.length; i++) {
+    const index = activeIndices[i]
     next.set(index, lastActiveCues.get(index) ?? readCueEvent(index))
   }
 
@@ -2171,6 +1521,7 @@ const resetCueState = (time: number): void => {
     lastActiveCues.clear()
     cueTimes = EMPTY_CUE_TIMES
     cueTimeCount = 0
+    cueIndex.clear()
     return
   }
   if (lastActiveCues.size > 0) {
@@ -2184,6 +1535,7 @@ const resetCueState = (time: number): void => {
   lastActiveCues = new Map()
   cueTimes = EMPTY_CUE_TIMES
   cueTimeCount = 0
+  cueIndex.clear()
 }
 
 const loadSubtitleUrl = async (
@@ -2192,9 +1544,10 @@ const loadSubtitleUrl = async (
   isCurrent: () => boolean,
   onPartialTrack?: (text: string) => void,
   announcePartial = true
-): Promise<{ content: string | Uint8Array; emittedPartialReady: boolean }> => {
+): Promise<{ content: string | Uint8Array; emittedPartialReady: boolean; fontsScanned: boolean }> => {
+  const needsTextOutput = clampPos || dropAllBlur
   const needsFontScan = needsSubtitleFontScan()
-  const needsStreamingDecode = needsFontScan || (announcePartial && !!onPartialTrack)
+  const needsStreamingDecode = needsTextOutput || needsFontScan || (announcePartial && !!onPartialTrack)
   const decoder = needsStreamingDecode ? new AssStreamDecoder() : null
   let emittedPartialReady = false
   let seenBytes = 0
@@ -2207,40 +1560,57 @@ const loadSubtitleUrl = async (
     if (debug) console.log('[AkariSub] Emitting partial_ready while the subtitle asset is still loading')
   }
 
+  let scannedAllChunks = true
   const bytes = await fetchBoundedAsset(url, {
     maxBytes: maxSubtitleBytes,
     timeoutMs: SUBTITLE_FETCH_TIMEOUT_MS,
     signal,
     label: 'Subtitle',
+    fetchImpl: nativeFetch,
+    collectBytes: !needsTextOutput,
     onChunk: (chunk, info) => {
       if (!isCurrent()) return
       seenBytes = Math.max(seenBytes, info.offset + chunk.byteLength)
       const moreComing = info.total != null && seenBytes < info.total
 
-      if (decoder && (needsFontScan || (announcePartial && !emittedPartialReady && !!onPartialTrack))) {
-        const { completeText, newComplete } = decoder.push(chunk)
+      if (decoder && (needsTextOutput || needsFontScan || (announcePartial && !emittedPartialReady && !!onPartialTrack))) {
+        const { newComplete } = decoder.push(chunk)
+        // Defer font scanning and partial_ready until WASM/libass is ready so
+        // startup prefetch matches main's event ordering and never emits
+        // partial_ready if WASM loading fails.
+        if (!akariSubHandle) {
+          scannedAllChunks = false
+          return
+        }
         if (needsFontScan && newComplete) {
+          const scanOpts = {
+            isFragment: true,
+            scanStyles: true,
+            scanFn: decoder.seenEvents,
+            scanCodepoints: decoder.seenEvents
+          }
           if (inEmbeddedAssets) {
             const resumed = stripLeadingEmbeddedAssetTail(newComplete)
             if (resumed !== null) {
               inEmbeddedAssets = false
-              if (resumed) scanAssFonts(resumed)
+              if (resumed) scanAssFonts(resumed, scanOpts)
               if (endsInsideEmbeddedAssets(resumed)) inEmbeddedAssets = true
             }
           } else {
-            scanAssFonts(newComplete)
+            scanAssFonts(newComplete, scanOpts)
             if (endsInsideEmbeddedAssets(newComplete)) inEmbeddedAssets = true
           }
         }
         if (moreComing && !emittedPartialReady && announcePartial) {
-          if (onPartialTrack && hasRenderableAssPrefix(completeText)) {
-            onPartialTrack(completeText)
+          if (onPartialTrack && decoder.hasRenderablePrefix) {
+            onPartialTrack(decoder.getCompleteText())
             emitPartialReady()
           } else if ((info.total ?? 0) > LARGE_SUBTITLE_BYTES) {
             emitPartialReady()
           }
         }
       } else if (moreComing && !emittedPartialReady && announcePartial && (info.total ?? 0) > LARGE_SUBTITLE_BYTES) {
+        if (!akariSubHandle) return
         emitPartialReady()
       }
     }
@@ -2250,10 +1620,29 @@ const loadSubtitleUrl = async (
     throw new DOMException('The operation was aborted.', 'AbortError')
   }
 
-  if (!clampPos && !dropAllBlur) {
-    return { content: bytes, emittedPartialReady }
+  if (decoder) {
+    const { content, tail } = decoder.finishWithTail()
+    if (needsFontScan && scannedAllChunks && akariSubHandle && tail) {
+      const scanOpts = {
+        isFragment: true,
+        scanStyles: true,
+        scanFn: decoder.seenEvents,
+        scanCodepoints: decoder.seenEvents
+      }
+      if (inEmbeddedAssets) {
+        const resumed = stripLeadingEmbeddedAssetTail(tail)
+        if (resumed) scanAssFonts(resumed, scanOpts)
+      } else {
+        scanAssFonts(tail, scanOpts)
+      }
+    }
+    if (needsTextOutput) {
+      return { content, emittedPartialReady, fontsScanned: !needsFontScan || (scannedAllChunks && akariSubHandle !== 0) }
+    }
+    return { content: bytes, emittedPartialReady, fontsScanned: !needsFontScan || (scannedAllChunks && akariSubHandle !== 0) }
   }
-  return { content: new TextDecoder('utf-8').decode(bytes), emittedPartialReady }
+
+  return { content: bytes, emittedPartialReady, fontsScanned: !needsFontScan }
 }
 
 const finishTrackLoad = (requestId?: number): void => {
@@ -2261,8 +1650,8 @@ const finishTrackLoad = (requestId?: number): void => {
   const handle = requireHandle()
   syncTotalEventsMetric()
   rebuildCueTimes()
-  firstTrackEventStartTime = getFirstEventStartTime()
   subtitleColorSpace = libassYCbCrMap[api.getTrackColorSpace(handle)]
+  updateActiveColorMatrix()
   markNextRenderForced()
   postMessage({ target: 'verifyColorSpace', subtitleColorSpace })
   postMessage({ target: 'trackReady', requestId })
@@ -2273,16 +1662,26 @@ self.setTrack = ({ content }: { content: string | Uint8Array | ArrayBuffer }): v
 self.setEncryptedTrack = ({ content }: { content: EncryptedSubtitleContent }): Promise<void> =>
   trackLifecycle.setEncrypted(content)
 
-self.getColorSpace = (): void => {
+self.getColorSpace = (data?: {
+  videoColorSpace?: string | null
+  applyColorMatrixInWorker?: boolean
+}): void => {
+  applyVideoColorConversion(data?.videoColorSpace, data?.applyColorMatrixInWorker, true)
   postMessage({ target: 'verifyColorSpace', subtitleColorSpace })
 }
 
 self.freeTrack = (): void => {
   stopWarmup()
+  renderScheduler.cancelPausedRender()
+  renderScheduler.resetThrottle()
   trackLifecycle.invalidate()
-  firstTrackEventStartTime = null
+  transferBufferPool.clear()
+  preparedScratch.clear()
+  sabScratch.clear()
   protectedTrackContent = false
   overrideStyleIndex = -1
+  subtitleColorSpace = null
+  updateActiveColorMatrix()
   const api = requireApi()
   const handle = requireHandle()
   api.removeTrack(handle)
@@ -2312,13 +1711,14 @@ const afterStreamingMutation = (incremental = false): void => {
   syncTotalEventsMetric()
   if (incremental) extendCueTimes()
   else rebuildCueTimes()
-  firstTrackEventStartTime = getFirstEventStartTime()
   markNextRenderForced()
 }
 
 self.initStreamingTrack = ({ options }: { options: StreamingTrackOptions }): void => {
   resetFontAcquisition()
   stopWarmup()
+  renderScheduler.cancelPausedRender()
+  renderScheduler.resetThrottle()
   trackLifecycle.invalidate()
   protectedTrackContent = false
   resetCueState(lastCurrentTime)
@@ -2346,7 +1746,7 @@ self.appendSubtitleData = ({ content }: { content: string | Uint8Array | ArrayBu
   const api = requireStreamingApi()
   assertStreamingPacket(content)
   assertStreamingCapacity()
-  ingestSubtitleText(contentToText(content))
+  ingestSubtitleText(contentToText(content), { isFragment: true })
   withProcessBytes(content, (ptr, size) => {
     api.processData(requireHandle(), ptr, size)
   })
@@ -2365,7 +1765,7 @@ self.appendSubtitleChunk = ({
   const api = requireStreamingApi()
   assertStreamingPacket(content)
   assertStreamingCapacity()
-  ingestSubtitleText(contentToText(content))
+  ingestSubtitleText(contentToText(content), { isFragment: true })
   const startMs = toLibassTimestampMs(start)
   const durationMs = toLibassTimestampMs(duration)
   withProcessBytes(content, (ptr, size) => {
@@ -2379,11 +1779,13 @@ self.appendEvents = ({ events }: { events: Partial<ASSEvent>[] }): void => {
   const handle = requireHandle()
   assertStreamingEventBatch(events)
   assertStreamingCapacity(events.length)
+  const texts: string[] = []
   for (const event of events) {
-    if (event.Text) ingestSubtitleText(event.Text)
+    if (event.Text) texts.push(event.Text)
     const index = api.allocEvent(handle)
     if (index >= 0) applyEventFields(index, event)
   }
+  if (texts.length > 0) ingestEventTexts(texts)
   afterStreamingMutation(true)
 }
 
@@ -2454,6 +1856,8 @@ const trackLifecycle = new TrackLifecycle({
   changed: generation => {
     resetFontAcquisition()
     stopWarmup()
+    renderScheduler.cancelPausedRender()
+    renderScheduler.resetThrottle()
     fullTrackWarmupGeneration = generation
     fullTrackWarmupPromise = null
     fullTrackWarmupStarted = false
@@ -2537,6 +1941,7 @@ const getRenderClockTime = (): number =>
 const setCurrentTime = (currentTime: number): void => {
   if (!Number.isFinite(currentTime)) return
 
+  const previousTime = projectedCurrentTime()
   lastCurrentTime = currentTime
   lastCurrentTimeReceivedAt = nowMs()
 
@@ -2544,16 +1949,21 @@ const setCurrentTime = (currentTime: number): void => {
     return
   }
 
-  if (!rafId) {
+  if (!_isPaused && Math.abs(currentTime - previousTime) > 0.25) {
+    renderScheduler.resetThrottle()
+  }
+
+  if (!renderScheduler.hasActiveRaf) {
     if (_isPaused) {
-      renderLoop()
+      renderScheduler.schedulePausedRender()
       return
     }
 
     if (nextIsRaf) {
-      rafId = requestAnimationFrame(renderLoop)
+      renderScheduler.scheduleRaf()
     } else {
-      renderLoop()
+      renderScheduler.resetThrottle()
+      renderScheduler.renderLoop(false)
       nextIsRaf = true
       setTimeout(() => {
         nextIsRaf = false
@@ -2572,22 +1982,18 @@ const setIsPaused = (isPaused: boolean): void => {
   if (onDemandRenderMode) {
     _isPaused = isPaused
     if (!isPaused) lastCurrentTimeReceivedAt = nowMs()
-    if (rafId) {
-      cancelAnimationFrame(rafId)
-      rafId = null
-    }
+    renderScheduler.destroy()
     return
   }
 
   _isPaused = isPaused
   if (isPaused) {
-    if (rafId) {
-      cancelAnimationFrame(rafId)
-      rafId = null
-    }
+    renderScheduler.cancelRaf()
   } else {
+    renderScheduler.cancelPausedRender()
+    renderScheduler.resetThrottle()
     lastCurrentTimeReceivedAt = nowMs()
-    rafId = requestAnimationFrame(renderLoop)
+    renderScheduler.scheduleRaf()
   }
 }
 
@@ -2696,6 +2102,11 @@ const render = (
     return
   }
 
+  const targetKind: 'demand' | 'prepare' = prepareId == null ? 'demand' : 'prepare'
+  if (lastRenderTarget !== null && lastRenderTarget !== targetKind) {
+    force = 1
+  }
+
   if (prepareId == null) {
     demandRenderTime = time
     demandRenderCached = false
@@ -2725,9 +2136,12 @@ const render = (
   lastRenderedRequestTime = time
   lastRenderedRequestWidth = self.width
   lastRenderedRequestHeight = self.height
+  lastRenderTarget = targetKind
+
+  const nowMs = toLibassTimestampMs(time)
 
   // Inside a known-empty window the output cannot change: skip the WASM call
-  if (!force && emptyWindowFrom >= 0 && time >= emptyWindowFrom && time < emptyWindowUntil) {
+  if (!force && emptyWindowValid && nowMs >= emptyWindowFromMs && nowMs < emptyWindowUntilMs) {
     metrics.cacheHits++
     if (prepareId == null) {
       demandRenderCached = true
@@ -2783,11 +2197,22 @@ const render = (
   const headerView = rrcHeaderView!
   const changed = headerView[0]
 
+  if (changed !== 0 || force) {
+    lastFrameWasEmpty = headerView[1] === 0
+  }
+
   // Frame produced no images: ask how long renders can be skipped.
-  if (headerView[1] === 0 && (emptyWindowFrom < 0 || time < emptyWindowFrom || time >= emptyWindowUntil)) {
-    computeEmptyWindow(time)
-    // computeEmptyWindow allocates, which can grow (and detach) the memory.
-    refreshRrcViews()
+  // When changed === 0 && !force, WASM render*Collect returns early with
+  // headerView[1] === 0 ("unchanged, skipped collect"), not "empty frame".
+  if (
+    (changed !== 0 || force || lastFrameWasEmpty) &&
+    headerView[1] === 0 &&
+    (!emptyWindowValid || nowMs < emptyWindowFromMs || nowMs >= emptyWindowUntilMs)
+  ) {
+    if (computeEmptyWindow(time, nowMs)) {
+      // The WASM fallback allocates, which can grow (and detach) the memory.
+      refreshRrcViews()
+    }
   }
 
   if (atlas && atlas.status !== 1) {
@@ -2855,12 +2280,28 @@ const render = (
       return paintImages({ images, buffers, times, requestId, renderEpoch, prepareId, time, presentationId })
     }
 
-    const useAsyncBitmapPath = asyncRender && prepareId == null
+    const bypassAsyncBitmapForDirectPut =
+      offscreenRender === true && !!offCanvasCtx && blendMode === 'wasm' && written <= 4
+    const useAsyncBitmapPath = asyncRender && prepareId == null && !bypassAsyncBitmapForDirectPut
+    const colorMatrix = activeColorMatrix
 
     if (useAsyncBitmapPath) {
       const promises = frameBitmapPromises
       promises.length = written
       const bitmapOptionsEnabled = asyncRenderOptions
+      const colorConverted = colorMatrix != null
+      const isSharedMemory =
+        typeof SharedArrayBuffer !== 'undefined' && self.wasmMemory.buffer instanceof SharedArrayBuffer
+      let frameSabScratch: Uint8ClampedArray<ArrayBuffer> | null = null
+      let sabOffset = 0
+      if (isSharedMemory && !hasBitmapBug) {
+        let totalBytes = 0
+        for (let i = 0; i < written; ++i) {
+          const metaOffset = i * RRC_IMG_STRIDE
+          totalBytes += meta[metaOffset + 2] * meta[metaOffset + 3] * 4
+        }
+        frameSabScratch = sabScratch.acquire(totalBytes)
+      }
 
       for (let i = 0; i < written; ++i) {
         const metaOffset = i * RRC_IMG_STRIDE
@@ -2874,13 +2315,20 @@ const render = (
         const pointer = meta[metaOffset + 4]
         const byteLength = item.w * item.h * 4
         let rawData = new Uint8ClampedArray(self.wasmMemory.buffer, pointer, byteLength)
+        let scratchSlice: Uint8ClampedArray<ArrayBuffer> | undefined
         if (hasBitmapBug) {
           // Browsers with the partial-bitmap bug mis-render ImageData backed
           // by a view into a larger buffer; give them a standalone copy.
           rawData = rawData.slice()
+        } else if (frameSabScratch) {
+          scratchSlice = frameSabScratch.subarray(sabOffset, sabOffset + byteLength)
+          sabOffset += byteLength
+        }
+        if (colorMatrix) {
+          applyColorMatrixToRgba(rawData, colorMatrix)
         }
 
-        const imageData = createSubtitleImageData(rawData, item.w, item.h)
+        const imageData = createSubtitleImageData(rawData, item.w, item.h, scratchSlice)
 
         promises[i] = bitmapOptionsEnabled
           ? createImageBitmap(imageData, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' })
@@ -2895,7 +2343,17 @@ const render = (
             images[i].image = bitmaps[i]
           }
           if (debug) times.JSBitmapGenerationTime = Date.now() - (times.JSRenderTime || 0)
-          paintImages({ images, buffers: bitmaps, times, requestId, renderEpoch, prepareId, time, presentationId })
+          paintImages({
+            images,
+            buffers: bitmaps,
+            times,
+            requestId,
+            renderEpoch,
+            prepareId,
+            time,
+            presentationId,
+            colorConverted
+          })
           return
         }
 
@@ -2927,17 +2385,28 @@ const render = (
       // transferable buffer instead of allocating/transferring one per image.
       let copyTarget: Uint8ClampedArray<ArrayBuffer> | null = null
       let copyOffset = 0
+      let recyclableBuffer = false
       // Both main-thread presentation and prepared snapshots need standalone
       // storage. In particular, Chromium cannot reliably snapshot a canvas
       // after ImageData uploads backed by the reusable WASM memory buffer.
-      if (!offCanvasCtx || prepareId != null) {
+      if (prepareId != null) {
         let totalBytes = 0
         for (let i = 0; i < written; ++i) {
           const metaOffset = i * RRC_IMG_STRIDE
           totalBytes += meta[metaOffset + 2] * meta[metaOffset + 3] * 4
         }
-        copyTarget = new Uint8ClampedArray(totalBytes)
-        buffers.push(copyTarget.buffer)
+        copyTarget = preparedScratch.acquire(totalBytes)
+      } else if (!offCanvasCtx) {
+        let totalBytes = 0
+        for (let i = 0; i < written; ++i) {
+          const metaOffset = i * RRC_IMG_STRIDE
+          totalBytes += meta[metaOffset + 2] * meta[metaOffset + 3] * 4
+        }
+        copyTarget = transferBufferPool.acquire(totalBytes)
+        if (totalBytes > 0) {
+          buffers.push(copyTarget.buffer)
+          recyclableBuffer = true
+        }
       }
 
       for (let i = 0; i < written; ++i) {
@@ -2954,12 +2423,26 @@ const render = (
           const byteLength = item.w * item.h * 4
           const copiedData = copyTarget.subarray(copyOffset, copyOffset + byteLength)
           copiedData.set(self.HEAPU8C.subarray(imagePtr, imagePtr + byteLength))
+          if (colorMatrix) {
+            applyColorMatrixToRgba(copiedData, colorMatrix)
+          }
           item.image = copiedData
           copyOffset += byteLength
         }
         images[i] = item
       }
-      paintImages({ images, buffers, times, requestId, renderEpoch, prepareId, time, presentationId })
+      paintImages({
+        images,
+        buffers,
+        times,
+        requestId,
+        renderEpoch,
+        prepareId,
+        time,
+        presentationId,
+        recyclableBuffer,
+        colorConverted: copyTarget != null && colorMatrix != null
+      })
     }
   } else {
     // Not drawn, but the pack result is current: upload it with the next draw.
@@ -2987,6 +2470,7 @@ self.demand = ({
   renderEpoch?: number
   presentationId?: number
 }): void => {
+  renderScheduler.cancelPausedRender()
   lastCurrentTime = time
   lastCurrentTimeReceivedAt = nowMs()
   if (presentationId != null) latestPresentationId = Math.max(latestPresentationId, presentationId)
@@ -3005,16 +2489,11 @@ self.prepare = ({
   renderEpoch: number
   force?: boolean
 }): void => {
+  renderScheduler.cancelPausedRender()
   render(time, force ? 1 : 0, undefined, renderEpoch, prepareId)
 }
 
-const renderLoop = (force?: boolean | number): void => {
-  rafId = null
-  render(getRenderClockTime(), force || consumeNextRenderForce())
-  if (!_isPaused) {
-    rafId = requestAnimationFrame(renderLoop)
-  }
-}
+// Worker RAF + paused-seek scheduler is instantiated right after the RAF helpers below.
 
 const paintRawAssImages = ({
   times,
@@ -3119,11 +2598,17 @@ const paintRawAssAtlas = ({
 const ensurePreparedCanvas = (): OffscreenCanvasRenderingContext2D => {
   const width = self.width
   const height = self.height
-  if (!preparedCanvas) preparedCanvas = new OffscreenCanvas(width, height)
+  if (!preparedCanvas) {
+    preparedCanvas = new OffscreenCanvas(width, height)
+    preparedCanvasClean = true
+    preparedDirtyRects.invalidate()
+  }
   if (preparedCanvas.width !== width || preparedCanvas.height !== height) {
     preparedCanvas.width = width
     preparedCanvas.height = height
     preparedCtx = null
+    preparedCanvasClean = true
+    preparedDirtyRects.invalidate()
   }
   preparedCtx ??= preparedCanvas.getContext('2d', workerCanvas2dSettings())
   if (!preparedCtx) throw new Error('Prepared-frame canvas is unavailable')
@@ -3143,6 +2628,9 @@ const postPreparedSnapshot = async (
   try {
     const context = ensurePreparedCanvas()
     const bitmap = context.canvas.transferToImageBitmap()
+    // transferToImageBitmap() resets the OffscreenCanvas backing store to
+    // transparent black per the HTML spec, so the next paint can skip clearRect.
+    preparedCanvasClean = true
     postMessage(
       { target: 'preparedFrame', prepareId, renderEpoch, time, width: self.width, height: self.height, bitmap },
       [bitmap]
@@ -3174,9 +2662,18 @@ const paintPreparedImages = (
   try {
     preparedCtx = ensurePreparedCanvas()
 
-    preparedCtx.clearRect(0, 0, width, height)
+    if (!preparedCanvasClean) {
+      const firstPreparedImage = images.length > 0 ? images[0].image : null
+      const hasPreparedBitmapInputs = typeof ImageBitmap !== 'undefined' && firstPreparedImage instanceof ImageBitmap
+      const useDirtyRects = blendMode === 'wasm' && !hasPreparedBitmapInputs
+      preparedDirtyRects.clear(preparedCtx, width, height, useDirtyRects)
+      preparedCanvasClean = true
+    } else {
+      preparedDirtyRects.invalidate()
+    }
     for (const image of images) {
       if (!image.image) continue
+      preparedCanvasClean = false
 
       if (image.image instanceof ImageBitmap) {
         preparedCtx.drawImage(image.image, image.x, image.y)
@@ -3189,30 +2686,40 @@ const paintPreparedImages = (
         image.image instanceof Uint8ClampedArray
           ? image.image
           : self.HEAPU8C.subarray(image.image as number, (image.image as number) + byteLength)
+      const scratch =
+        typeof SharedArrayBuffer !== 'undefined' && pixels.buffer instanceof SharedArrayBuffer
+          ? sabScratch.acquire(byteLength)
+          : undefined
 
       if (blendMode === 'wasm') {
         // renderBlendCollect returns fully composited, mutually disjoint
         // rectangles. Writing them directly is output-equivalent and avoids a
         // second canvas upload plus draw for every prepared plane.
-        preparedCtx.putImageData(createSubtitleImageData(pixels, image.w, image.h), image.x, image.y)
+        preparedCtx.putImageData(createSubtitleImageData(pixels, image.w, image.h, scratch), image.x, image.y)
+        preparedDirtyRects.record(image.x, image.y, image.w, image.h)
         continue
       }
 
-      if (!preparedBufferCanvas) preparedBufferCanvas = new OffscreenCanvas(image.w, image.h)
-      if (preparedBufferCanvas.width !== image.w || preparedBufferCanvas.height !== image.h) {
-        preparedBufferCanvas.width = image.w
-        preparedBufferCanvas.height = image.h
-        preparedBufferCtx = null
+      if (!preparedBufferCanvas) {
+        preparedBufferCanvas = new OffscreenCanvas(image.w, image.h)
+        preparedBufferCtx = preparedBufferCanvas.getContext('2d', workerCanvas2dSettings(true))
+      } else {
+        if (preparedBufferCanvas.width !== image.w || preparedBufferCanvas.height !== image.h) {
+          preparedBufferCanvas.width = image.w
+          preparedBufferCanvas.height = image.h
+        }
+        preparedBufferCtx ??= preparedBufferCanvas.getContext('2d', workerCanvas2dSettings(true))
       }
-      preparedBufferCtx ??= preparedBufferCanvas.getContext('2d', workerCanvas2dSettings())
       if (!preparedBufferCtx) throw new Error('Prepared-frame buffer canvas is unavailable')
 
-      preparedBufferCtx.putImageData(createSubtitleImageData(pixels, image.w, image.h), 0, 0)
+      preparedBufferCtx.putImageData(createSubtitleImageData(pixels, image.w, image.h, scratch), 0, 0)
       preparedCtx.drawImage(preparedBufferCanvas, image.x, image.y)
     }
 
     void postPreparedSnapshot(prepareId, renderEpoch, time).finally(() => completeRenderCycle())
   } catch (error) {
+    preparedCanvasClean = false
+    preparedDirtyRects.invalidate()
     for (const image of images) {
       if (image.image instanceof ImageBitmap) image.image.close()
     }
@@ -3230,7 +2737,9 @@ const paintImages = ({
   renderEpoch,
   prepareId,
   time,
-  presentationId
+  presentationId,
+  recyclableBuffer,
+  colorConverted = false
 }: {
   times: RenderTimes
   images: RenderResultItem[]
@@ -3240,6 +2749,8 @@ const paintImages = ({
   prepareId?: number
   time?: number
   presentationId?: number
+  recyclableBuffer?: boolean
+  colorConverted?: boolean
 }): void => {
   metrics.pendingRenders--
 
@@ -3251,6 +2762,11 @@ const paintImages = ({
   if (isStalePresentation(presentationId, latestPresentationId)) {
     for (const image of images) {
       if (image.image instanceof ImageBitmap) image.image.close()
+    }
+    if (recyclableBuffer) {
+      for (const buffer of buffers) {
+        if (buffer instanceof ArrayBuffer) transferBufferPool.release(buffer)
+      }
     }
     postMessage({ target: 'unbusy', requestId, renderEpoch, presentationId, painted: false })
     completeRenderCycle()
@@ -3265,6 +2781,8 @@ const paintImages = ({
     target: 'render',
     asyncRender,
     preblended: blendMode === 'wasm',
+    recyclableBuffer: recyclableBuffer === true && !offscreenRender,
+    colorConverted,
     images,
     times,
     width,
@@ -3279,11 +2797,13 @@ const paintImages = ({
     if (offCanvas!.height !== height || offCanvas!.width !== width) {
       offCanvas!.width = width
       offCanvas!.height = height
+      offCanvasDirtyRects.invalidate()
     }
-    offCanvasCtx!.clearRect(0, 0, width, height)
 
     const firstImage = imageCount > 0 ? images[0].image : null
     const hasImageBitmapInputs = typeof ImageBitmap !== 'undefined' && firstImage instanceof ImageBitmap
+    const useDirtyRects = !hasImageBitmapInputs && !asyncRender && blendMode === 'wasm'
+    offCanvasDirtyRects.clear(offCanvasCtx!, width, height, useDirtyRects)
 
     if (hasImageBitmapInputs) {
       // Batch draw all ImageBitmaps. This is much faster than rebuilding ImageData
@@ -3297,6 +2817,8 @@ const paintImages = ({
         }
       }
     } else {
+      const isSharedHeap = typeof SharedArrayBuffer !== 'undefined' && self.HEAPU8C.buffer instanceof SharedArrayBuffer
+      const colorMatrix = activeColorMatrix
       for (let i = 0; i < imageCount; i++) {
         const img = images[i]
         if (img.image) {
@@ -3306,20 +2828,31 @@ const paintImages = ({
           const pointer = img.image as number
           const byteLength = imgW * imgH * 4
           const rawData = self.HEAPU8C.subarray(pointer, pointer + byteLength)
+          if (colorMatrix) {
+            applyColorMatrixToRgba(rawData, colorMatrix)
+          }
+          const scratch = isSharedHeap ? sabScratch.acquire(byteLength) : undefined
 
           if (blendMode === 'wasm') {
             // WASM blend planes are flattened and disjoint, so direct writes
             // preserve their pixels without an intermediate upload/draw.
-            offCanvasCtx!.putImageData(createSubtitleImageData(rawData, imgW, imgH), img.x, img.y)
+            offCanvasCtx!.putImageData(createSubtitleImageData(rawData, imgW, imgH, scratch), img.x, img.y)
+            offCanvasDirtyRects.record(img.x, img.y, imgW, imgH)
             continue
           }
 
-          if (bufferCanvas!.width !== imgW || bufferCanvas!.height !== imgH) {
-            bufferCanvas!.width = imgW
-            bufferCanvas!.height = imgH
+          if (!bufferCanvas) {
+            bufferCanvas = new OffscreenCanvas(imgW, imgH)
+            bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings(true))
+          } else {
+            if (bufferCanvas.width !== imgW || bufferCanvas.height !== imgH) {
+              bufferCanvas.width = imgW
+              bufferCanvas.height = imgH
+            }
+            bufferCtx ??= bufferCanvas.getContext('2d', workerCanvas2dSettings(true))
           }
 
-          bufferCtx!.putImageData(createSubtitleImageData(rawData, imgW, imgH), 0, 0)
+          bufferCtx!.putImageData(createSubtitleImageData(rawData, imgW, imgH, scratch), 0, 0)
           offCanvasCtx!.drawImage(bufferCanvas!, img.x, img.y)
         }
       }
@@ -3361,30 +2894,37 @@ const paintImages = ({
   }
 }
 
-const requestAnimationFrame = self.requestAnimationFrame
+const usingNativeRaf = typeof self.requestAnimationFrame === 'function'
+
+const requestAnimationFrame = usingNativeRaf
   ? self.requestAnimationFrame.bind(self)
-  : ((): ((func: () => void) => number) => {
-      let nextRAF = 0
-      return (func: () => void): number => {
-        const now = nowMs()
-        if (nextRAF === 0) {
-          nextRAF = now + 1000 / targetFps
-        } else {
-          while (now + 2 >= nextRAF) {
-            nextRAF += 1000 / targetFps
-          }
-        }
-        const delay = Math.max(nextRAF - now, 0)
-        return setTimeout(func, delay) as unknown as number
-      }
-    })()
+  : createRafFallback(nowMs, () => targetFps)
 
 const cancelAnimationFrame = self.cancelAnimationFrame ? self.cancelAnimationFrame.bind(self) : clearTimeout
+
+const renderScheduler = createWorkerRenderScheduler({
+  usingNativeRaf,
+  requestAnimationFrame,
+  cancelAnimationFrame,
+  nowMs,
+  getTargetFps: () => targetFps,
+  isPaused: () => _isPaused,
+  isOnDemand: () => onDemandRenderMode,
+  hasForcedRender: () => forceNextRender,
+  canRenderPaused: () => akariSubHandle !== 0,
+  onRender: (force) => render(getRenderClockTime(), force || consumeNextRenderForce())
+})
 
 self.init = async (data: any): Promise<void> => {
   hasBitmapBug = data.hasBitmapBug
   cueTracking = resolveCueTracking(data.cueTracking)
   applyCanvasColorSpace(data.canvasColorSpace, data.hdr)
+  if (data.videoColorSpace !== undefined) {
+    videoColorSpace = normalizeVideoColorSpace(data.videoColorSpace)
+  }
+  if (data.applyColorMatrixInWorker !== undefined) {
+    applyColorMatrixInWorker = !!data.applyColorMatrixInWorker
+  }
   wasmSimd = !!data.wasmSimd
   wasmThreads = !!data.wasmThreads
   fullTrackWarmupEnabled = !!data.fullTrackWarmup
@@ -3409,12 +2949,72 @@ self.init = async (data: any): Promise<void> => {
     }
   }
 
-  const _fetch = self.fetch
-  const setWasmUrl = (wasmUrl: string): void => {
-    if ((WebAssembly as any).instantiateStreaming) {
-      self.fetch = (_: any) => _fetch(wasmUrl)
+  const _fetch = self.fetch.bind(self)
+  nativeFetch = _fetch
+
+  // Prepare startup asset configuration before launching WASM so glue, WASM,
+  // fallback fonts, subtitle URL, and attached fonts all download concurrently
+  // in 1 RTT instead of a 5-6 RTT serial waterfall.
+  availableFonts = data.availableFonts
+  lazyFonts = data.lazyFonts !== false
+  debug = data.debug
+  maxSubtitleBytes = data.maxSubtitleBytes ?? MAX_SUBTITLE_BYTES
+
+  const fallbackFonts: string[] = []
+  const fallbackFontKeys = new Set<string>()
+  if (data.fallbackFonts && data.fallbackFonts.length > 0) {
+    for (const font of data.fallbackFonts) {
+      const originalFont = font.trim()
+      const key = originalFont.toLowerCase()
+      if (key && !fallbackFontKeys.has(key)) {
+        fallbackFontKeys.add(key)
+        fallbackFonts.push(originalFont)
+      }
     }
   }
+
+  activeStartupPrefetch?.abort()
+  const fallbackFontInputs: StartupFallbackFontInput[] = []
+  for (const font of fallbackFonts) {
+    const fontLower = font.trim().toLowerCase()
+    const fontKey = fontLower.startsWith('@') ? fontLower.substring(1) : fontLower
+    const source = availableFonts?.[fontKey]
+    if (!source) continue
+    const matches = lazyFonts
+      ? matchFontSubsets(fontKey, source, neededFontScripts)
+      : normalizeFontFamilySource(source).map((subset, index) => ({
+          family: fontKey,
+          index,
+          subset,
+          identity: `${fontKey}#${index}`
+        }))
+    for (const match of matches) {
+      if (loadedFontSubsets.has(match.identity)) continue
+      fallbackFontInputs.push({
+        fontKey,
+        identity: match.identity,
+        src: match.subset.src
+      })
+    }
+  }
+
+  const startupPrefetch = createStartupPrefetchPlan({
+    fallbackFonts: fallbackFontInputs,
+    attachedFonts: data.fonts || [],
+    subUrl: typeof data.subUrl === 'string' ? data.subUrl : null,
+    hasInlineSubContent: Boolean(data.subContent),
+    hasEncryptedSubContent: Boolean(data.encryptedSubContent),
+    fetchFont: readBoundedFontUrl,
+    fetchSubtitleUrl: (url) => trackLifecycle.initialUrl(url),
+    abortSubtitleUrl: () => {
+      try {
+        trackLifecycle.invalidate()
+      } catch {
+        // TrackLifecycle may already be destroyed.
+      }
+    }
+  })
+  activeStartupPrefetch = startupPrefetch
 
   const restoreFetch = (): void => {
     self.fetch = _fetch
@@ -3422,11 +3022,43 @@ self.init = async (data: any): Promise<void> => {
 
   const loadWasm = async (wasmUrl: string, glueUrl?: string): Promise<AkariSubModule> => {
     const jsGlueUrl = glueUrl || glueUrlFromWasmUrl(wasmUrl)
-    const glue = (await import(/* @vite-ignore */ jsGlueUrl)) as {
-      default: (opts?: Record<string, unknown>) => Promise<AkariSubModule>
+    const streamingSupported = !!(WebAssembly as any).instantiateStreaming
+    // Fetch the WASM binary concurrently with the JS glue module import,
+    // bound to startupPrefetch.signal so destroy() aborts it cleanly.
+    const prefetchedWasm: Promise<Response> | null = streamingSupported
+      ? _fetch(wasmUrl, { signal: startupPrefetch.signal })
+      : null
+    prefetchedWasm?.catch(() => {})
+    let wasmConsumed = false
+
+    let glue: { default: (opts?: Record<string, unknown>) => Promise<AkariSubModule> }
+    try {
+      glue = (await import(/* @vite-ignore */ jsGlueUrl)) as {
+        default: (opts?: Record<string, unknown>) => Promise<AkariSubModule>
+      }
+    } catch (error) {
+      if (prefetchedWasm && !wasmConsumed) {
+        void prefetchedWasm
+          .then((res) => res.body?.cancel().catch(() => {}))
+          .catch(() => {})
+      }
+      throw error
     }
+
     const WASM = glue.default
-    setWasmUrl(wasmUrl)
+    if (streamingSupported) {
+      self.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const reqUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (reqUrl === wasmUrl || reqUrl.endsWith('.wasm') || reqUrl.includes('.wasm?')) {
+          if (prefetchedWasm && !wasmConsumed) {
+            wasmConsumed = true
+            return prefetchedWasm
+          }
+          return _fetch(wasmUrl)
+        }
+        return _fetch(input, init)
+      }
+    }
     try {
       return await WASM({
         mainScriptUrlOrBlob: jsGlueUrl,
@@ -3439,14 +3071,20 @@ self.init = async (data: any): Promise<void> => {
           }
           return path
         },
-        wasm: !(WebAssembly as any).instantiateStreaming ? (read_(wasmUrl, true) as ArrayBuffer) : undefined
+        wasm: !streamingSupported ? (read_(wasmUrl, true) as ArrayBuffer) : undefined
       })
     } finally {
       restoreFetch()
+      if (prefetchedWasm && !wasmConsumed) {
+        void prefetchedWasm
+          .then((res) => res.body?.cancel().catch(() => {}))
+          .catch(() => {})
+      }
     }
   }
 
   const onWasmLoaded = async (Module: AkariSubModule): Promise<void> => {
+    if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) return
     _Module = Module // Store module reference for FS access
 
     akariSubApi = {
@@ -3467,6 +3105,7 @@ self.init = async (data: any): Promise<void> => {
       setCheckReadOrder: Module._akarisub_set_check_readorder,
       resizeCanvas: Module._akarisub_resize_canvas,
       addFont: Module._akarisub_add_font,
+      addFontFile: Module._akarisub_add_font_file,
       reloadFonts: Module._akarisub_reload_fonts,
       setDefaultFont: Module._akarisub_set_default_font,
       setFallbackFonts: Module._akarisub_set_fallback_fonts,
@@ -3499,19 +3138,6 @@ self.init = async (data: any): Promise<void> => {
       atlasReset: Module._akarisub_atlas_reset,
       setBlendThreads: Module._akarisub_set_blend_threads,
       getBlendThreads: Module._akarisub_get_blend_threads
-    }
-
-    const fallbackFonts: string[] = []
-    const fallbackFontKeys = new Set<string>()
-    if (data.fallbackFonts && data.fallbackFonts.length > 0) {
-      for (const font of data.fallbackFonts) {
-        const originalFont = font.trim()
-        const key = originalFont.toLowerCase()
-        if (key && !fallbackFontKeys.has(key)) {
-          fallbackFontKeys.add(key)
-          fallbackFonts.push(originalFont)
-        }
-      }
     }
 
     try {
@@ -3600,6 +3226,8 @@ self.init = async (data: any): Promise<void> => {
     }
 
     availableFonts = data.availableFonts
+    hasSubsettedAvailableFonts = availableFontsHaveSubsets(availableFonts)
+    hasAsciiUnicodeRangeSubsets = hasSubsettedAvailableFonts && availableFontsHaveAsciiUnicodeRange(availableFonts)
     lazyFonts = data.lazyFonts !== false
     debug = data.debug
     targetFps = data.targetFps || targetFps
@@ -3609,45 +3237,38 @@ self.init = async (data: any): Promise<void> => {
     dropAllBlur = data.dropAllBlur
     clampPos = data.clampPos
 
-    // Load fallback fonts asynchronously to avoid blocking worker thread
-    // This is critical for mobile devices where sync XHR can cause timeouts
+    // Admit prefetched fallback fonts asynchronously in original order now that
+    // the live libass handle exists.
     const loadFallbackFontsAsync = async (): Promise<void> => {
       const fontPromises: Promise<void>[] = []
 
-      for (const font of fallbackFonts) {
-        const fontLower = font.trim().toLowerCase()
-        const fontKey = fontLower.startsWith('@') ? fontLower.substring(1) : fontLower
-        const source = availableFonts?.[fontKey]
-        if (!source) continue
-        const matches = lazyFonts
-          ? matchFontSubsets(fontKey, source, neededFontScripts)
-          : normalizeFontFamilySource(source).map((subset, index) => ({
-              family: fontKey,
-              index,
-              subset,
-              identity: `${fontKey}#${index}`
-            }))
-        for (const match of matches) {
-          if (loadedFontSubsets.has(match.identity)) continue
-          const src = match.subset.src
-          if (typeof src === 'string') {
-            const promise = readBoundedFontUrl(src)
-              .then((fontData) => {
-                const accepted = writeFontToFSImmediate(fontData, true)
-                if (accepted) {
-                  loadedFontSubsets.add(match.identity)
-                  fontMap_[fontKey] = true
-                  if (debug) console.log('[AkariSub] Loaded fallback font async:', fontKey)
-                }
-              })
-              .catch((error) => {
-                console.error('Failed to load fallback font:', fontKey, error)
-              })
-            fontPromises.push(promise)
-          } else if (writeFontToFSImmediate(src, true)) {
-            loadedFontSubsets.add(match.identity)
-            fontMap_[fontKey] = true
-          }
+      for (const item of startupPrefetch.fallbackFonts) {
+        if (loadedFontSubsets.has(item.identity)) continue
+        if (typeof item.src === 'string' && item.fetchPromise) {
+          const srcUrl = item.src
+          const promise = item.fetchPromise.then((result) => {
+            if (startupPrefetch.signal.aborted) return
+            if (!result.ok) {
+              console.error('Failed to load fallback font:', item.fontKey, result.error)
+              return
+            }
+            if (fontAcquisition.hasLoadedUrl(srcUrl, true)) {
+              loadedFontSubsets.add(item.identity)
+              fontMap_[item.fontKey] = true
+              return
+            }
+            const accepted = writeFontToFSImmediate(result.value, true)
+            if (accepted) {
+              fontAcquisition.markLoadedUrl(srcUrl, false)
+              loadedFontSubsets.add(item.identity)
+              fontMap_[item.fontKey] = true
+              if (debug) console.log('[AkariSub] Loaded fallback font async:', item.fontKey)
+            }
+          })
+          fontPromises.push(promise)
+        } else if (typeof item.src !== 'string' && writeFontToFSImmediate(item.src, true)) {
+          loadedFontSubsets.add(item.identity)
+          fontMap_[item.fontKey] = true
         }
       }
 
@@ -3682,19 +3303,24 @@ self.init = async (data: any): Promise<void> => {
       requireApi().setBlendThreads?.(akariSubHandle, 4)
     }
 
-    // Admission requires a live libass handle. Load fallback bytes only after
-    // creation so rejected files are never retained in MEMFS or fontMap_.
-    await loadFallbackFontsAsync()
-
+    // Configure fallback list before any fonts are admitted (while Fontconfig is
+    // still off and embedded fontdata is empty) so startup runs a single full
+    // font reload after both fallback and attached fonts are written to MEMFS.
     if (fallbackFonts.length > 0) {
       withCString(fallbackFonts.join(','), (fontsPtr) => {
         requireApi().setFallbackFonts(requireHandle(), fontsPtr)
       })
     }
 
+    // Admission requires a live libass handle. Admit prefetched fallback bytes only
+    // after creation so rejected files are never retained in MEMFS or fontMap_.
+    await loadFallbackFontsAsync()
+    if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) return
+
     let subContent = data.subContent
     let decryptedSubContent: Uint8Array | null = null
     let emittedPartialReady = false
+    let fontsAlreadyScanned = false
 
     if (data.encryptedSubContent) {
       protectedTrackContent = true
@@ -3703,11 +3329,18 @@ self.init = async (data: any): Promise<void> => {
     } else {
       protectedTrackContent = false
       if (subContent) assertSubtitleBudget(subContent, maxSubtitleBytes)
-      if (!subContent && typeof data.subUrl === 'string' && data.subUrl) {
-        const loaded = await trackLifecycle.initialUrl(data.subUrl)
-        subContent = loaded.content
-        emittedPartialReady = loaded.emittedPartialReady
+      if (!subContent && startupPrefetch.subUrl) {
+        const subResult = await startupPrefetch.subUrl
+        if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) return
+        if (!subResult.ok) throw subResult.error
+        subContent = subResult.value.content
+        emittedPartialReady = subResult.value.emittedPartialReady
+        fontsAlreadyScanned = !!subResult.value.fontsScanned
       }
+    }
+    if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) {
+      decryptedSubContent?.fill(0)
+      return
     }
 
     const isLargeSubtitle =
@@ -3720,7 +3353,7 @@ self.init = async (data: any): Promise<void> => {
     }
 
     if (typeof subContent === 'string') {
-      ingestSubtitleText(subContent)
+      if (!fontsAlreadyScanned) ingestSubtitleText(subContent)
       if (clampPos) subContent = fixPlayRes(subContent)
       if (dropAllBlur) subContent = dropBlur(subContent)
     } else if (subContent && !protectedTrackContent) {
@@ -3743,26 +3376,30 @@ self.init = async (data: any): Promise<void> => {
       console.warn('[AkariSub] Text rewrite options are skipped for protected binary subtitle content')
     }
 
-    // Load attached/preloaded fonts before ready to avoid runtime font churn during first playback.
+    // Admit prefetched attached/preloaded fonts before ready to avoid runtime font churn during first playback.
     let hasAttachedFonts = false
     const attachedFontPromises: Promise<void>[] = []
 
-    for (const font of data.fonts || []) {
-      if (typeof font === 'string') {
-        const promise = readBoundedFontUrl(font)
-          .then((fontData) => {
-            const accepted = writeFontToFSImmediate(fontData, false)
-            if (accepted) {
-              hasAttachedFonts = true
-              if (debug) console.log('[AkariSub] Loaded attached font async:', font)
-            }
-          })
-          .catch((error) => {
-            console.error('Failed to load attached font:', font, error)
-          })
+    for (const item of startupPrefetch.attachedFonts) {
+      if (typeof item.font === 'string' && item.fetchPromise) {
+        const fontUrl = item.font
+        const promise = item.fetchPromise.then((result) => {
+          if (startupPrefetch.signal.aborted) return
+          if (!result.ok) {
+            console.error('Failed to load attached font:', fontUrl, result.error)
+            return
+          }
+          if (fontAcquisition.hasLoadedUrl(fontUrl, false)) return
+          const accepted = writeFontToFSImmediate(result.value, false)
+          if (accepted) {
+            fontAcquisition.markLoadedUrl(fontUrl, true)
+            hasAttachedFonts = true
+            if (debug) console.log('[AkariSub] Loaded attached font async:', fontUrl)
+          }
+        })
         attachedFontPromises.push(promise)
-      } else {
-        if (writeFontToFSImmediate(font, false)) hasAttachedFonts = true
+      } else if (typeof item.font !== 'string') {
+        if (writeFontToFSImmediate(item.font, false)) hasAttachedFonts = true
       }
     }
 
@@ -3789,14 +3426,24 @@ self.init = async (data: any): Promise<void> => {
       }
     }
 
-    if (hasAttachedFonts) {
-      if (debug) console.log('[AkariSub] Reloading fonts after writing attached fonts to FS')
-      requireApi().reloadFonts(requireHandle())
-      if (debug) console.log('[AkariSub] Font reload complete')
+    if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) {
+      decryptedSubContent?.fill(0)
+      return
     }
 
-    // Enable fontconfig only after startup fonts are in MEMFS (see AkariSub ctor).
-    requireApi().setUseFontconfigProvider(requireHandle(), useFontconfigProvider ? 1 : 0)
+    // Consolidate startup font loading into a single reload once fallback and
+    // attached fonts are admitted and Fontconfig provider mode is configured.
+    // Cancel any debounced reload queued by ingestSubtitleText so it does not
+    // immediately trigger a redundant second rebuild.
+    fontReload.cancel()
+    if (useFontconfigProvider) {
+      if (debug) console.log('[AkariSub] Enabling fontconfig provider and reloading startup fonts')
+      requireApi().setUseFontconfigProvider(requireHandle(), 1)
+    } else if (hasAttachedFonts || fallbackFontId > 0 || attachedFontId > 0) {
+      if (debug) console.log('[AkariSub] Reloading startup fonts (embedded provider)')
+      requireApi().reloadFonts(requireHandle())
+    }
+    if (debug) console.log('[AkariSub] Startup font reload complete')
 
     if (typeof subContent === 'string') {
       createTrackFromString(subContent)
@@ -3809,8 +3456,8 @@ self.init = async (data: any): Promise<void> => {
     }
     syncTotalEventsMetric()
     rebuildCueTimes()
-    firstTrackEventStartTime = getFirstEventStartTime()
     subtitleColorSpace = libassYCbCrMap[requireApi().getTrackColorSpace(requireHandle())]
+    updateActiveColorMatrix()
     requireApi().setDropAnimations(requireHandle(), data.dropAllAnimations || 0)
     requireApi().setAdaptiveBlendLayouts(requireHandle(), data.adaptiveBlendLayouts ? 1 : 0)
     blockingFullTrackWarmup = data.blockingFullTrackWarmup
@@ -3849,6 +3496,12 @@ self.init = async (data: any): Promise<void> => {
     // painted by the final compositor.
     if (rawAssGpuAttach) await rawAssGpuAttach
 
+    if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) {
+      decryptedSubContent?.fill(0)
+      return
+    }
+    if (activeStartupPrefetch === startupPrefetch) activeStartupPrefetch = null
+
     markNextRenderForced()
 
     postMessage({ target: 'ready' })
@@ -3860,13 +3513,16 @@ self.init = async (data: any): Promise<void> => {
 
   loadWasm(data.wasmUrl, data.glueUrl)
     .catch((e) => {
-      if (!fallbackWasmUrl) throw e
+      if (!fallbackWasmUrl || startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) throw e
       console.warn('[AkariSub] Threaded WASM failed, falling back to single-thread:', e)
       wasmThreads = false
       return loadWasm(fallbackWasmUrl, fallbackGlueUrl)
     })
     .then(onWasmLoaded)
     .catch((e) => {
+      startupPrefetch.abort()
+      if (activeStartupPrefetch === startupPrefetch) activeStartupPrefetch = null
+      if (workerLifecycleAbort.signal.aborted) return
       console.error('[AkariSub] WASM loading failed:', e)
       postMessage({ target: 'error', error: 'WASM loading failed: ' + (e && e.message ? e.message : String(e)) })
     })
@@ -3880,7 +3536,7 @@ const attachWebGL2OrCanvas2d = (canvas: OffscreenCanvas, useRawAssImageGpu: bool
   if (useRawAssImageGpu) {
     try {
       const renderer = new RawASSImageWebGL2Renderer()
-      if (renderer.init(canvas, self.width, self.height)) {
+      if (renderer.init(canvas, self.width, self.height, canvasColorSpace)) {
         bindRawAssGpuRenderer(renderer)
         if (debug) console.log('[AkariSub] Using worker WebGL2 raw ASS_Image renderer')
         return
@@ -3892,12 +3548,14 @@ const attachWebGL2OrCanvas2d = (canvas: OffscreenCanvas, useRawAssImageGpu: bool
   }
 
   offCanvasCtx = canvas.getContext('2d', workerCanvas2dSettings())
+  offCanvasDirtyRects.invalidate()
   // Plain offscreen rendering draws raw WASM image pointers through a reusable
   // buffer canvas. Create it regardless of asyncRender because the render path
   // deliberately disables per-image ImageBitmap creation for offscreenRender=true.
-  bufferCanvas = new OffscreenCanvas(self.width, self.height)
-  bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings())
+  bufferCanvas = new OffscreenCanvas(1, 1)
+  bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings(true))
   offscreenRender = true
+  postMessage({ target: 'workerRenderer', renderer: 'canvas2d' })
 }
 
 const bindRawAssGpuRenderer = (renderer: RawASSGpuRenderer): void => {
@@ -3920,13 +3578,15 @@ const bindRawAssGpuRenderer = (renderer: RawASSGpuRenderer): void => {
       postMessage({ target: 'rawAssGpuFailed' })
     }
   }
-  // The color space may have changed while a WebGPU device was pending.
+  // The color space or YCbCr matrix may have changed while a WebGPU device was pending.
   renderer.setCanvasColorSpace(canvasColorSpace, hdrCanvas)
+  renderer.setColorMatrix(rawAssColorMatrix)
   rawAssGpuRenderer = renderer
   offCanvasCtx = null
   bufferCanvas = null
   bufferCtx = null
   offscreenRender = true
+  postMessage({ target: 'workerRenderer', renderer: renderer.kind })
 }
 
 /**
@@ -4012,7 +3672,29 @@ self.detachOffscreen = (): void => {
   releaseRawAssGpuRenderer()
   offCanvas = new OffscreenCanvas(self.width, self.height)
   offCanvasCtx = offCanvas.getContext('2d', workerCanvas2dSettings())
+  offCanvasDirtyRects.invalidate()
   offscreenRender = 'hybrid'
+  postMessage({ target: 'workerRenderer', renderer: 'canvas2d' })
+}
+
+const colorMatricesEqual = (a: ColorMatrix3, b: ColorMatrix3): boolean => {
+  for (let i = 0; i < 9; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+self.colorMatrix = ({ matrix }: { matrix: ColorMatrix3 | null }): void => {
+  const next = matrix ?? IDENTITY_COLOR_MATRIX
+  if (colorMatricesEqual(rawAssColorMatrix, next)) return
+  rawAssColorMatrix = next
+  if (rawAssGpuRenderer) {
+    rawAssGpuRenderer.setColorMatrix(rawAssColorMatrix)
+    markNextRenderForced()
+    if (akariSubHandle && self.width > 0 && self.height > 0 && !rawAssGpuAttach && !rawAssGpuRenderer.contextLost) {
+      render(getRenderClockTime(), true)
+    }
+  }
 }
 
 self.presentFrame = ({
@@ -4031,9 +3713,12 @@ self.presentFrame = ({
     if (isStalePresentation(presentationId, latestPresentationId)) return
     latestPresentationId = Math.max(latestPresentationId, presentationId)
     if (!offCanvasCtx || !offCanvas) return
+    offCanvasDirtyRects.invalidate()
     offCanvasCtx.clearRect(0, 0, offCanvas.width, offCanvas.height)
     offCanvasCtx.drawImage(bitmap, 0, 0)
     painted = true
+    lastRenderedRequestTime = Number.NaN
+    lastRenderTarget = 'prepare'
   } finally {
     bitmap.close()
     if (painted) postMessage({ target: 'presentedFrame', presentationId, renderEpoch, frameIndex })
@@ -4052,6 +3737,15 @@ self.frameTimelineMode = ({ enabled }: { enabled: boolean }): void => {
   if (enabled) stopWarmup()
 }
 
+self.recycleBuffer = ({ buffer, buffers }: { buffer?: ArrayBuffer; buffers?: ArrayBuffer[] }): void => {
+  if (buffer) transferBufferPool.release(buffer)
+  if (buffers) {
+    for (let i = 0; i < buffers.length; i++) {
+      transferBufferPool.release(buffers[i])
+    }
+  }
+}
+
 self.canvas = ({
   width,
   height,
@@ -4066,10 +3760,19 @@ self.canvas = ({
   force?: boolean
 }): void => {
   if (width == null) throw new Error('Invalid canvas size specified')
+  if (self.width !== width || self.height !== height) {
+    transferBufferPool.clear()
+    preparedScratch.clear()
+    sabScratch.clear()
+  }
   self.width = width
   self.height = height
+  renderScheduler.resetThrottle()
   if (akariSubHandle) requireApi().resizeCanvas(akariSubHandle, width, height, videoWidth, videoHeight)
-  if (force) render(getRenderClockTime(), true)
+  if (force) {
+    renderScheduler.cancelPausedRender()
+    render(getRenderClockTime(), true)
+  }
 }
 
 self.video = ({
@@ -4077,6 +3780,7 @@ self.video = ({
   isPaused,
   rate: newRate,
   renderAhead,
+  colorSpace,
   canvasColorSpace: nextColorSpace,
   hdr
 }: {
@@ -4084,13 +3788,17 @@ self.video = ({
   isPaused?: boolean
   rate?: number
   renderAhead?: number
+  colorSpace?: string | null
   canvasColorSpace?: CanvasColorSpace
   hdr?: boolean
 }): void => {
   applyCanvasColorSpace(nextColorSpace, hdr)
+  if (colorSpace !== undefined) {
+    applyVideoColorConversion(colorSpace, undefined, false)
+  }
   if (renderAhead != null && Number.isFinite(renderAhead)) configuredRenderAheadSeconds = renderAhead
-  if (currentTime != null) setCurrentTime(currentTime)
   if (isPaused != null) setIsPaused(isPaused)
+  if (currentTime != null) setCurrentTime(currentTime)
   if (newRate != null) setPlaybackRate(newRate)
 }
 
@@ -4176,6 +3884,7 @@ self.rawAssDebug = async ({
       reply({ ok: true, ...state() })
       return
     case 'capture': {
+      renderScheduler.cancelPausedRender()
       rawAssLastPaint = null
       rawAssLastAtlas = null
       render(typeof time === 'number' ? time : getRenderClockTime(), true)
@@ -4227,22 +3936,32 @@ self.rawAssDebug = async ({
       reply({ ok: !!rawAssLoseContext, ...state() })
       return
     case 'stats':
+      renderScheduler.flushPausedRender()
       reply({ ok: true, ...state() })
       return
   }
 }
 
 self.destroy = (): void => {
+  workerLifecycleAbort.abort()
+  activeStartupPrefetch?.abort()
+  activeStartupPrefetch = null
   stopWarmup()
+  renderScheduler.destroy()
   trackLifecycle.destroy()
   resetCueState(lastCurrentTime)
-  firstTrackEventStartTime = null
 
   releaseRawAssGpuRenderer()
+  transferBufferPool.clear()
+  preparedScratch.clear()
+  sabScratch.clear()
   preparedCanvas = null
   preparedCtx = null
+  preparedCanvasClean = false
   preparedBufferCanvas = null
   preparedBufferCtx = null
+  offCanvasDirtyRects.invalidate()
+  preparedDirtyRects.invalidate()
 
   if (_Module) {
     if (rrcBufPtr) {
@@ -4371,11 +4090,11 @@ const readStyle = (index: number): ASSStyle => {
 }
 
 self.createEvent = ({ event }: { event: Partial<ASSEvent> }): void => {
-  if (event.Text) ingestSubtitleText(event.Text)
+  if (event.Text) ingestEventTexts([event.Text])
   const index = requireApi().allocEvent(requireHandle())
   if (index >= 0) applyEventFields(index, event)
   syncTotalEventsMetric()
-  rebuildCueTimes()
+  extendCueTimes()
   markNextRenderForced()
 }
 
@@ -4444,9 +4163,11 @@ self.getEvents = (): void => {
 }
 
 self.setEvent = ({ event, index }: { event: Partial<ASSEvent>; index: number }): void => {
-  if (event.Text) ingestSubtitleText(event.Text)
+  if (event.Text) ingestEventTexts([event.Text])
   applyEventFields(index, event)
-  rebuildCueTimes()
+  if (event.Start != null || event.Duration != null) {
+    updateCueTime(index)
+  }
   if (lastActiveCues.has(index)) lastActiveCues.set(index, readCueEvent(index))
   markNextRenderForced()
 }
@@ -4534,6 +4255,7 @@ self.defaultFont = ({ font }: { font: string }): void => {
 }
 
 self.getStats = (): void => {
+  renderScheduler.flushPausedRender()
   const avgRenderTime = metrics.framesRendered > 0 ? metrics.totalRenderTime / metrics.framesRendered : 0
 
   postMessage({
@@ -4596,6 +4318,7 @@ const RENDER_SAFE_TARGETS = new Set([
   'presentation',
   'presentFrame',
   'frameTimelineMode',
+  'recycleBuffer',
   'video',
   'getEvents',
   'getStyles',
@@ -4604,6 +4327,7 @@ const RENDER_SAFE_TARGETS = new Set([
   'getEventCount',
   'getStyleCount',
   'getColorSpace',
+  'colorMatrix',
   'preloadTrack',
   'setDebug'
 ])

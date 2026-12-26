@@ -14,8 +14,17 @@ export interface GPURawFrameSnapshot {
   height: number
   sequence: number
   colorManaged: false
+  recyclableBuffer?: boolean
+  ownsBitmaps?: boolean
 }
-export type GPUFrameSnapshot = GPUCanvasFrameSnapshot | GPURawFrameSnapshot
+export interface GPUStageFrameSnapshot {
+  stage: HTMLCanvasElement
+  width: number
+  height: number
+  sequence: number
+  colorManaged: boolean
+}
+export type GPUFrameSnapshot = GPUCanvasFrameSnapshot | GPURawFrameSnapshot | GPUStageFrameSnapshot
 
 export interface GPURecoveryHost {
   current(): GPURenderer | null

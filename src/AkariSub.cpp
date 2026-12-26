@@ -5,15 +5,19 @@
 #include <cstdint>
 #include <limits>
 #include <stdarg.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <string>
 
 #include <emscripten.h>
 #include <wasm_simd128.h>
 
 #ifdef __EMSCRIPTEN_PTHREADS__
+#include <atomic>
 #include <pthread.h>
 #define AKARISUB_HAS_PTHREADS 1
 #else
@@ -62,6 +66,30 @@ public:
     lessen_counter = 0;
     return buffer;
   }
+
+  // Returned memory is zero-initialized on allocation; callers that reuse
+  // the buffer must clear any regions they modified back to zero before returning.
+  void *takeZeroed(size_t new_size) {
+    if (size >= new_size) {
+      if (size >= 1.3 * new_size) {
+        lessen_counter++;
+      } else {
+        lessen_counter = 0;
+      }
+      if (lessen_counter < 128) {
+        return buffer;
+      }
+    }
+
+    free(buffer);
+    buffer = calloc(1, new_size);
+    if (buffer) {
+      size = new_size;
+    } else
+      size = 0;
+    lessen_counter = 0;
+    return buffer;
+  }
 };
 
 void msg_callback(int level, const char *fmt, va_list va, void *data) {
@@ -84,6 +112,62 @@ static const size_t MAX_RENDER_BUFFER_BYTES = 256 * 1024 * 1024;
 static const size_t MAX_BLEND_PART_PIXELS =
     MAX_RENDER_BUFFER_BYTES / (4 * sizeof(float));
 static const size_t MAX_RETAINED_BLEND_SCRATCH_BYTES = 64 * 1024 * 1024;
+static const size_t MAX_RETAINED_BLEND_SCRATCH_BYTES_CEILING = 140 * 1024 * 1024;
+static const int OVERSIZED_SCRATCH_IDLE_FRAMES = 60;
+static const int EVENT_BLOCK_SHIFT = 6;
+static const int EVENT_BLOCK_SIZE = 1 << EVENT_BLOCK_SHIFT;
+// Cap decompressed WOFF2 SFNT retention to 8 MiB and 8x compressed size
+// so WOFF2 expansion cannot inflate memory or bypass runtime budgets.
+static const size_t MAX_ADMITTED_SFNT_BYTES = 8 * 1024 * 1024;
+static const size_t MAX_WOFF2_EXPANSION_RATIO = 8;
+
+static void releaseFontData(void *opaque) {
+  free(opaque);
+}
+
+// Accept only normalized absolute POSIX directory paths (no empty/relative
+// paths, no backslashes, no trailing slash, and no "." or ".." segments).
+static bool isSafeFontDirPath(const char *path) {
+  if (!path || path[0] != '/')
+    return false;
+  const char *p = path + 1;
+  if (*p == '\0')
+    return false;
+  while (*p != '\0') {
+    const char *seg_start = p;
+    while (*p != '\0' && *p != '/') {
+      unsigned char ch = static_cast<unsigned char>(*p);
+      if (ch < 0x20 || ch == '\\')
+        return false;
+      ++p;
+    }
+    size_t seg_len = static_cast<size_t>(p - seg_start);
+    if (seg_len == 0)
+      return false;
+    if ((seg_len == 1 && seg_start[0] == '.') ||
+        (seg_len == 2 && seg_start[0] == '.' && seg_start[1] == '.'))
+      return false;
+    if (*p == '/') {
+      ++p;
+      if (*p == '\0')
+        return false;
+    }
+  }
+  return true;
+}
+
+struct EventBlockSummary {
+  long long min_start;
+  long long max_end;
+};
+
+static inline long long eventEndMs(const ASS_Event *evt) {
+  const long long start = evt->Start;
+  const long long dur = evt->Duration > 0 ? evt->Duration : 0;
+  if (dur > 0 && start > std::numeric_limits<long long>::max() - dur)
+    return std::numeric_limits<long long>::max();
+  return start + dur;
+}
 
 // libass accepts integer milliseconds and treats event ranges as
 // Start <= now < Start + Duration. JavaScript seconds that came from an exact
@@ -210,18 +294,23 @@ static void _remove_tag(char *begin, char *end) {
                 and the following character if any must be included
  * \return true if tag may cause animations, false if it will definitely not
  */
-static bool _is_animated_tag(char *begin, char *end) {
-  if (end <= begin)
+static bool _is_animated_tag(char *begin, char *end, bool strict_complex) {
+  while (begin <= end && (*begin == ' ' || *begin == '\t'))
+    ++begin;
+  if (end < begin)
     return false;
 
-  size_t length = end - begin + 1;
+  size_t length = static_cast<size_t>(end - begin + 1);
 
 #define check_simple_tag(tag)                                                  \
   (sizeof(tag) - 1 < length && !strncmp(begin, tag, sizeof(tag) - 1))
 #define check_complex_tag(tag)                                                 \
   (check_simple_tag(tag) &&                                                    \
    (begin[sizeof(tag) - 1] == '(' || begin[sizeof(tag) - 1] == ' ' ||          \
-    begin[sizeof(tag) - 1] == '\t'))
+    begin[sizeof(tag) - 1] == '\t' ||                                          \
+    (!strict_complex &&                                                        \
+     memchr(begin + sizeof(tag) - 1, '(', length - (sizeof(tag) - 1)) !=       \
+         NULL)))
   switch (begin[0]) {
   case 'k': //-fallthrough
   case 'K':
@@ -264,7 +353,8 @@ static bool _is_block_animated(char *start, char *end, bool drop_animations) {
     if (*p == '\\') {
       // It is safe to go one before and beyond unconditionally
       // because the text passed in must be surronded by { }
-      if (tag_start && _is_animated_tag(tag_start + 1, p - 1)) {
+      if (tag_start &&
+          _is_animated_tag(tag_start + 1, p - 1, drop_animations)) {
         if (!drop_animations)
           return true;
         // For \t transforms this will assume the final state
@@ -274,7 +364,7 @@ static bool _is_block_animated(char *start, char *end, bool drop_animations) {
     }
   }
 
-  if (tag_start && _is_animated_tag(tag_start + 1, end)) {
+  if (tag_start && _is_animated_tag(tag_start + 1, end, drop_animations)) {
     if (!drop_animations)
       return true;
     _remove_tag(tag_start, end);
@@ -292,7 +382,7 @@ static bool _is_block_animated(char *start, char *end, bool drop_animations) {
 static bool _is_event_animated(ASS_Event *event, bool drop_animations) {
   if (event->Effect && event->Effect[0] != '\0') {
     if (!drop_animations)
-      return 1;
+      return true;
     event->Effect[0] = '\0';
   }
 
@@ -304,8 +394,11 @@ static bool _is_event_animated(ASS_Event *event, bool drop_animations) {
     switch (*p) {
     case '{':
       // Escaping the opening curly bracket to not start an override block is
-      // a VSFilter-incompatible libass extension. But we only use libass, so...
-      if (!block_start && (p == event->Text || *(p - 1) != '\\'))
+      // a VSFilter-incompatible libass extension. When checking for static
+      // frame safety (!drop_animations), conservatively inspect any '{' so
+      // '\{...}' cannot hide an animated tag.
+      if (!block_start &&
+          (!drop_animations || p == event->Text || *(p - 1) != '\\'))
         block_start = p;
       break;
     case '}':
@@ -354,31 +447,279 @@ static std::string getPrimaryFallbackFamily(const std::string &fonts) {
   return std::string();
 }
 
+#if AKARISUB_HAS_PTHREADS
+class PersistentPool {
+public:
+  // Up to 3 persistent workers + caller thread = 4 total threads (fits PTHREAD_POOL_SIZE=4).
+  static constexpr int MAX_WORKERS = 3;
+  typedef void (*TaskFn)(void *ctx, unsigned index);
+
+private:
+  struct WorkerArg {
+    PersistentPool *pool;
+    int id;
+    uint64_t initialGen;
+  };
+
+  pthread_mutex_t m_mutex;
+  pthread_cond_t m_workCond;
+  pthread_cond_t m_doneCond;
+  pthread_t m_threads[MAX_WORKERS];
+  WorkerArg m_workerArgs[MAX_WORKERS];
+  int m_startedWorkers;
+  bool m_shutdown;
+  bool m_initialized;
+  bool m_inDispatch;
+
+  TaskFn m_taskFn;
+  void *m_taskCtx;
+  unsigned m_taskCount;
+  std::atomic<unsigned> m_nextIndex;
+  int m_activeWorkers;
+  int m_remainingWorkers;
+  uint64_t m_generation;
+
+  static void *workerEntry(void *rawArg) {
+    WorkerArg *arg = static_cast<WorkerArg *>(rawArg);
+    arg->pool->workerLoop(arg->id, arg->initialGen);
+    return NULL;
+  }
+
+  void workerLoop(int id, uint64_t seenGen) {
+    pthread_mutex_lock(&m_mutex);
+    for (;;) {
+      while (!m_shutdown && m_generation == seenGen) {
+        pthread_cond_wait(&m_workCond, &m_mutex);
+      }
+      if (m_shutdown)
+        break;
+      seenGen = m_generation;
+      if (id >= m_activeWorkers)
+        continue;
+
+      TaskFn fn = m_taskFn;
+      void *ctx = m_taskCtx;
+      unsigned count = m_taskCount;
+      pthread_mutex_unlock(&m_mutex);
+
+      for (;;) {
+        unsigned idx = m_nextIndex.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= count)
+          break;
+        fn(ctx, idx);
+      }
+
+      pthread_mutex_lock(&m_mutex);
+      if (--m_remainingWorkers == 0) {
+        pthread_cond_signal(&m_doneCond);
+      }
+    }
+    pthread_mutex_unlock(&m_mutex);
+  }
+
+  void ensureWorkersLocked(int neededWorkers) {
+    if (neededWorkers > MAX_WORKERS)
+      neededWorkers = MAX_WORKERS;
+    while (m_startedWorkers < neededWorkers) {
+      int id = m_startedWorkers;
+      m_workerArgs[id].pool = this;
+      m_workerArgs[id].id = id;
+      m_workerArgs[id].initialGen = m_generation;
+      if (pthread_create(&m_threads[id], NULL, workerEntry, &m_workerArgs[id]) != 0)
+        break;
+      m_startedWorkers++;
+    }
+  }
+
+public:
+  PersistentPool()
+      : m_startedWorkers(0),
+        m_shutdown(false),
+        m_initialized(false),
+        m_inDispatch(false),
+        m_taskFn(NULL),
+        m_taskCtx(NULL),
+        m_taskCount(0),
+        m_nextIndex(0),
+        m_activeWorkers(0),
+        m_remainingWorkers(0),
+        m_generation(0) {
+    if (pthread_mutex_init(&m_mutex, NULL) != 0)
+      return;
+    if (pthread_cond_init(&m_workCond, NULL) != 0) {
+      pthread_mutex_destroy(&m_mutex);
+      return;
+    }
+    if (pthread_cond_init(&m_doneCond, NULL) != 0) {
+      pthread_cond_destroy(&m_workCond);
+      pthread_mutex_destroy(&m_mutex);
+      return;
+    }
+    m_initialized = true;
+  }
+
+  ~PersistentPool() {
+    shutdown();
+    if (m_initialized) {
+      pthread_cond_destroy(&m_doneCond);
+      pthread_cond_destroy(&m_workCond);
+      pthread_mutex_destroy(&m_mutex);
+      m_initialized = false;
+    }
+  }
+
+  PersistentPool(const PersistentPool &) = delete;
+  PersistentPool &operator=(const PersistentPool &) = delete;
+
+  int dispatch(TaskFn fn, void *ctx, unsigned count, int maxThreads) {
+    if (!fn || count == 0)
+      return 0;
+    if (!m_initialized || m_inDispatch || maxThreads <= 1 || count <= 1) {
+      for (unsigned i = 0; i < count; ++i)
+        fn(ctx, i);
+      return 0;
+    }
+
+    int desiredWorkers = maxThreads - 1;
+    if (desiredWorkers > MAX_WORKERS)
+      desiredWorkers = MAX_WORKERS;
+    if (static_cast<unsigned>(desiredWorkers) > count - 1)
+      desiredWorkers = static_cast<int>(count - 1);
+
+    pthread_mutex_lock(&m_mutex);
+    if (m_shutdown) {
+      pthread_mutex_unlock(&m_mutex);
+      for (unsigned i = 0; i < count; ++i)
+        fn(ctx, i);
+      return 0;
+    }
+
+    ensureWorkersLocked(desiredWorkers);
+    int workersToUse = MIN(m_startedWorkers, desiredWorkers);
+    if (workersToUse <= 0) {
+      pthread_mutex_unlock(&m_mutex);
+      for (unsigned i = 0; i < count; ++i)
+        fn(ctx, i);
+      return 0;
+    }
+
+    m_inDispatch = true;
+    m_taskFn = fn;
+    m_taskCtx = ctx;
+    m_taskCount = count;
+    m_nextIndex.store(0, std::memory_order_relaxed);
+    m_activeWorkers = workersToUse;
+    m_remainingWorkers = workersToUse;
+    m_generation++;
+    pthread_cond_broadcast(&m_workCond);
+    pthread_mutex_unlock(&m_mutex);
+
+    for (;;) {
+      unsigned idx = m_nextIndex.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= count)
+        break;
+      fn(ctx, idx);
+    }
+
+    pthread_mutex_lock(&m_mutex);
+    while (m_remainingWorkers > 0) {
+      pthread_cond_wait(&m_doneCond, &m_mutex);
+    }
+    m_taskFn = NULL;
+    m_taskCtx = NULL;
+    m_taskCount = 0;
+    m_activeWorkers = 0;
+    m_inDispatch = false;
+    pthread_mutex_unlock(&m_mutex);
+    return 0;
+  }
+
+  void shutdown() {
+    if (!m_initialized)
+      return;
+    pthread_mutex_lock(&m_mutex);
+    while (m_remainingWorkers > 0) {
+      pthread_cond_wait(&m_doneCond, &m_mutex);
+    }
+    int count = m_startedWorkers;
+    if (count == 0) {
+      pthread_mutex_unlock(&m_mutex);
+      return;
+    }
+    m_shutdown = true;
+    pthread_cond_broadcast(&m_workCond);
+    pthread_mutex_unlock(&m_mutex);
+
+    for (int i = 0; i < count; ++i) {
+      pthread_join(m_threads[i], NULL);
+    }
+
+    pthread_mutex_lock(&m_mutex);
+    m_startedWorkers = 0;
+    m_shutdown = false;
+    pthread_mutex_unlock(&m_mutex);
+  }
+};
+#endif
+
 class AkariSub {
 private:
   ReusableBuffer m_buffer;
   ReusableBuffer m_blendScratch[MAX_BLEND_STORAGES];
+  ReusableBuffer m_blendRowBounds[MAX_BLEND_STORAGES];
   RenderBlendStorage m_blendParts[MAX_BLEND_STORAGES];
   bool drop_animations;
   bool adaptive_blend_layouts;
   int blend_threads;
+#if AKARISUB_HAS_PTHREADS
+  PersistentPool m_pool;
 
-  struct BlendJob {
+  struct BlendBatch {
     AkariSub *self;
-    BoundingBox rect;
+    const BoundingBox *boxes;
+    const int *jobBoxes;
     ASS_Image *img;
-    int storageIndex;
-    RenderResult *result;
+    RenderResult **parts;
   };
 
-  static void *blendJobEntry(void *arg) {
-    BlendJob *job = static_cast<BlendJob *>(arg);
-    job->result = job->self->renderBlendPart(job->rect, job->img, job->storageIndex);
-    return NULL;
+  static void blendBatchJobEntry(void *ctx, unsigned index) {
+    BlendBatch *batch = static_cast<BlendBatch *>(ctx);
+    int boxIdx = batch->jobBoxes[index];
+    batch->parts[index] = batch->self->renderBlendPart(
+        batch->boxes[boxIdx], batch->img, boxIdx, boxIdx);
+  }
+
+#ifdef LIBASS_HAS_FRAME_DISPATCH
+  static int frameDispatchCallback(void *opaque, ASS_FrameJob job,
+                                   void *jobs, unsigned count) {
+    AkariSub *self = static_cast<AkariSub *>(opaque);
+    if (!self || !job || count == 0)
+      return 0;
+    if (self->blend_threads <= 1 || count <= 1) {
+      for (unsigned i = 0; i < count; ++i)
+        job(jobs, i);
+      return 0;
+    }
+    return self->m_pool.dispatch(job, jobs, count, self->blend_threads);
+  }
+#endif
+#endif
+
+  void syncFrameDispatch() {
+#if AKARISUB_HAS_PTHREADS && defined(LIBASS_HAS_FRAME_DISPATCH)
+    if (!ass_renderer)
+      return;
+    if (blend_threads > 1) {
+      ass_set_frame_dispatch(ass_renderer, frameDispatchCallback, this);
+    } else {
+      ass_set_frame_dispatch(ass_renderer, NULL, NULL);
+    }
+#endif
   }
   int scanned_events; // next unscanned event index
   ASS_Library *ass_library;
   ASS_Renderer *ass_renderer;
+  FT_Library ft_library;
   bool debug;
 
   int canvas_w;
@@ -389,6 +730,271 @@ private:
   const char *defaultFont;
   std::string fallbackFonts; // comma-separated list of fallback font families
   bool useFontconfigProvider;
+
+  EventBlockSummary *event_blocks;
+  int event_blocks_capacity;
+  int event_blocks_n_events;
+  int event_blocks_dirty_from;
+
+  uint8_t *event_animated;
+  int event_animated_capacity;
+  int event_animated_size;
+
+  bool static_valid;
+  long long static_from_ms;
+  long long static_until_ms;
+  ASS_Image *last_images;
+  bool last_images_checked;
+  bool last_images_valid;
+  bool last_render_from_static_cache;
+  long long prune_delay_ms;
+  int oversized_scratch_idle_frames;
+#ifdef LIBASS_HAS_FRAME_ATLAS
+  const ASS_Atlas *last_atlas;
+  ASS_Image *last_atlas_img;
+  int last_atlas_max_size;
+  int last_atlas_max_pages;
+  bool last_atlas_valid;
+#endif
+
+  size_t retainedBlendScratchCap() const {
+    size_t cap = MAX_RETAINED_BLEND_SCRATCH_BYTES;
+    if (canvas_w > 0 && canvas_h > 0) {
+      const size_t w = static_cast<size_t>(canvas_w);
+      const size_t h = static_cast<size_t>(canvas_h);
+      const size_t maxPixels =
+          MAX_RETAINED_BLEND_SCRATCH_BYTES_CEILING / (4 * sizeof(float));
+      if (w <= maxPixels / h) {
+        const size_t canvasBytes = w * h * 4 * sizeof(float);
+        if (canvasBytes > cap)
+          cap = canvasBytes;
+      } else {
+        cap = MAX_RETAINED_BLEND_SCRATCH_BYTES_CEILING;
+      }
+    }
+    return MIN(cap, MAX_RETAINED_BLEND_SCRATCH_BYTES_CEILING);
+  }
+
+  void rebuildEventBlock(int b) {
+    const int start_i = b << EVENT_BLOCK_SHIFT;
+    const int end_i = MIN(start_i + EVENT_BLOCK_SIZE, track->n_events);
+    long long bmin = track->events[start_i].Start;
+    long long bmax = eventEndMs(track->events + start_i);
+    for (int i = start_i + 1; i < end_i; i++) {
+      const ASS_Event *evt = track->events + i;
+      const long long s = evt->Start;
+      const long long e = eventEndMs(evt);
+      if (s < bmin)
+        bmin = s;
+      if (e > bmax)
+        bmax = e;
+    }
+    event_blocks[b].min_start = bmin;
+    event_blocks[b].max_end = bmax;
+  }
+
+  bool ensureEventBlocks() {
+    if (!track || track->n_events <= 0) {
+      event_blocks_n_events = 0;
+      event_blocks_dirty_from = 0;
+      return true;
+    }
+    const int n_events = track->n_events;
+    if (event_blocks && event_blocks_n_events == n_events &&
+        event_blocks_dirty_from >= n_events) {
+      return true;
+    }
+
+    const int n_blocks =
+        (n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+    if (n_blocks > event_blocks_capacity) {
+      int next_cap = event_blocks_capacity > 0 ? event_blocks_capacity * 2 : 64;
+      if (next_cap < n_blocks)
+        next_cap = n_blocks;
+      EventBlockSummary *grown = (EventBlockSummary *)realloc(
+          event_blocks,
+          static_cast<size_t>(next_cap) * sizeof(EventBlockSummary));
+      if (!grown)
+        return false;
+      event_blocks = grown;
+      event_blocks_capacity = next_cap;
+    }
+
+    int dirty_from = event_blocks_dirty_from;
+    if (event_blocks_n_events < dirty_from)
+      dirty_from = event_blocks_n_events;
+    if (n_events < dirty_from)
+      dirty_from = n_events;
+    if (dirty_from < 0)
+      dirty_from = 0;
+
+    int start_block = dirty_from >> EVENT_BLOCK_SHIFT;
+    if (event_blocks_n_events > 0 && n_events < event_blocks_n_events) {
+      int last_block = (n_events - 1) >> EVENT_BLOCK_SHIFT;
+      if (last_block < start_block)
+        start_block = last_block;
+    }
+
+    for (int b = start_block; b < n_blocks; b++) {
+      rebuildEventBlock(b);
+    }
+
+    event_blocks_n_events = n_events;
+    event_blocks_dirty_from = n_events;
+    return true;
+  }
+
+  bool isEventAnimated(int index) {
+    if (!track || index < 0 || index >= track->n_events)
+      return false;
+    if (index >= event_animated_size) {
+      const int needed = track->n_events;
+      if (needed > event_animated_capacity) {
+        int next_cap =
+            event_animated_capacity > 0 ? event_animated_capacity * 2 : 256;
+        if (next_cap < needed)
+          next_cap = needed;
+        uint8_t *grown = (uint8_t *)realloc(
+            event_animated, static_cast<size_t>(next_cap));
+        if (!grown)
+          return _is_event_animated(track->events + index, false);
+        event_animated = grown;
+        event_animated_capacity = next_cap;
+      }
+      memset(event_animated + event_animated_size, 0,
+             static_cast<size_t>(needed - event_animated_size));
+      event_animated_size = needed;
+    }
+    uint8_t state = event_animated[index];
+    if (state == 0) {
+      state = _is_event_animated(track->events + index, false) ? 2 : 1;
+      event_animated[index] = state;
+    }
+    return state == 2;
+  }
+
+  // Pruning only deletes expired events and compacts survivors left; when
+  // every event up to previous_n_events was already scanned, all survivors
+  // were already stripped so clamping avoids O(N^2) rescanning.
+  void onEventsPruned(int previous_n_events) {
+    invalidateAllTrackCaches();
+    if (!track) {
+      scanned_events = 0;
+      return;
+    }
+    if (scanned_events >= previous_n_events) {
+      scanned_events = track->n_events;
+    } else {
+      scanned_events = 0;
+      if (drop_animations)
+        scanAnimations(0);
+    }
+  }
+
+  void releaseOversizedBlendScratch() {
+    for (int i = 0; i < MAX_BLEND_STORAGES; i++) {
+      if (m_blendScratch[i].size > MAX_RETAINED_BLEND_SCRATCH_BYTES)
+        m_blendScratch[i].clear();
+    }
+    oversized_scratch_idle_frames = 0;
+  }
+
+  void noteBlendScratchUsage(size_t maxPartScratchBytes) {
+    const size_t primaryRetainedCap = retainedBlendScratchCap();
+    if (m_blendScratch[0].size > primaryRetainedCap) {
+      m_blendScratch[0].clear();
+      oversized_scratch_idle_frames = 0;
+    } else if (m_blendScratch[0].size > MAX_RETAINED_BLEND_SCRATCH_BYTES) {
+      if (maxPartScratchBytes > MAX_RETAINED_BLEND_SCRATCH_BYTES) {
+        oversized_scratch_idle_frames = 0;
+      } else if (++oversized_scratch_idle_frames >=
+                 OVERSIZED_SCRATCH_IDLE_FRAMES) {
+        m_blendScratch[0].clear();
+        oversized_scratch_idle_frames = 0;
+      }
+    } else {
+      oversized_scratch_idle_frames = 0;
+    }
+    for (int i = 1; i < MAX_BLEND_STORAGES; i++) {
+      if (blend_threads <= 1 ||
+          m_blendScratch[i].size > MAX_RETAINED_BLEND_SCRATCH_BYTES)
+        m_blendScratch[i].clear();
+    }
+  }
+
+  void updateStaticWindow(long long now_ms, ASS_Image *img) {
+    static_valid = false;
+    last_images = img;
+    if (!track || canvas_w <= 0 || canvas_h <= 0)
+      return;
+
+    const int n_events = track->n_events;
+    long long from_ms = std::numeric_limits<long long>::min();
+    long long until_ms = std::numeric_limits<long long>::max();
+
+    if (n_events > 0) {
+      if (ensureEventBlocks()) {
+        const int n_blocks =
+            (n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+        for (int b = 0; b < n_blocks; b++) {
+          const EventBlockSummary &blk = event_blocks[b];
+          if (blk.max_end <= now_ms) {
+            if (blk.max_end > from_ms)
+              from_ms = blk.max_end;
+            continue;
+          }
+          if (blk.min_start > now_ms) {
+            if (blk.min_start < until_ms)
+              until_ms = blk.min_start;
+            continue;
+          }
+          const int start_i = b << EVENT_BLOCK_SHIFT;
+          const int end_i = MIN(start_i + EVENT_BLOCK_SIZE, n_events);
+          for (int i = start_i; i < end_i; i++) {
+            const ASS_Event *evt = track->events + i;
+            const long long start = evt->Start;
+            const long long end = eventEndMs(evt);
+            if (start <= now_ms && now_ms < end) {
+              if (isEventAnimated(i))
+                return;
+              if (start > from_ms)
+                from_ms = start;
+              if (end < until_ms)
+                until_ms = end;
+            } else if (start > now_ms) {
+              if (start < until_ms)
+                until_ms = start;
+            } else if (evt->Duration > 0 && end > from_ms) {
+              from_ms = end;
+            }
+          }
+        }
+      } else {
+        for (int i = 0; i < n_events; i++) {
+          const ASS_Event *evt = track->events + i;
+          const long long start = evt->Start;
+          const long long end = eventEndMs(evt);
+          if (start <= now_ms && now_ms < end) {
+            if (isEventAnimated(i))
+              return;
+            if (start > from_ms)
+              from_ms = start;
+            if (end < until_ms)
+              until_ms = end;
+          } else if (start > now_ms) {
+            if (start < until_ms)
+              until_ms = start;
+          } else if (evt->Duration > 0 && end > from_ms) {
+            from_ms = end;
+          }
+        }
+      }
+    }
+
+    static_from_ms = from_ms;
+    static_until_ms = until_ms;
+    static_valid = true;
+  }
 
 public:
   ASS_Track *track;
@@ -401,17 +1007,41 @@ public:
     status = 0;
     ass_library = NULL;
     ass_renderer = NULL;
+    ft_library = nullptr;
     track = NULL;
     this->canvas_w = canvas_w;
     this->canvas_h = canvas_h;
     drop_animations = false;
-    adaptive_blend_layouts = false;
+    adaptive_blend_layouts = true;
     blend_threads = AKARISUB_HAS_PTHREADS ? 4 : 1;
     scanned_events = 0;
     this->debug = debug;
     log_level = debug ? 3 : 1;
     // Disabled until the worker writes fonts into MEMFS (avoids empty fontconfig scan).
     useFontconfigProvider = false;
+    event_blocks = NULL;
+    event_blocks_capacity = 0;
+    event_blocks_n_events = 0;
+    event_blocks_dirty_from = 0;
+    event_animated = NULL;
+    event_animated_capacity = 0;
+    event_animated_size = 0;
+    static_valid = false;
+    static_from_ms = 0;
+    static_until_ms = 0;
+    last_images = NULL;
+    last_images_checked = false;
+    last_images_valid = false;
+    last_render_from_static_cache = false;
+    prune_delay_ms = -1;
+    oversized_scratch_idle_frames = 0;
+#ifdef LIBASS_HAS_FRAME_ATLAS
+    last_atlas = NULL;
+    last_atlas_img = NULL;
+    last_atlas_max_size = 0;
+    last_atlas_max_pages = 0;
+    last_atlas_valid = false;
+#endif
     defaultFont = copyString(df);
     ass_library = ass_library_init();
     if (!ass_library) {
@@ -427,6 +1057,7 @@ public:
       exit(3);
     }
     ass_set_extract_fonts(ass_library, true);
+    syncFrameDispatch();
 
     resizeCanvas(canvas_w, canvas_h, canvas_w, canvas_h);
 
@@ -434,15 +1065,73 @@ public:
     m_buffer.clear();
   }
 
+  ~AkariSub() {
+    quitLibrary();
+    free((void *)defaultFont);
+    defaultFont = NULL;
+  }
+
+  void invalidateStaticFrame() {
+    static_valid = false;
+    static_from_ms = 0;
+    static_until_ms = 0;
+    last_images = NULL;
+    last_images_checked = false;
+    last_images_valid = false;
+    last_render_from_static_cache = false;
+#ifdef LIBASS_HAS_FRAME_ATLAS
+    last_atlas = NULL;
+    last_atlas_img = NULL;
+    last_atlas_valid = false;
+#endif
+  }
+
+  void markEventBlocksDirtyFrom(int index) {
+    if (index < 0)
+      index = 0;
+    if (index < event_blocks_dirty_from)
+      event_blocks_dirty_from = index;
+  }
+
+  void invalidateAllTrackCaches() {
+    invalidateStaticFrame();
+    event_blocks_n_events = 0;
+    event_blocks_dirty_from = 0;
+    event_animated_size = 0;
+  }
+
+  void onEventTimingModified(int index) {
+    invalidateStaticFrame();
+    if (event_blocks && track && event_blocks_n_events == track->n_events &&
+        event_blocks_dirty_from >= track->n_events && index >= 0 &&
+        index < track->n_events) {
+      rebuildEventBlock(index >> EVENT_BLOCK_SHIFT);
+    } else {
+      markEventBlocksDirtyFrom(index);
+    }
+  }
+
+  void onEventContentModified(int index) {
+    invalidateStaticFrame();
+    if (index >= 0 && index < event_animated_size)
+      event_animated[index] = 0;
+  }
+
   void setLogLevel(int level) { log_level = level; }
 
   void setDropAnimations(int value) {
     drop_animations = !!value;
-    if (drop_animations)
+    invalidateStaticFrame();
+    if (drop_animations) {
       scanAnimations(scanned_events);
+      event_animated_size = 0;
+    }
   }
 
-  void setAdaptiveBlendLayouts(int value) { adaptive_blend_layouts = !!value; }
+  void setAdaptiveBlendLayouts(int value) {
+    adaptive_blend_layouts = !!value;
+    invalidateStaticFrame();
+  }
 
   void setBlendThreads(int value) {
     if (value < 1)
@@ -453,6 +1142,14 @@ public:
     value = 1;
 #endif
     blend_threads = value;
+    invalidateStaticFrame();
+    if (blend_threads <= 1) {
+      for (int i = 1; i < MAX_BLEND_STORAGES; i++) {
+        m_blendScratch[i].clear();
+        m_blendRowBounds[i].clear();
+      }
+    }
+    syncFrameDispatch();
   }
 
   int getBlendThreads() const { return blend_threads; }
@@ -473,21 +1170,49 @@ public:
   }
 
   // libass ass_configure_prune deletes events inside ass_render_frame.
-  // scanned_events is an index into that array, so it has to be rebuilt when
+  // scanned_events is an index into that array, so it has to be updated when
   // the list shrinks or later appends skip animation stripping.
-  ASS_Image *renderFrame(double tm, int *changed_out) {
+  ASS_Image *renderFrame(double tm, int *changed_out, int force = 0) {
     if (!track)
       return NULL;
+    const long long now_ms = toLibassTimestampMs(tm);
+    if (force == 0 && static_valid && now_ms >= static_from_ms &&
+        now_ms < static_until_ms) {
+      bool pruned = false;
+      if (prune_delay_ms >= 0 &&
+          now_ms >= std::numeric_limits<long long>::min() + prune_delay_ms) {
+        const int prev_n = track->n_events;
+        ass_prune_events(track, now_ms - prune_delay_ms);
+        if (track->n_events != prev_n) {
+          onEventsPruned(prev_n);
+          pruned = true;
+        }
+      }
+      if (!pruned) {
+        last_render_from_static_cache = true;
+        if (changed_out)
+          *changed_out = 0;
+        return last_images;
+      }
+    }
+
+    last_render_from_static_cache = false;
+    last_images_checked = false;
+    last_images_valid = false;
+#ifdef LIBASS_HAS_FRAME_ATLAS
+    last_atlas = NULL;
+    last_atlas_img = NULL;
+    last_atlas_valid = false;
+#endif
     const int previous_n_events = track->n_events;
-    ASS_Image *img = ass_render_frame(ass_renderer, track,
-                                      toLibassTimestampMs(tm), changed_out);
+    ASS_Image *img =
+        ass_render_frame(ass_renderer, track, now_ms, changed_out);
     if (track->n_events < previous_n_events) {
-      scanned_events = 0;
-      if (drop_animations)
-        scanAnimations(0);
+      onEventsPruned(previous_n_events);
     } else if (scanned_events > track->n_events) {
       scanned_events = track->n_events;
     }
+    updateStaticWindow(now_ms, img);
     return img;
   }
 
@@ -512,6 +1237,9 @@ public:
   }
 
   void removeTrack() {
+    invalidateAllTrackCaches();
+    releaseOversizedBlendScratch();
+    prune_delay_ms = -1;
     if (track != NULL) {
       ass_free_track(track);
       track = NULL;
@@ -519,10 +1247,16 @@ public:
   }
 
   void resizeCanvas(int canvas_w, int canvas_h, int video_w, int video_h) {
+    invalidateStaticFrame();
     ass_set_storage_size(ass_renderer, video_w, video_h);
     ass_set_frame_size(ass_renderer, canvas_w, canvas_h);
     this->canvas_h = canvas_h;
     this->canvas_w = canvas_w;
+    const size_t primaryCap = retainedBlendScratchCap();
+    if (m_blendScratch[0].size > primaryCap) {
+      m_blendScratch[0].clear();
+      oversized_scratch_idle_frames = 0;
+    }
   }
   bool getBufferSize(ASS_Image *img, size_t *outSize) {
     size_t size = 0;
@@ -628,24 +1362,93 @@ public:
   }
 
   void decodeBitmap(int opacity, uint32_t *out, ASS_Image *img, int w, int h) {
-    uint32_t color = ((img->color << 8) & 0xff0000) |
-                     ((img->color >> 8) & 0xff00) | ((img->color >> 24) & 0xff);
-    uint8_t *bitmap = img->bitmap;
-    int stride = img->stride;
+    const uint32_t color = ((img->color << 8) & 0xff0000) |
+                           ((img->color >> 8) & 0xff00) |
+                           ((img->color >> 24) & 0xff);
+    const uint8_t *bitmap = img->bitmap;
+    const int stride = img->stride;
+    const uint32_t op = static_cast<uint32_t>(opacity);
 
-    // alpha and color are constant for the whole bitmap, so each of the 256
-    // possible mask values maps to exactly one output pixel: precompute them
-    // once and the per-pixel work becomes a single table lookup.
-    uint32_t lut[256];
-    lut[0] = 0;
-    for (int i = 1; i < 256; ++i)
-      lut[i] = (((uint32_t)(opacity * i + 127) / 255) << 24) | color;
+#ifdef __wasm_simd128__
+    const v128_t v_zero = wasm_i32x4_splat(0);
+    const v128_t v_opacity = wasm_i16x8_splat(static_cast<int16_t>(opacity));
+    const v128_t v_128 = wasm_i16x8_splat(128);
+    const v128_t v_color = wasm_i32x4_splat(static_cast<int32_t>(color));
+#endif
 
     for (int y = 0; y < h; ++y) {
-      uint8_t *row = bitmap + y * stride;
+      const uint8_t *row = bitmap + y * stride;
       uint32_t *out_row = out + y * w;
-      for (int x = 0; x < w; ++x)
-        out_row[x] = lut[row[x]];
+      int x = 0;
+
+#ifdef __wasm_simd128__
+      for (; x + 16 <= w; x += 16) {
+        v128_t m16 = wasm_v128_load(row + x);
+        if (!wasm_v128_any_true(m16)) {
+          wasm_v128_store(out_row + x, v_zero);
+          wasm_v128_store(out_row + x + 4, v_zero);
+          wasm_v128_store(out_row + x + 8, v_zero);
+          wasm_v128_store(out_row + x + 12, v_zero);
+          continue;
+        }
+
+        // Exact u16x8 division by 255 with rounding:
+        // t = m * opacity + 128; a = (t + (t >> 8)) >> 8 (max 65407 <= 65535,
+        // 0 diffs against (m * opacity + 127) / 255 across all 65,536 pairs).
+        v128_t m_lo = wasm_u16x8_extend_low_u8x16(m16);
+        v128_t m_hi = wasm_u16x8_extend_high_u8x16(m16);
+
+        v128_t t_lo = wasm_i16x8_add(wasm_i16x8_mul(m_lo, v_opacity), v_128);
+        v128_t a_lo =
+            wasm_u16x8_shr(wasm_i16x8_add(t_lo, wasm_u16x8_shr(t_lo, 8)), 8);
+
+        v128_t t_hi = wasm_i16x8_add(wasm_i16x8_mul(m_hi, v_opacity), v_128);
+        v128_t a_hi =
+            wasm_u16x8_shr(wasm_i16x8_add(t_hi, wasm_u16x8_shr(t_hi, 8)), 8);
+
+        v128_t a16 = wasm_u8x16_narrow_i16x8(a_lo, a_hi);
+        v128_t p0 = wasm_i8x16_shuffle(v_color, a16, 0, 1, 2, 16, 0, 1, 2, 17,
+                                       0, 1, 2, 18, 0, 1, 2, 19);
+        v128_t p1 = wasm_i8x16_shuffle(v_color, a16, 0, 1, 2, 20, 0, 1, 2, 21,
+                                       0, 1, 2, 22, 0, 1, 2, 23);
+        v128_t p2 = wasm_i8x16_shuffle(v_color, a16, 0, 1, 2, 24, 0, 1, 2, 25,
+                                       0, 1, 2, 26, 0, 1, 2, 27);
+        v128_t p3 = wasm_i8x16_shuffle(v_color, a16, 0, 1, 2, 28, 0, 1, 2, 29,
+                                       0, 1, 2, 30, 0, 1, 2, 31);
+
+        if (!wasm_i8x16_all_true(m16)) {
+          v128_t nz16 = wasm_i8x16_ne(m16, v_zero);
+          p0 = wasm_v128_and(p0, wasm_i8x16_shuffle(nz16, nz16, 0, 0, 0, 0,
+                                                    1, 1, 1, 1, 2, 2, 2, 2,
+                                                    3, 3, 3, 3));
+          p1 = wasm_v128_and(p1, wasm_i8x16_shuffle(nz16, nz16, 4, 4, 4, 4,
+                                                    5, 5, 5, 5, 6, 6, 6, 6,
+                                                    7, 7, 7, 7));
+          p2 = wasm_v128_and(p2, wasm_i8x16_shuffle(nz16, nz16, 8, 8, 8, 8,
+                                                    9, 9, 9, 9, 10, 10, 10, 10,
+                                                    11, 11, 11, 11));
+          p3 = wasm_v128_and(p3, wasm_i8x16_shuffle(nz16, nz16, 12, 12, 12, 12,
+                                                    13, 13, 13, 13, 14, 14, 14,
+                                                    14, 15, 15, 15, 15));
+        }
+
+        wasm_v128_store(out_row + x, p0);
+        wasm_v128_store(out_row + x + 4, p1);
+        wasm_v128_store(out_row + x + 8, p2);
+        wasm_v128_store(out_row + x + 12, p3);
+      }
+#endif
+
+      for (; x < w; ++x) {
+        const uint32_t m = row[x];
+        if (m == 0) {
+          out_row[x] = 0;
+        } else {
+          const uint32_t t = m * op + 128u;
+          const uint32_t a = (t + (t >> 8)) >> 8;
+          out_row[x] = (a << 24) | color;
+        }
+      }
     }
   }
 
@@ -653,7 +1456,7 @@ public:
     time = 0;
     count = 0;
 
-    ASS_Image *imgs = renderFrame(tm, &changed);
+    ASS_Image *imgs = renderFrame(tm, &changed, force);
     if (imgs == NULL || (changed == 0 && !force))
       return NULL;
 
@@ -667,7 +1470,7 @@ public:
     time = 0;
     count = 0;
 
-    ASS_Image *imgs = renderFrame(tm, &changed);
+    ASS_Image *imgs = renderFrame(tm, &changed, force);
     if (imgs == NULL || (changed == 0 && !force))
       return NULL;
 
@@ -687,38 +1490,111 @@ public:
 
   // Renders the frame for the raw GPU paths and always returns the current
   // image list, also when libass reports it unchanged.
-  ASS_Image *renderRawFrame(double tm) {
+  ASS_Image *renderRawFrame(double tm, int force = 0) {
     time = 0;
     count = 0;
 
-    ASS_Image *imgs = renderFrame(tm, &changed);
+    ASS_Image *imgs = renderFrame(tm, &changed, force);
     if (debug)
       time = emscripten_get_now();
     return imgs;
   }
 
   ASS_Image *renderRawForCollect(double tm, int force) {
-    ASS_Image *imgs = renderRawFrame(tm);
+    ASS_Image *imgs = renderRawFrame(tm, force);
     if (imgs == NULL || (changed == 0 && !force))
       return NULL;
     return imgs;
   }
 
+  bool validateCachedImageList(ASS_Image *img) {
+    if (last_render_from_static_cache && last_images_checked &&
+        img == last_images) {
+      return last_images_valid;
+    }
+    const bool valid = validateImageList(img);
+    if (img == last_images) {
+      last_images_checked = true;
+      last_images_valid = valid;
+    }
+    return valid;
+  }
+
 #ifdef LIBASS_HAS_FRAME_ATLAS
   // padding 0: the WebGL2 shader reads masks with texelFetch, so no texel
   // ever samples a neighbouring image.
-  const ASS_Atlas *packAtlas(ASS_Image *imgs, int max_size, int max_pages) {
-    return ass_frame_pack_atlas(ass_renderer, imgs, max_size, 0, max_pages);
+  const ASS_Atlas *packAtlas(ASS_Image *imgs, int max_size, int max_pages,
+                             bool *reused_cached = NULL) {
+    if (reused_cached)
+      *reused_cached = false;
+    if (last_render_from_static_cache && last_atlas_valid && last_atlas &&
+        last_atlas_img == imgs && last_atlas_max_size == max_size &&
+        last_atlas_max_pages == max_pages) {
+      if (reused_cached)
+        *reused_cached = true;
+      return last_atlas;
+    }
+    const ASS_Atlas *atlas =
+        ass_frame_pack_atlas(ass_renderer, imgs, max_size, 0, max_pages);
+    if (atlas) {
+      last_atlas = atlas;
+      last_atlas_img = imgs;
+      last_atlas_max_size = max_size;
+      last_atlas_max_pages = max_pages;
+      last_atlas_valid = true;
+    } else {
+      last_atlas = NULL;
+      last_atlas_img = NULL;
+      last_atlas_valid = false;
+    }
+    return atlas;
   }
 
-  void resetAtlas() { ass_frame_atlas_reset(ass_renderer); }
+  void resetAtlas() {
+    last_atlas = NULL;
+    last_atlas_img = NULL;
+    last_atlas_valid = false;
+    ass_frame_atlas_reset(ass_renderer);
+  }
 #endif
 
   void quitLibrary() {
     removeTrack();
-    ass_renderer_done(ass_renderer);
-    ass_library_done(ass_library);
+    if (ass_renderer) {
+#if AKARISUB_HAS_PTHREADS && defined(LIBASS_HAS_FRAME_DISPATCH)
+      ass_set_frame_dispatch(ass_renderer, NULL, NULL);
+#endif
+      ass_renderer_done(ass_renderer);
+      ass_renderer = NULL;
+    }
+    if (ass_library) {
+      ass_library_done(ass_library);
+      ass_library = NULL;
+    }
+    if (ft_library) {
+      FT_Done_FreeType(ft_library);
+      ft_library = nullptr;
+    }
+#if AKARISUB_HAS_PTHREADS
+    m_pool.shutdown();
+#endif
     m_buffer.clear();
+    for (int i = 0; i < MAX_BLEND_STORAGES; i++) {
+      m_blendScratch[i].clear();
+      m_blendRowBounds[i].clear();
+      m_blendParts[i].buf.clear();
+    }
+    free(event_blocks);
+    event_blocks = NULL;
+    event_blocks_capacity = 0;
+    event_blocks_n_events = 0;
+    event_blocks_dirty_from = 0;
+    free(event_animated);
+    event_animated = NULL;
+    event_animated_capacity = 0;
+    event_animated_size = 0;
+    free((void *)defaultFont);
+    defaultFont = NULL;
   }
 
   void setDefaultFont(const std::string &name) {
@@ -734,6 +1610,7 @@ public:
   }
 
   void addFallbackFont(const std::string &font) {
+    invalidateStaticFrame();
     if (!fallbackFonts.empty()) {
       fallbackFonts += ",";
     }
@@ -747,6 +1624,7 @@ public:
 
   void setUseFontconfigProvider(int enabled) {
     bool next = !!enabled;
+    invalidateStaticFrame();
     if (useFontconfigProvider == next)
       return;
     useFontconfigProvider = next;
@@ -754,6 +1632,7 @@ public:
   }
 
   void reloadFonts() {
+    invalidateStaticFrame();
     // libass expects a single fallback family here. Passing a comma-separated
     // list makes fontconfig treat the whole string as the default family and
     // can skew glyph metrics when no requested font matches.
@@ -766,32 +1645,121 @@ public:
     }
   }
 
-  int addFont(const std::string &name, int data, unsigned long data_size) {
-    FT_Library library = nullptr;
+  // Returns retained byte size (> 0) on admission, or 0 on rejection/failure.
+  // Takes ownership of `data` on every path (accepted or rejected).
+  int addFont(const std::string &name, int data, unsigned long data_size,
+              bool require_dir = false, const char *dir_path = nullptr,
+              unsigned long max_retained_bytes = 0) {
+    char *raw_data = reinterpret_cast<char *>(static_cast<uintptr_t>(data));
+    if (!ass_library || !raw_data || data_size == 0 ||
+        data_size > static_cast<unsigned long>(std::numeric_limits<int>::max())) {
+      free(raw_data);
+      return 0;
+    }
+    if (max_retained_bytes > 0 && data_size > max_retained_bytes) {
+      free(raw_data);
+      return 0;
+    }
+    if (require_dir && !isSafeFontDirPath(dir_path)) {
+      free(raw_data);
+      return 0;
+    }
+
+    if (!ft_library && FT_Init_FreeType(&ft_library) != 0) {
+      ft_library = nullptr;
+      free(raw_data);
+      return 0;
+    }
+
     FT_Face face = nullptr;
-    int accepted = 0;
-    if (data && data_size && FT_Init_FreeType(&library) == 0) {
-      if (FT_New_Memory_Face(library, reinterpret_cast<const FT_Byte *>(data), data_size, 0, &face) == 0) {
-        accepted = 1;
+    if (FT_New_Memory_Face(ft_library,
+                           reinterpret_cast<const FT_Byte *>(raw_data),
+                           static_cast<FT_Long>(data_size), 0, &face) != 0) {
+      if (face)
+        FT_Done_Face(face);
+      free(raw_data);
+      return 0;
+    }
+
+    char *embedded_data = raw_data;
+    size_t embedded_size = static_cast<size_t>(data_size);
+
+    // Single-face WOFF2 fonts are already Brotli-decompressed into an
+    // in-memory SFNT stream by FreeType during validation. Retain that SFNT
+    // when it fits within MAX_ADMITTED_SFNT_BYTES, MAX_WOFF2_EXPANSION_RATIO,
+    // and the caller's remaining memory budget so reloadFonts(), Fontconfig,
+    // and ass_face_open() skip repeated Brotli decompression. Multi-face
+    // WOFF2 collections and oversized expansions fall back to the compressed
+    // input buffer.
+    size_t sfnt_cap = MAX_ADMITTED_SFNT_BYTES;
+    if (max_retained_bytes > 0 &&
+        static_cast<size_t>(max_retained_bytes) < sfnt_cap) {
+      sfnt_cap = static_cast<size_t>(max_retained_bytes);
+    }
+    if (face->num_faces == 1 && face->stream && face->stream->base &&
+        face->stream->base != reinterpret_cast<const unsigned char *>(raw_data) &&
+        face->stream->size > 0 && face->stream->size <= sfnt_cap &&
+        embedded_size <= std::numeric_limits<size_t>::max() / MAX_WOFF2_EXPANSION_RATIO &&
+        face->stream->size <= embedded_size * MAX_WOFF2_EXPANSION_RATIO) {
+      char *sfnt = static_cast<char *>(malloc(face->stream->size));
+      if (sfnt) {
+        memcpy(sfnt, face->stream->base, face->stream->size);
+        embedded_data = sfnt;
+        embedded_size = face->stream->size;
       }
     }
-    if (face)
-      FT_Done_Face(face);
-    if (library)
-      FT_Done_FreeType(library);
-    if (accepted)
-      ass_add_font(ass_library, name.c_str(), (char *)data, (size_t)data_size);
-    free((char *)data);
-    return accepted;
+    FT_Done_Face(face);
+
+    if (embedded_data != raw_data)
+      free(raw_data);
+
+    if (require_dir) {
+      bool created_dir = false;
+      if (mkdir(dir_path, 0777) == 0) {
+        created_dir = true;
+      } else if (errno != EEXIST) {
+        free(embedded_data);
+        return 0;
+      }
+      std::string file_path = std::string(dir_path) + "/font";
+      FILE *f = fopen(file_path.c_str(), "wb");
+      bool write_ok = false;
+      if (f) {
+        size_t written = fwrite(embedded_data, 1, embedded_size, f);
+        bool closed = (fclose(f) == 0);
+        write_ok = (written == embedded_size) && closed;
+      }
+      if (!write_ok) {
+        remove(file_path.c_str());
+        if (created_dir)
+          rmdir(dir_path);
+        free(embedded_data);
+        return 0;
+      }
+    }
+
+    invalidateStaticFrame();
+#ifdef LIBASS_HAS_ADD_FONT_REF
+    ass_add_font_ref(ass_library, name.c_str(), embedded_data, embedded_size,
+                     releaseFontData, embedded_data);
+#else
+    ass_add_font(ass_library, name.c_str(), embedded_data,
+                 static_cast<int>(embedded_size));
+    free(embedded_data);
+#endif
+    return static_cast<int>(embedded_size);
   }
 
   void setMargin(int top, int bottom, int left, int right) {
+    invalidateStaticFrame();
     ass_set_margins(ass_renderer, top, bottom, left, right);
   }
 
   bool ensureTrack() {
     if (track)
       return true;
+    invalidateAllTrackCaches();
+    prune_delay_ms = -1;
     track = ass_new_track(ass_library);
     if (!track) {
       fprintf(stderr, "AkariSub: Failed to allocate a track\n");
@@ -803,9 +1771,15 @@ public:
     return true;
   }
 
-  void afterProcessTrack() {
+  void afterProcessTrack(int previous_n_events) {
     if (!track)
       return;
+    invalidateStaticFrame();
+    if (track->n_events < previous_n_events) {
+      invalidateAllTrackCaches();
+    } else if (track->n_events > previous_n_events) {
+      markEventBlocksDirtyFrom(previous_n_events);
+    }
     if (drop_animations)
       scanAnimations(scanned_events);
     trackColorSpace = track->YCbCrMatrix;
@@ -819,28 +1793,33 @@ public:
   void processCodecPrivate(const char *data, int size) {
     if (!ensureTrack() || !data || size <= 0)
       return;
+    const int previous_n_events = track->n_events;
     ass_process_codec_private(track, data, size);
-    afterProcessTrack();
+    afterProcessTrack(previous_n_events);
   }
 
   void processData(const char *data, int size) {
     if (!ensureTrack() || !data || size <= 0)
       return;
+    const int previous_n_events = track->n_events;
     ass_process_data(track, data, size);
-    afterProcessTrack();
+    afterProcessTrack(previous_n_events);
   }
 
   void processChunk(const char *data, int size, double timecode_ms, double duration_ms) {
     if (!ensureTrack() || !data || size <= 0)
       return;
+    const int previous_n_events = track->n_events;
     ass_process_chunk(track, data, size, static_cast<long long>(timecode_ms),
                       static_cast<long long>(duration_ms));
-    afterProcessTrack();
+    afterProcessTrack(previous_n_events);
   }
 
   void flushEvents() {
     if (!track)
       return;
+    invalidateAllTrackCaches();
+    releaseOversizedBlendScratch();
     ass_flush_events(track);
     scanned_events = 0;
   }
@@ -848,21 +1827,27 @@ public:
   void pruneEvents(double deadline_ms) {
     if (!track)
       return;
+    const int previous_n_events = track->n_events;
     ass_prune_events(track, static_cast<long long>(deadline_ms));
-    scanned_events = 0;
-    if (drop_animations)
-      scanAnimations(0);
+    if (track->n_events != previous_n_events) {
+      onEventsPruned(previous_n_events);
+    } else if (scanned_events > track->n_events) {
+      scanned_events = track->n_events;
+    }
   }
 
   void configurePrune(double delay_ms) {
     if (!ensureTrack())
       return;
-    ass_configure_prune(track, static_cast<long long>(delay_ms));
+    prune_delay_ms = static_cast<long long>(delay_ms);
+    invalidateStaticFrame();
+    ass_configure_prune(track, prune_delay_ms);
   }
 
   void setCheckReadOrder(int check) {
     if (!ensureTrack())
       return;
+    invalidateStaticFrame();
     ass_set_check_readorder(track, check);
   }
 
@@ -871,13 +1856,24 @@ public:
   int allocEvent() {
     if (!ensureTrack())
       return -1;
-    return ass_alloc_event(track);
+    const int previous_n_events = track->n_events;
+    const int eid = ass_alloc_event(track);
+    if (eid >= 0) {
+      invalidateStaticFrame();
+      markEventBlocksDirtyFrom(previous_n_events);
+    }
+    return eid;
   }
 
   void removeEvent(int eid) {
     if (!track || eid < 0 || eid >= track->n_events) {
       return;
     }
+
+    invalidateStaticFrame();
+    markEventBlocksDirtyFrom(eid);
+    if (eid < event_animated_size)
+      event_animated_size = eid;
 
     ass_free_event(track, eid);
     if (eid + 1 < track->n_events) {
@@ -897,6 +1893,7 @@ public:
   int allocStyle() {
     if (!ensureTrack())
       return -1;
+    invalidateStaticFrame();
     return ass_alloc_style(track);
   }
 
@@ -905,6 +1902,7 @@ public:
       return;
     }
 
+    invalidateStaticFrame();
     ass_free_style(track, sid);
     if (sid + 1 < track->n_styles) {
       memmove(&track->styles[sid], &track->styles[sid + 1],
@@ -917,6 +1915,7 @@ public:
   void removeAllEvents() { flushEvents(); }
 
   void setMemoryLimits(int glyph_limit, int bitmap_cache_limit) {
+    invalidateStaticFrame();
     if (log_level >= 3) {
       printf("AkariSub: setting total libass memory limits to: glyph=%d MiB, "
              "bitmap cache=%d MiB\n",
@@ -929,8 +1928,9 @@ public:
     time = 0;
     count = 0;
 
-    ASS_Image *img = renderFrame(tm, &changed);
+    ASS_Image *img = renderFrame(tm, &changed, force);
     if (img == NULL || (changed == 0 && !force)) {
+      noteBlendScratchUsage(0);
       return NULL;
     }
     if (!validateImageList(img)) {
@@ -1040,6 +2040,7 @@ public:
     int jobBoxes[MAX_BLEND_STORAGES];
     int jobCount = 0;
     size_t blendPixels = 0;
+    size_t maxPartScratchBytes = 0;
     for (int box = 0; box < MAX_BLEND_STORAGES; box++) {
       if (boxes[box].empty())
         continue;
@@ -1053,6 +2054,9 @@ public:
           return NULL;
         }
         blendPixels += partPixels;
+        const size_t partScratchBytes = partPixels * 4 * sizeof(float);
+        if (partScratchBytes > maxPartScratchBytes)
+          maxPartScratchBytes = partScratchBytes;
       }
       jobBoxes[jobCount++] = box;
     }
@@ -1063,39 +2067,16 @@ public:
 
 #if AKARISUB_HAS_PTHREADS
     if (blend_threads > 1 && jobCount > 1) {
-      BlendJob jobs[MAX_BLEND_STORAGES];
-      pthread_t threads[MAX_BLEND_STORAGES];
-      bool started[MAX_BLEND_STORAGES];
-      const int workers = MIN(blend_threads, jobCount);
-      for (int i = 0; i < jobCount; i++) {
-        jobs[i].self = this;
-        jobs[i].rect = boxes[jobBoxes[i]];
-        jobs[i].img = img;
-        jobs[i].storageIndex = jobBoxes[i];
-        jobs[i].result = NULL;
-        started[i] = false;
-      }
-      for (int i = 1; i < workers; i++) {
-        if (pthread_create(&threads[i], NULL, blendJobEntry, &jobs[i]) == 0) {
-          started[i] = true;
-        } else {
-          jobs[i].result = renderBlendPart(jobs[i].rect, jobs[i].img, jobs[i].storageIndex);
-        }
-      }
-      jobs[0].result = renderBlendPart(jobs[0].rect, jobs[0].img, jobs[0].storageIndex);
-      for (int i = workers; i < jobCount; i++)
-        jobs[i].result = renderBlendPart(jobs[i].rect, jobs[i].img, jobs[i].storageIndex);
-      for (int i = 1; i < workers; i++) {
-        if (started[i])
-          pthread_join(threads[i], NULL);
-      }
-      for (int i = 0; i < jobCount; i++)
-        parts[i] = jobs[i].result;
+      BlendBatch batch = {this, boxes, jobBoxes, img, parts};
+      m_pool.dispatch(blendBatchJobEntry, &batch, static_cast<unsigned>(jobCount),
+                      blend_threads);
     } else
 #endif
     {
+      // Single-threaded path: reuse m_blendScratch[0] across all parts to
+      // avoid retaining up to 16 separate scratch planes.
       for (int i = 0; i < jobCount; i++)
-        parts[i] = renderBlendPart(boxes[jobBoxes[i]], img, jobBoxes[i]);
+        parts[i] = renderBlendPart(boxes[jobBoxes[i]], img, jobBoxes[i], 0);
     }
 
     RenderResult *renderResult = NULL;
@@ -1112,16 +2093,17 @@ public:
       ++count;
     }
 
-    // Scratch is only needed while blending; do not retain oversized planes.
-    for (int i = 0; i < MAX_BLEND_STORAGES; i++) {
-      if (m_blendScratch[i].size > MAX_RETAINED_BLEND_SCRATCH_BYTES)
-        m_blendScratch[i].clear();
-    }
+    // Retain the primary scratch buffer up to one full-canvas float plane
+    // (capped at 140 MiB) during active 4K full-screen playback, releasing it
+    // after OVERSIZED_SCRATCH_IDLE_FRAMES consecutive smaller/empty frames
+    // while keeping secondary multi-thread scratch slots bounded at 64 MiB.
+    noteBlendScratchUsage(maxPartScratchBytes);
 
     return renderResult;
   }
 
-  RenderResult *renderBlendPart(const BoundingBox &rect, ASS_Image *img, int storageIndex) {
+  RenderResult *renderBlendPart(const BoundingBox &rect, ASS_Image *img,
+                                int storageIndex, int scratchIndex) {
     int actual_min_x = MAX(rect.min_x, 0);
     int actual_min_y = MAX(rect.min_y, 0);
     int actual_max_x = MIN(rect.max_x, canvas_w - 1);
@@ -1136,17 +2118,53 @@ public:
     const size_t part_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
     if (part_pixels > MAX_BLEND_PART_PIXELS)
       return NULL;
+    RenderBlendStorage *storage =
+        storageIndex >= 0 && storageIndex < MAX_BLEND_STORAGES
+            ? &m_blendParts[storageIndex]
+            : NULL;
+    if (storage == NULL || storage->taken) {
+      printf("AkariSub: cannot get a buffer for rendering part!\n");
+      return NULL;
+    }
+
+    const size_t needed = sizeof(unsigned int) * part_pixels;
+    unsigned int *result = (unsigned int *)storage->buf.take(needed);
+    if (result == NULL) {
+      printf("AkariSub: cannot make a buffer for rendering part!\n");
+      return NULL;
+    }
+
+    int *row_bounds = (int *)m_blendRowBounds[storageIndex].take(
+        static_cast<size_t>(height) * 2 * sizeof(int));
+    if (row_bounds == NULL) {
+      fprintf(stderr, "AkariSub: cannot allocate row bounds for blending\n");
+      return NULL;
+    }
+
     const size_t buffer_size = part_pixels * 4 * sizeof(float);
     ReusableBuffer &scratch =
-        storageIndex >= 0 && storageIndex < MAX_BLEND_STORAGES ? m_blendScratch[storageIndex]
-                                                               : m_buffer;
-    float *buf = (float *)scratch.take(buffer_size);
+        scratchIndex >= 0 && scratchIndex < MAX_BLEND_STORAGES
+            ? m_blendScratch[scratchIndex]
+            : m_buffer;
+    float *buf = (float *)scratch.takeZeroed(buffer_size);
     if (buf == NULL) {
       fprintf(stderr, "AkariSub: cannot allocate buffer for blending\n");
       return NULL;
     }
+    storage->taken = true;
 
-    memset(buf, 0, buffer_size);
+    int *row_min_x = row_bounds;
+    int *row_max_x = row_bounds + height;
+    for (int y = 0; y < height; ++y) {
+      row_min_x[y] = width;
+      row_max_x[y] = -1;
+    }
+
+    // Hoisted LUT reused across consecutive large bitmaps with the same color.
+    float lut_rgba[256][4] __attribute__((aligned(16)));
+    float lut_inv_rgba[256][4] __attribute__((aligned(16)));
+    bool lut_valid = false;
+    uint32_t lut_color = 0;
 
     for (ASS_Image *cur = img; cur != NULL; cur = cur->next) {
       int curx_abs = cur->dst_x, cury_abs = cur->dst_y;
@@ -1185,112 +2203,183 @@ public:
       if (render_w <= 0 || render_h <= 0)
         continue;
 
-      unsigned char *bitmap = cur->bitmap;
-
-      float normalized_a = a * INV_255;
-      float r = ((cur->color >> 24) & 0xFF) * INV_255;
-      float g = ((cur->color >> 16) & 0xFF) * INV_255;
-      float b_val = ((cur->color >> 8) & 0xFF) * INV_255;
-      float a_factor = normalized_a * INV_255;
-
-      // The LUT is laid out as RGBA vectors so each pixel blends with one
-      // SIMD multiply-add over all four channels.
-      float lut_rgba[256][4] __attribute__((aligned(16)));
-      float lut_inv_rgba[256][4] __attribute__((aligned(16)));
-      for (int i = 0; i < 256; ++i) {
-        float pix_alpha = i * a_factor;
-        float inv_pix_alpha = 1.0f - pix_alpha;
-        lut_rgba[i][0] = r * pix_alpha;
-        lut_rgba[i][1] = g * pix_alpha;
-        lut_rgba[i][2] = b_val * pix_alpha;
-        lut_rgba[i][3] = pix_alpha;
-        lut_inv_rgba[i][0] = inv_pix_alpha;
-        lut_inv_rgba[i][1] = inv_pix_alpha;
-        lut_inv_rgba[i][2] = inv_pix_alpha;
-        lut_inv_rgba[i][3] = inv_pix_alpha;
+      const int span_end = dst_x + render_w - 1;
+      for (int y = 0; y < render_h; ++y) {
+        const int row = dst_y + y;
+        if (dst_x < row_min_x[row])
+          row_min_x[row] = dst_x;
+        if (span_end > row_max_x[row])
+          row_max_x[row] = span_end;
       }
 
-      for (int y = 0; y < render_h; y++) {
-        int buf_line_start = (dst_y + y) * width + dst_x;
-        unsigned char *bitmap_row = bitmap + (src_y_off + y) * curs + src_x_off;
+      unsigned char *bitmap = cur->bitmap;
+      const int64_t area = static_cast<int64_t>(render_w) * static_cast<int64_t>(render_h);
 
-        for (int x = 0; x < render_w;) {
-          unsigned char mask = bitmap_row[x];
-          if (mask == 0) {
-            if (x + 4 <= render_w) {
-              uint32_t mask4;
-              memcpy(&mask4, bitmap_row + x, sizeof(mask4));
-              if (mask4 == 0) {
-                x += 4;
-                continue;
-              }
-            }
-            ++x;
-            continue; // Early exit for transparent pixels
+      if (area >= 512) {
+        if (!lut_valid || lut_color != cur->color) {
+          float normalized_a = a * INV_255;
+          float r = ((cur->color >> 24) & 0xFF) * INV_255;
+          float g = ((cur->color >> 16) & 0xFF) * INV_255;
+          float b_val = ((cur->color >> 8) & 0xFF) * INV_255;
+          float a_factor = normalized_a * INV_255;
+
+          // The LUT is laid out as RGBA vectors so each pixel blends with one
+          // SIMD multiply-add over all four channels.
+          for (int i = 0; i < 256; ++i) {
+            float pix_alpha = i * a_factor;
+            float inv_pix_alpha = 1.0f - pix_alpha;
+            lut_rgba[i][0] = r * pix_alpha;
+            lut_rgba[i][1] = g * pix_alpha;
+            lut_rgba[i][2] = b_val * pix_alpha;
+            lut_rgba[i][3] = pix_alpha;
+            lut_inv_rgba[i][0] = inv_pix_alpha;
+            lut_inv_rgba[i][1] = inv_pix_alpha;
+            lut_inv_rgba[i][2] = inv_pix_alpha;
+            lut_inv_rgba[i][3] = inv_pix_alpha;
           }
+          lut_color = cur->color;
+          lut_valid = true;
+        }
 
-          int buf_idx = (buf_line_start + x) << 2;
+        for (int y = 0; y < render_h; y++) {
+          size_t buf_line_start =
+              static_cast<size_t>(dst_y + y) * static_cast<size_t>(width) +
+              static_cast<size_t>(dst_x);
+          unsigned char *bitmap_row = bitmap + (src_y_off + y) * curs + src_x_off;
 
-          // buf = contrib + buf * (1 - pix_alpha), all four channels at once
-          v128_t contrib = wasm_v128_load(lut_rgba[mask]);
-          v128_t inv_alpha = wasm_v128_load(lut_inv_rgba[mask]);
-          v128_t cur = wasm_v128_load(buf + buf_idx);
-          wasm_v128_store(buf + buf_idx,
-                          wasm_f32x4_add(contrib, wasm_f32x4_mul(cur, inv_alpha)));
-          ++x;
+          for (int x = 0; x < render_w;) {
+            unsigned char mask = bitmap_row[x];
+            if (mask == 0) {
+              while (x + 16 <= render_w &&
+                     !wasm_v128_any_true(wasm_v128_load(bitmap_row + x))) {
+                x += 16;
+              }
+              if (x < render_w && bitmap_row[x] == 0) {
+                if (x + 4 <= render_w) {
+                  uint32_t mask4;
+                  memcpy(&mask4, bitmap_row + x, sizeof(mask4));
+                  if (mask4 == 0) {
+                    x += 4;
+                    continue;
+                  }
+                }
+                ++x;
+              }
+              continue; // Early exit for transparent pixels
+            }
+
+            size_t buf_idx = (buf_line_start + static_cast<size_t>(x)) << 2;
+
+            // buf = contrib + buf * (1 - pix_alpha), all four channels at once
+            v128_t contrib = wasm_v128_load(lut_rgba[mask]);
+            v128_t inv_alpha = wasm_v128_load(lut_inv_rgba[mask]);
+            v128_t cur_v = wasm_v128_load(buf + buf_idx);
+            wasm_v128_store(buf + buf_idx,
+                            wasm_f32x4_add(contrib, wasm_f32x4_mul(cur_v, inv_alpha)));
+            ++x;
+          }
+        }
+      } else {
+        float normalized_a = a * INV_255;
+        float r = ((cur->color >> 24) & 0xFF) * INV_255;
+        float g = ((cur->color >> 16) & 0xFF) * INV_255;
+        float b_val = ((cur->color >> 8) & 0xFF) * INV_255;
+        float a_factor = normalized_a * INV_255;
+        const v128_t v_color = wasm_f32x4_make(r, g, b_val, 1.0f);
+
+        for (int y = 0; y < render_h; y++) {
+          size_t buf_line_start =
+              static_cast<size_t>(dst_y + y) * static_cast<size_t>(width) +
+              static_cast<size_t>(dst_x);
+          unsigned char *bitmap_row = bitmap + (src_y_off + y) * curs + src_x_off;
+
+          for (int x = 0; x < render_w;) {
+            unsigned char mask = bitmap_row[x];
+            if (mask == 0) {
+              while (x + 16 <= render_w &&
+                     !wasm_v128_any_true(wasm_v128_load(bitmap_row + x))) {
+                x += 16;
+              }
+              if (x < render_w && bitmap_row[x] == 0) {
+                if (x + 4 <= render_w) {
+                  uint32_t mask4;
+                  memcpy(&mask4, bitmap_row + x, sizeof(mask4));
+                  if (mask4 == 0) {
+                    x += 4;
+                    continue;
+                  }
+                }
+                ++x;
+              }
+              continue; // Early exit for transparent pixels
+            }
+
+            size_t buf_idx = (buf_line_start + static_cast<size_t>(x)) << 2;
+            float pix_alpha = static_cast<float>(mask) * a_factor;
+            v128_t contrib = wasm_f32x4_mul(v_color, wasm_f32x4_splat(pix_alpha));
+            v128_t inv_alpha = wasm_f32x4_splat(1.0f - pix_alpha);
+            v128_t cur_v = wasm_v128_load(buf + buf_idx);
+            wasm_v128_store(buf + buf_idx,
+                            wasm_f32x4_add(contrib, wasm_f32x4_mul(cur_v, inv_alpha)));
+            ++x;
+          }
         }
       }
     }
 
-    size_t needed = sizeof(unsigned int) * part_pixels;
-    RenderBlendStorage *storage =
-        storageIndex >= 0 && storageIndex < MAX_BLEND_STORAGES
-            ? &m_blendParts[storageIndex]
-            : NULL;
-    if (storage == NULL || storage->taken) {
-      printf("AkariSub: cannot get a buffer for rendering part!\n");
-      return NULL;
-    }
-
-    unsigned int *result = (unsigned int *)storage->buf.take(needed);
-    if (result == NULL) {
-      printf("AkariSub: cannot make a buffer for rendering part!\n");
-      return NULL;
-    }
-    storage->taken = true;
-
-    const size_t total_pixels = part_pixels;
     // Preserve every contribution that rounds to a visible 8-bit alpha.
     // A higher cutoff truncates the low-coverage edge of libass blur masks.
     const float MIN_ALPHA_THRESHOLD = 0.5f / 255.0f;
 
     const v128_t v_zero = wasm_f32x4_splat(0.0f);
-    const v128_t v_one = wasm_f32x4_splat(1.0f);
     const v128_t v_255 = wasm_f32x4_splat(255.0f);
     const v128_t v_half = wasm_f32x4_splat(0.5f);
 
-    for (size_t i = 0; i < total_pixels; i++) {
-      size_t buf_coord = i << 2;
-      float alpha = buf[buf_coord + 3];
+    for (int y = 0; y < height; ++y) {
+      unsigned int *out_row = result + static_cast<size_t>(y) * static_cast<size_t>(width);
+      int min_x = row_min_x[y];
+      int max_x = row_max_x[y];
+      if (max_x < min_x) {
+        memset(out_row, 0, static_cast<size_t>(width) * sizeof(unsigned int));
+        continue;
+      }
 
-      if (alpha >= MIN_ALPHA_THRESHOLD) {
-        // un-multiply RGB (alpha lane scales by 1), scale to 0-255 with
-        // rounding, then narrow the four lanes to RGBA bytes. The final
-        // saturating narrows clamp to u8.
-        float inv_alpha = 1.0f / alpha;
-        v128_t v = wasm_f32x4_mul(
-            wasm_v128_load(buf + buf_coord),
-            wasm_f32x4_make(inv_alpha, inv_alpha, inv_alpha, 1.0f));
-        v = wasm_f32x4_add(wasm_f32x4_mul(v, v_255), v_half);
-        v128_t u = wasm_i32x4_trunc_sat_f32x4(v);
-        v128_t n16 = wasm_i16x8_narrow_i32x4(u, u);
-        v128_t n8 = wasm_u8x16_narrow_i16x8(n16, n16);
-        result[i] = (unsigned int)wasm_i32x4_extract_lane(n8, 0);
-      } else {
-        // The reusable output plane is not zero-initialized. Overwrite every
-        // transparent pixel explicitly so stale bytes can never escape while
-        // avoiding a second full-plane memory pass before this loop.
-        result[i] = 0;
+      if (min_x > 0) {
+        memset(out_row, 0, static_cast<size_t>(min_x) * sizeof(unsigned int));
+      }
+
+      float *buf_row = buf + (static_cast<size_t>(y) * static_cast<size_t>(width) << 2);
+      for (int x = min_x; x <= max_x; ++x) {
+        float *px = buf_row + (static_cast<size_t>(x) << 2);
+        float alpha = px[3];
+
+        if (alpha >= MIN_ALPHA_THRESHOLD) {
+          // un-multiply RGB (alpha lane scales by 1), scale to 0-255 with
+          // rounding, then narrow the four lanes to RGBA bytes. The final
+          // saturating narrows clamp to u8.
+          float inv_alpha = 1.0f / alpha;
+          v128_t v = wasm_f32x4_mul(
+              wasm_v128_load(px),
+              wasm_f32x4_make(inv_alpha, inv_alpha, inv_alpha, 1.0f));
+          v = wasm_f32x4_add(wasm_f32x4_mul(v, v_255), v_half);
+          v128_t u = wasm_i32x4_trunc_sat_f32x4(v);
+          v128_t n16 = wasm_i16x8_narrow_i32x4(u, u);
+          v128_t n8 = wasm_u8x16_narrow_i16x8(n16, n16);
+          out_row[x] = (unsigned int)wasm_i32x4_extract_lane(n8, 0);
+          // Clear touched float scratch back to zero so the retained buffer
+          // starts pre-zeroed on the next frame without a full-plane memset.
+          wasm_v128_store(px, v_zero);
+        } else {
+          out_row[x] = 0;
+          if (alpha != 0.0f) {
+            wasm_v128_store(px, v_zero);
+          }
+        }
+      }
+
+      int tail = width - 1 - max_x;
+      if (tail > 0) {
+        memset(out_row + max_x + 1, 0, static_cast<size_t>(tail) * sizeof(unsigned int));
       }
     }
 
@@ -1308,6 +2397,7 @@ public:
   ASS_Style *getStyle(int i) { return &track->styles[i]; }
 
   void styleOverride(ASS_Style style) {
+    invalidateStaticFrame();
     int set_force_flags =
         ASS_OVERRIDE_BIT_STYLE | ASS_OVERRIDE_BIT_SELECTIVE_FONT_SCALE;
 
@@ -1317,8 +2407,101 @@ public:
   }
 
   void disableStyleOverride() {
+    invalidateStaticFrame();
     ass_set_selective_style_override_enabled(ass_renderer, 0);
     ass_set_font_scale(ass_renderer, 1);
+  }
+
+  int getEventTimeRange(int *out) {
+    if (!track || !out || track->n_events <= 0)
+      return 0;
+
+    const int n_events = track->n_events;
+    long long min_start = track->events[0].Start;
+    long long max_end = 0;
+
+    if (ensureEventBlocks()) {
+      const int n_blocks =
+          (n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+      min_start = event_blocks[0].min_start;
+      for (int b = 0; b < n_blocks; b++) {
+        if (event_blocks[b].min_start < min_start)
+          min_start = event_blocks[b].min_start;
+        if (event_blocks[b].max_end > max_end)
+          max_end = event_blocks[b].max_end;
+      }
+    } else {
+      for (int i = 0; i < n_events; i++) {
+        const ASS_Event *evt = track->events + i;
+        const long long start = evt->Start;
+        const long long end = eventEndMs(evt);
+        if (start < min_start)
+          min_start = start;
+        if (end > max_end)
+          max_end = end;
+      }
+    }
+
+    out[0] = (int)min_start;
+    out[1] = (int)max_end;
+    return 1;
+  }
+
+  int getEmptyWindow(double tm, int *out) {
+    if (!track || !out)
+      return 0;
+
+    const int n_events = track->n_events;
+    if (n_events <= 0) {
+      out[0] = -1;
+      return 1;
+    }
+
+    const long long now = toLibassTimestampMs(tm);
+    long long next_start = -1;
+
+    if (ensureEventBlocks()) {
+      const int n_blocks =
+          (n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+      for (int b = 0; b < n_blocks; b++) {
+        const EventBlockSummary &blk = event_blocks[b];
+        if (blk.max_end <= now)
+          continue;
+        if (blk.min_start > now) {
+          if (next_start < 0 || blk.min_start < next_start)
+            next_start = blk.min_start;
+          continue;
+        }
+        const int start_i = b << EVENT_BLOCK_SHIFT;
+        const int end_i = MIN(start_i + EVENT_BLOCK_SIZE, n_events);
+        for (int i = start_i; i < end_i; i++) {
+          const ASS_Event *evt = track->events + i;
+          const long long start = evt->Start;
+          const long long end = eventEndMs(evt);
+          if (start <= now && now < end)
+            return 0;
+          if (start > now && (next_start < 0 || start < next_start))
+            next_start = start;
+        }
+      }
+    } else {
+      for (int i = 0; i < n_events; i++) {
+        const ASS_Event *evt = track->events + i;
+        const long long start = evt->Start;
+        const long long end = eventEndMs(evt);
+        if (start <= now && now < end)
+          return 0;
+        if (start > now && (next_start < 0 || start < next_start))
+          next_start = start;
+      }
+    }
+
+    // Clamp distant events to INT_MAX so the window ends there and the next
+    // render re-evaluates, rather than skipping them forever.
+    out[0] = next_start < 0 ? -1
+                            : (next_start > 0x7fffffff ? 0x7fffffff
+                                                       : (int)next_start);
+    return 1;
   }
 };
 
@@ -1481,10 +2664,18 @@ EMSCRIPTEN_KEEPALIVE void akarisub_resize_canvas(AkariSub *instance, int width, 
 
 EMSCRIPTEN_KEEPALIVE int akarisub_add_font(AkariSub *instance, const char *name, int data, unsigned long data_size) {
   if (!instance) {
-    free((char *)data);
+    free(reinterpret_cast<char *>(static_cast<uintptr_t>(data)));
     return 0;
   }
-  return instance->addFont(name ? std::string(name) : std::string(), data, data_size);
+  return instance->addFont(name ? std::string(name) : std::string(), data, data_size) > 0 ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int akarisub_add_font_file(AkariSub *instance, const char *name, const char *dir_path, int data, unsigned long data_size, unsigned long max_retained_bytes) {
+  if (!instance) {
+    free(reinterpret_cast<char *>(static_cast<uintptr_t>(data)));
+    return 0;
+  }
+  return instance->addFont(name ? std::string(name) : std::string(), data, data_size, true, dir_path, max_retained_bytes);
 }
 
 EMSCRIPTEN_KEEPALIVE void akarisub_reload_fonts(AkariSub *instance) {
@@ -1605,30 +2796,38 @@ EMSCRIPTEN_KEEPALIVE void akarisub_event_set_int(AkariSub *instance, int index, 
     // be told about in-place timing edits made after rendering started.
     ass_track_events_modified(instance->track, index);
 #endif
+    instance->onEventTimingModified(index);
     break;
   case EVENT_DURATION:
     evt->Duration = value;
 #ifdef LIBASS_HAS_TRACK_EVENTS_MODIFIED
     ass_track_events_modified(instance->track, index);
 #endif
+    instance->onEventTimingModified(index);
     break;
   case EVENT_READ_ORDER:
     evt->ReadOrder = value;
+    instance->invalidateStaticFrame();
     break;
   case EVENT_LAYER:
     evt->Layer = value;
+    instance->invalidateStaticFrame();
     break;
   case EVENT_STYLE:
     evt->Style = value;
+    instance->invalidateStaticFrame();
     break;
   case EVENT_MARGIN_L:
     evt->MarginL = value;
+    instance->invalidateStaticFrame();
     break;
   case EVENT_MARGIN_R:
     evt->MarginR = value;
+    instance->invalidateStaticFrame();
     break;
   case EVENT_MARGIN_V:
     evt->MarginV = value;
+    instance->invalidateStaticFrame();
     break;
   }
 }
@@ -1660,14 +2859,17 @@ EMSCRIPTEN_KEEPALIVE void akarisub_event_set_str(AkariSub *instance, int index, 
   case EVENT_NAME:
     free(evt->Name);
     evt->Name = copyString(src);
+    instance->invalidateStaticFrame();
     break;
   case EVENT_EFFECT:
     free(evt->Effect);
     evt->Effect = copyString(src);
+    instance->onEventContentModified(index);
     break;
   case EVENT_TEXT:
     free(evt->Text);
     evt->Text = copyString(src);
+    instance->onEventContentModified(index);
     break;
   }
 }
@@ -1841,6 +3043,7 @@ EMSCRIPTEN_KEEPALIVE void akarisub_style_set_num(AkariSub *instance, int index, 
   if (!style)
     return;
 
+  instance->invalidateStaticFrame();
   switch (field) {
   case STYLE_FONT_SIZE:
     style->FontSize = value;
@@ -1938,6 +3141,7 @@ EMSCRIPTEN_KEEPALIVE void akarisub_style_set_str(AkariSub *instance, int index, 
     return;
   const char *src = value ? value : "";
 
+  instance->invalidateStaticFrame();
   switch (field) {
   case STYLE_NAME:
     free(style->Name);
@@ -1953,28 +3157,7 @@ EMSCRIPTEN_KEEPALIVE void akarisub_style_set_str(AkariSub *instance, int index, 
 // Scan all events in one call and write [min start, max end] (in ms) to
 // out[0..1]. Returns 1 if the track has events, 0 otherwise.
 EMSCRIPTEN_KEEPALIVE int akarisub_get_event_time_range(AkariSub *instance, int *out) {
-  if (!instance || !instance->track || !out)
-    return 0;
-
-  ASS_Track *track = instance->track;
-  if (track->n_events <= 0)
-    return 0;
-
-  long long min_start = track->events[0].Start;
-  long long max_end = 0;
-  for (int i = 0; i < track->n_events; i++) {
-    ASS_Event *evt = track->events + i;
-    long long start = evt->Start;
-    long long end = start + (evt->Duration > 0 ? evt->Duration : 0);
-    if (start < min_start)
-      min_start = start;
-    if (end > max_end)
-      max_end = end;
-  }
-
-  out[0] = (int)min_start;
-  out[1] = (int)max_end;
-  return 1;
+  return instance ? instance->getEventTimeRange(out) : 0;
 }
 
 // When no event is active at tm (seconds), writes the next event start time
@@ -1983,27 +3166,7 @@ EMSCRIPTEN_KEEPALIVE int akarisub_get_event_time_range(AkariSub *instance, int *
 // Returns 0 when an event is active at tm (it may animate, so every frame
 // must be rendered) or when there is no track.
 EMSCRIPTEN_KEEPALIVE int akarisub_get_empty_window(AkariSub *instance, double tm, int *out) {
-  if (!instance || !instance->track || !out)
-    return 0;
-
-  ASS_Track *track = instance->track;
-  long long now = toLibassTimestampMs(tm);
-  long long next_start = -1;
-
-  for (int i = 0; i < track->n_events; i++) {
-    ASS_Event *evt = track->events + i;
-    long long start = evt->Start;
-    long long duration = evt->Duration > 0 ? evt->Duration : 0;
-    if (start <= now && now < start + duration)
-      return 0;
-    if (start > now && (next_start < 0 || start < next_start))
-      next_start = start;
-  }
-
-  // Clamp distant events to INT_MAX so the window ends there and the next
-  // render re-evaluates, rather than skipping them forever.
-  out[0] = next_start < 0 ? -1 : (next_start > 0x7fffffff ? 0x7fffffff : (int)next_start);
-  return 1;
+  return instance ? instance->getEmptyWindow(tm, out) : 0;
 }
 
 // Combined render + collect: render, then collect results into `out` buffer in one WASM call.
@@ -2161,8 +3324,8 @@ EMSCRIPTEN_KEEPALIVE int akarisub_render_atlas_collect(
   // Unlike akarisub_render_raw_collect, keep the image list of unchanged
   // frames: they are packed too, which is a cheap pointer compare reporting
   // no changes, and the atlas stays the frame's current result.
-  ASS_Image *img = instance->renderRawFrame(tm);
-  if (img && !AkariSub::validateImageList(img)) {
+  ASS_Image *img = instance->renderRawFrame(tm, force);
+  if (img && !instance->validateCachedImageList(img)) {
     fprintf(stderr, "AkariSub: raw render output exceeds safety limit\n");
     img = NULL;
   }
@@ -2172,7 +3335,9 @@ EMSCRIPTEN_KEEPALIVE int akarisub_render_atlas_collect(
   out[2] = instance->time;
 
 #ifdef LIBASS_HAS_FRAME_ATLAS
-  const ASS_Atlas *atlas = instance->packAtlas(img, max_size, max_pages);
+  bool reused_cached_atlas = false;
+  const ASS_Atlas *atlas =
+      instance->packAtlas(img, max_size, max_pages, &reused_cached_atlas);
   if (atlas) {
     atlas_out[0] = 1;
     atlas_out[1] = atlas->n_instances;
@@ -2181,8 +3346,8 @@ EMSCRIPTEN_KEEPALIVE int akarisub_render_atlas_collect(
     atlas_out[4] = atlas->width;
     atlas_out[5] = atlas->height;
     atlas_out[6] = atlas->n_pages;
-    atlas_out[7] = atlas->pixels_changed;
-    atlas_out[8] = atlas->instances_changed;
+    atlas_out[7] = reused_cached_atlas ? 0 : atlas->pixels_changed;
+    atlas_out[8] = reused_cached_atlas ? 0 : atlas->instances_changed;
     instance->count = atlas->n_instances;
     out[1] = atlas->n_instances;
     return atlas->n_instances;

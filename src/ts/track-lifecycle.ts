@@ -9,7 +9,7 @@ export interface TrackLoader {
     isCurrent: () => boolean,
     partial?: (text: string) => void,
     announcePartial?: boolean
-  ): Promise<{ content: TrackContent; emittedPartialReady: boolean }>
+  ): Promise<{ content: TrackContent; emittedPartialReady: boolean; fontsScanned?: boolean }>
   decrypt(content: EncryptedSubtitleContent): Promise<Uint8Array>
   prepare(content: string | Uint8Array | ArrayBuffer): TrackContent
   scanFonts(content: TrackContent): void
@@ -79,7 +79,7 @@ export class TrackLifecycle {
       })
       if (!current()) return
       const content = this.loader.prepare(loaded.content)
-      this.loader.scanFonts(content)
+      if (!loaded.fontsScanned) this.loader.scanFonts(content)
       this.loader.install(content, false)
     } catch (error) {
       if (!current() || isAbortError(error)) return
@@ -91,7 +91,7 @@ export class TrackLifecycle {
   }
 
   /** Startup loads share cancellation with later track replacement. */
-  async initialUrl(url: string): Promise<{ content: TrackContent; emittedPartialReady: boolean }> {
+  async initialUrl(url: string): Promise<{ content: TrackContent; emittedPartialReady: boolean; fontsScanned?: boolean }> {
     this.ensureAlive()
     this.active?.abort()
     const controller = (this.active = new AbortController()),
@@ -111,15 +111,17 @@ export class TrackLifecycle {
     const encrypted = source.kind === 'encrypted'
     let content: TrackContent | undefined
     let retained = false
+    let fontsScanned = false
     try {
       if (source.kind === 'url') {
         const loaded = await this.loader.load(source.url, controller.signal, current, undefined, false)
         content = this.loader.prepare(loaded.content)
+        fontsScanned = !!loaded.fontsScanned
       } else if (source.kind === 'encrypted') {
         content = await this.loader.decrypt(source.content)
       } else content = this.loader.prepare(source.content)
       if (!current()) throw canceled()
-      this.loader.scanFonts(content)
+      if (!fontsScanned) this.loader.scanFonts(content)
       await this.waitForFonts(controller.signal)
       if (!current()) throw canceled()
       this.loader.flushFonts()

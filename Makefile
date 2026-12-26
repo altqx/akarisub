@@ -214,27 +214,66 @@ $(DIST_DIR)/lib/libass.a: $(DIST_DIR)/lib/libharfbuzz.a $(DIST_DIR)/lib/libfribi
 	&& \
 	$(JSO_MAKE) install
 
-LIBASS_DEPS = \
+build/lib/libass-mt/configured: build/lib/libass/configured
+	$(call PREPARE_SRC_VPATH,libass-mt)
+	touch build/lib/libass-mt/configured
+
+$(DIST_DIR)/lib/libass-mt.a: $(DIST_DIR)/lib/libharfbuzz.a $(DIST_DIR)/lib/libfribidi.a $(DIST_DIR)/lib/libfreetype.a $(DIST_DIR)/lib/libbrotlidec.a $(DIST_DIR)/lib/libfontconfig.a $(DIST_DIR)/lib/libexpat.a build/lib/libass-mt/configured
+	rm -f $(DIST_DIR)/lib/*.la
+	cd build/lib/libass-mt && \
+	EM_PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) \
+	FREETYPE_CFLAGS="-I$(DIST_DIR)/include/freetype2" \
+	FREETYPE_LIBS="-L$(DIST_DIR)/lib -lfreetype" \
+	FRIBIDI_CFLAGS="-I$(DIST_DIR)/include/fribidi" \
+	FRIBIDI_LIBS="-L$(DIST_DIR)/lib -lfribidi" \
+	HARFBUZZ_CFLAGS="-I$(DIST_DIR)/include/harfbuzz" \
+	HARFBUZZ_LIBS="-L$(DIST_DIR)/lib -lharfbuzz" \
+	FONTCONFIG_CFLAGS="-I$(DIST_DIR)/include" \
+	FONTCONFIG_LIBS="-L$(DIST_DIR)/lib -lfontconfig -lexpat" \
+	CFLAGS="$(CFLAGS) -pthread" \
+	CXXFLAGS="$(CXXFLAGS) -pthread" \
+	LDFLAGS="-pthread" \
+	CC=emcc CXX=em++ \
+	emconfigure sh ../../../lib/libass/configure \
+		--prefix="$(DIST_DIR)" \
+		--host=wasm32-unknown-emscripten \
+		--enable-static \
+		--disable-shared \
+		--disable-debug \
+		--enable-optimize \
+		--enable-large-tiles \
+		--enable-fontconfig \
+		--disable-require-system-font-provider \
+	&& \
+	$(JSO_MAKE) libass/libass.la && \
+	cp libass/.libs/libass.a "$(DIST_DIR)/lib/libass-mt.a"
+
+LIBASS_COMMON_DEPS = \
 	$(DIST_DIR)/lib/libfribidi.a \
 	$(DIST_DIR)/lib/libbrotlicommon.a \
 	$(DIST_DIR)/lib/libbrotlidec.a \
 	$(DIST_DIR)/lib/libfreetype.a \
 	$(DIST_DIR)/lib/libharfbuzz.a \
 	$(DIST_DIR)/lib/libexpat.a \
-	$(DIST_DIR)/lib/libfontconfig.a \
+	$(DIST_DIR)/lib/libfontconfig.a
+
+LIBASS_DEPS = \
+	$(LIBASS_COMMON_DEPS) \
 	$(DIST_DIR)/lib/libass.a
 
-dist: $(LIBASS_DEPS) pkg/$(WORKER_NAME).js pkg/$(WORKER_NAME)-mt.js
+LIBASS_MT_DEPS = \
+	$(LIBASS_COMMON_DEPS) \
+	$(DIST_DIR)/lib/libass-mt.a
+
+dist: $(LIBASS_DEPS) $(LIBASS_MT_DEPS) pkg/$(WORKER_NAME).js pkg/$(WORKER_NAME)-mt.js
 
 # Dist Files https://github.com/emscripten-core/emscripten/blob/main/src/settings.js
 
-# https://github.com/emscripten-core/emscripten/issues/13899
 PERFORMANCE_ARGS = \
-		-s BINARYEN_EXTRA_PASSES="--one-caller-inline-max-function-size=19306,--flatten,--rereloop,--coalesce-locals,--reorder-locals,--vacuum,--simplify-locals,--precompute-propagate,--dce,--remove-unused-names" \
 		-s INVOKE_RUN=0 \
 		-s TEXTDECODER=2 \
 		-s SUPPORT_LONGJMP=1 \
-		-s MALLOC=emmalloc \
+		-s MALLOC=dlmalloc \
 		-ffast-math
 
 SIZE_ARGS = \
@@ -254,7 +293,7 @@ SIZE_ARGS = \
 
 # Modern browser targets: Chrome 114+, Safari 16.4+ (for all WASM features)
 COMPAT_ARGS = \
-		-s EXPORTED_FUNCTIONS="['_malloc','_free','_akarisub_create','_akarisub_destroy','_akarisub_set_log_level','_akarisub_set_drop_animations','_akarisub_set_adaptive_blend_layouts','_akarisub_set_blend_threads','_akarisub_get_blend_threads','_akarisub_create_track_mem','_akarisub_remove_track','_akarisub_new_track','_akarisub_process_data','_akarisub_process_codec_private','_akarisub_process_chunk','_akarisub_flush_events','_akarisub_prune_events','_akarisub_configure_prune','_akarisub_set_check_readorder','_akarisub_resize_canvas','_akarisub_add_font','_akarisub_reload_fonts','_akarisub_set_default_font','_akarisub_set_fallback_fonts','_akarisub_set_use_fontconfig_provider','_akarisub_set_memory_limits','_akarisub_get_event_count','_akarisub_alloc_event','_akarisub_remove_event','_akarisub_get_style_count','_akarisub_alloc_style','_akarisub_remove_style','_akarisub_style_override_index','_akarisub_disable_style_override','_akarisub_get_track_color_space','_akarisub_event_get_int','_akarisub_event_set_int','_akarisub_event_get_str','_akarisub_event_set_str','_akarisub_pack_events','_akarisub_style_get_num','_akarisub_style_set_num','_akarisub_style_get_str','_akarisub_style_set_str','_akarisub_get_event_time_range','_akarisub_get_empty_window','_akarisub_render_blend_collect','_akarisub_render_image_collect','_akarisub_render_raw_collect','_akarisub_render_atlas_collect','_akarisub_atlas_reset']" \
+		-s EXPORTED_FUNCTIONS="['_malloc','_free','_akarisub_create','_akarisub_destroy','_akarisub_set_log_level','_akarisub_set_drop_animations','_akarisub_set_adaptive_blend_layouts','_akarisub_set_blend_threads','_akarisub_get_blend_threads','_akarisub_create_track_mem','_akarisub_remove_track','_akarisub_new_track','_akarisub_process_data','_akarisub_process_codec_private','_akarisub_process_chunk','_akarisub_flush_events','_akarisub_prune_events','_akarisub_configure_prune','_akarisub_set_check_readorder','_akarisub_resize_canvas','_akarisub_add_font','_akarisub_add_font_file','_akarisub_reload_fonts','_akarisub_set_default_font','_akarisub_set_fallback_fonts','_akarisub_set_use_fontconfig_provider','_akarisub_set_memory_limits','_akarisub_get_event_count','_akarisub_alloc_event','_akarisub_remove_event','_akarisub_get_style_count','_akarisub_alloc_style','_akarisub_remove_style','_akarisub_style_override_index','_akarisub_disable_style_override','_akarisub_get_track_color_space','_akarisub_event_get_int','_akarisub_event_set_int','_akarisub_event_get_str','_akarisub_event_set_str','_akarisub_pack_events','_akarisub_style_get_num','_akarisub_style_set_num','_akarisub_style_get_str','_akarisub_style_set_str','_akarisub_get_event_time_range','_akarisub_get_empty_window','_akarisub_render_blend_collect','_akarisub_render_image_collect','_akarisub_render_raw_collect','_akarisub_render_atlas_collect','_akarisub_atlas_reset']" \
 		-s EXPORTED_RUNTIME_METHODS="['FS_createPath', 'FS_createDataFile']" \
 		-s IMPORTED_MEMORY=1 \
 		-s MIN_CHROME_VERSION=114 \
@@ -292,9 +331,9 @@ pkg/$(WORKER_NAME).js: src/AkariSub.cpp src/pre-worker.js src/pre-worker-readbin
 # Keep Emscripten's conditional UTF-8 decoder so shared heap views are copied
 # before browsers pass them to TextDecoder. Accept mainScriptUrlOrBlob so a
 # bundler-renamed glue module can spawn pthread workers from its hashed URL.
-pkg/$(WORKER_NAME)-mt.js: src/AkariSub.cpp src/pre-worker.js src/post-worker.js $(LIBASS_DEPS)
+pkg/$(WORKER_NAME)-mt.js: src/AkariSub.cpp src/pre-worker.js src/post-worker.js $(LIBASS_MT_DEPS)
 	mkdir -p pkg
-	em++ src/AkariSub.cpp $(LIBASS_DEPS) \
+	em++ src/AkariSub.cpp $(LIBASS_MT_DEPS) \
 		-O3 \
 		-pthread \
 		-I$(DIST_DIR)/include/freetype2 \

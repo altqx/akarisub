@@ -421,7 +421,7 @@ export interface AkariSubOptions {
   blockingFullTrackWarmup?: boolean
   /** Step in seconds for fullTrackWarmup; lower values warm more frames (default: 1) */
   fullTrackWarmupStep?: number
-  /** Allow adaptive CPU preblend layouts for text-heavy frames (default: false) */
+  /** Allow adaptive CPU preblend layouts for text-heavy frames (default: true) */
   adaptiveBlendLayouts?: boolean
   /** Track active cues and emit cue enter/exit events (default: true). */
   cueTracking?: boolean
@@ -513,6 +513,8 @@ export interface RenderMessage {
   asyncRender: boolean
   /** True when every RGBA plane is already flattened and planes never overlap. */
   preblended?: boolean
+  /** True when the worker already applied the active YCbCr color matrix to dirty-rect pixels. */
+  colorConverted?: boolean
   images: RenderImage[]
   times: RenderTimes
   width: number
@@ -557,6 +559,7 @@ export type WorkerOutboundMessage =
       framesDropped: number
       pendingRenders: number
     }
+  | { target: 'workerRenderer'; renderer: RendererType }
   | RenderMessage
 
 export interface WorkerInitMessage {
@@ -567,6 +570,8 @@ export interface WorkerInitMessage {
   fallbackGlueUrl?: string
   canvasColorSpace?: 'srgb' | 'display-p3' | 'rec2020'
   hdr?: boolean
+  videoColorSpace?: WebYCbCrColorSpace | null
+  applyColorMatrixInWorker?: boolean
   wasmSimd?: boolean
   wasmThreads?: boolean
   asyncRender: boolean
@@ -661,6 +666,7 @@ export type WorkerInboundMessage =
   | { target: 'presentation'; presentationId: number; time?: number }
   | { target: 'presentFrame'; bitmap: ImageBitmap; presentationId: number }
   | { target: 'frameTimelineMode'; enabled: boolean }
+  | { target: 'recycleBuffer'; buffer?: ArrayBuffer; buffers?: ArrayBuffer[] }
   | { target: 'destroy' }
   | { target: 'addFont'; font: string | Uint8Array }
   | { target: 'defaultFont'; font: string }
@@ -678,7 +684,12 @@ export type WorkerInboundMessage =
   | { target: 'resetStats' }
   | { target: 'getEventCount' }
   | { target: 'getStyleCount' }
-  | { target: 'getColorSpace' }
+  | {
+      target: 'getColorSpace'
+      videoColorSpace?: WebYCbCrColorSpace | null
+      applyColorMatrixInWorker?: boolean
+    }
+  | { target: 'colorMatrix'; matrix: readonly [number, number, number, number, number, number, number, number, number] | null }
   | { target: 'setDebug'; debug: boolean }
 
 /** Metadata passed to `HTMLVideoElement.requestVideoFrameCallback`. */
@@ -736,6 +747,14 @@ export interface AkariSubModule extends EmscriptenModule {
     videoHeight: number
   ) => void
   _akarisub_add_font: (handle: number, namePtr: number, dataPtr: number, size: number) => number
+  _akarisub_add_font_file?: (
+    handle: number,
+    namePtr: number,
+    dirPathPtr: number,
+    dataPtr: number,
+    size: number,
+    maxRetainedBytes: number
+  ) => number
   _akarisub_reload_fonts: (handle: number) => void
   _akarisub_set_default_font: (handle: number, fontPtr: number) => void
   _akarisub_set_fallback_fonts: (handle: number, fontsPtr: number) => void

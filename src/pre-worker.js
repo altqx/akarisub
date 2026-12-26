@@ -18,15 +18,26 @@ let asm = null
       return response
     })
 
-    return _origStreaming.call(WebAssembly, responsePromise, importObject).catch(function (e) {
-      console.warn('[AkariSub] instantiateStreaming failed, using ArrayBuffer fallback:', e && e.message || e)
-      if (!clonedForFallback) {
-        throw e
+    return _origStreaming.call(WebAssembly, responsePromise, importObject).then(
+      function (result) {
+        if (clonedForFallback && clonedForFallback.body) {
+          clonedForFallback.body.cancel().catch(function () {})
+        }
+        clonedForFallback = null
+        return result
+      },
+      function (e) {
+        console.warn('[AkariSub] instantiateStreaming failed, using ArrayBuffer fallback:', e && e.message || e)
+        if (!clonedForFallback) {
+          throw e
+        }
+        var fallback = clonedForFallback
+        clonedForFallback = null
+        return fallback.arrayBuffer().then(function (bytes) {
+          return WebAssembly.instantiate(bytes, importObject)
+        })
       }
-      return clonedForFallback.arrayBuffer().then(function (bytes) {
-        return WebAssembly.instantiate(bytes, importObject)
-      })
-    })
+    )
   }
 })()
 

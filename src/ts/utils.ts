@@ -5,6 +5,8 @@ export {
   libassYCbCrMap,
   getColorSpaceFilterUrl,
   getColorMatrix3,
+  applyColorMatrixToRgba,
+  isIdentityColorMatrix,
   IDENTITY_COLOR_MATRIX
 } from './color-space'
 export type { CanvasColorSpace, VideoColorProfile, VideoPrimaries, VideoTransfer, ColorMatrix3 } from './color-space'
@@ -15,10 +17,11 @@ export function computeCanvasSize(
   height: number,
   prescaleFactor: number,
   prescaleHeightLimit: number,
-  maxRenderHeight: number
+  maxRenderHeight: number,
+  pixelRatio: number = globalThis.devicePixelRatio || 1
 ): { width: number; height: number } {
   const scalefactor = prescaleFactor <= 0 ? 1.0 : prescaleFactor
-  const ratio = globalThis.devicePixelRatio || 1
+  const ratio = pixelRatio > 0 && Number.isFinite(pixelRatio) ? pixelRatio : 1
 
   if (height <= 0 || width <= 0) {
     return { width: 0, height: 0 }
@@ -112,10 +115,25 @@ export interface ASSSection {
   body: ASSBodyEntry[]
 }
 
+const EVENTS_HEADER_RE = /^\[events\]$/im
+
+/** Return the character offset of the `[Events]` section header line, or `-1` if absent. */
+export function findEventsHeaderIndex(content: string): number {
+  const match = EVENTS_HEADER_RE.exec(content)
+  return match ? match.index : -1
+}
+
 /** Parse ASS/SSA text into named sections. Stops before `[Events]` when `stopAtEvents` is set. */
 export function parseAss(content: string, stopAtEvents: boolean = false): ASSSection[] {
   const sections: ASSSection[] = []
-  const lines = content.split(/[\r\n]+/g)
+  let source = content
+  if (stopAtEvents) {
+    const eventsIdx = findEventsHeaderIndex(content)
+    if (eventsIdx !== -1) {
+      source = content.slice(0, eventsIdx)
+    }
+  }
+  const lines = source.split(/[\r\n]+/g)
   const lineCount = lines.length
   let format: string[] | null = null
   let currentSection: ASSSection | null = null
@@ -194,7 +212,7 @@ const blurRegex = /\\blur(?:[0-9]+\.)?[0-9]+/gm
 const EMBEDDED_ASSET_HEADER_RE = /(?:^\uFEFF?|\r?\n)[\t ]*\[(?:Fonts|Graphics)\][\t ]*(?=\r?\n|$)/gi
 const KNOWN_SECTION_HEADER_RE =
   /(?:^\uFEFF?|\r?\n)[\t ]*\[(?:Script Info|V4\+* Styles?|Events|Fonts|Graphics|Aegisub [^\]\r\n]+)\][\t ]*(?=\r?\n|$)/gi
-const EVENTS_HEADER_RE = /(?:^\uFEFF?|\r?\n)[\t ]*\[Events\][\t ]*(?=\r?\n|$)/gi
+const EVENTS_SECTION_HEADER_RE = /(?:^\uFEFF?|\r?\n)[\t ]*\[Events\][\t ]*(?=\r?\n|$)/gi
 const ANY_SECTION_HEADER_RE = /\r?\n[\t ]*\[[^\]\r\n]+\][\t ]*(?=\r?\n|$)/g
 
 const skipLeadingNewline = (content: string, index: number): number => {
@@ -402,8 +420,8 @@ export function stripEmbeddedAssetSectionsBytes(bytes: Uint8Array): Uint8Array {
 
 /** Locate `[Events]` section bounds `[start, end)` stopping at the next `[Section]` header. */
 export function findEventsSectionBounds(content: string): { start: number; end: number } | null {
-  EVENTS_HEADER_RE.lastIndex = 0
-  const match = EVENTS_HEADER_RE.exec(content)
+  EVENTS_SECTION_HEADER_RE.lastIndex = 0
+  const match = EVENTS_SECTION_HEADER_RE.exec(content)
   if (!match) return null
 
   const start = skipLeadingNewline(content, match.index)

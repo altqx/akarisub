@@ -652,7 +652,7 @@ describe('subtitle timing compensation', () => {
     expect(activations).toBe(1)
   })
 
-  test('reveals completed WebGPU work after a newer video callback enters the pipeline', async () => {
+  test('reveals completed WebGPU work after a newer video callback enters the pipeline when stages are active', async () => {
     const renderer = Object.create(AkariSub.prototype) as any
     const gpu = new WebGPURenderer() as any
     let completeGPUWork!: () => void
@@ -668,8 +668,10 @@ describe('subtitle timing compensation', () => {
       _destroyed: false,
       _renderEpoch: 4,
       _latestPresentationId: 8,
+      _presentationOwner: presentationWith(renderer),
       _activateBaseCanvas: (frameIndex?: number) => activations.push(frameIndex ?? -1)
     })
+    renderer._presentation.register({ style: { opacity: '1' }, remove: () => {} } as any, 12)
 
     renderer._activateBaseCanvasAfterGPUWork(4, 12)
     renderer._latestPresentationId = 9
@@ -679,7 +681,57 @@ describe('subtitle timing compensation', () => {
     expect(activations).toEqual([12])
   })
 
-  test('learns WebGPU latency from queue completion without holding the worker slot', async () => {
+  test('skips submittedWorkDone fence on WebGPU when no prepared stages are active', () => {
+    const renderer = Object.create(AkariSub.prototype) as any
+    const gpu = new WebGPURenderer() as any
+    let fenceCalls = 0
+    gpu.clear = () => true
+    gpu.submittedWorkDone = () => {
+      fenceCalls++
+      return Promise.resolve()
+    }
+
+    let releasedWorkerSlots = 0
+    Object.assign(renderer, {
+      _rendererType: 'webgpu',
+      _gpuRenderer: gpu,
+      _canvasctrl: { width: 3840, height: 2160 },
+      _frameTimeline: null,
+      _destroyed: false,
+      _renderEpoch: 4,
+      _latestPresentationId: 9,
+      _adaptiveTiming: true,
+      _timingCompensationSeconds: 0,
+      _demandTimings: new Map([[7, { dispatchedAt: performance.now() - 25, renderEpoch: 4 }]]),
+      _prepareForce: false,
+      _finishWorkerSlot: () => releasedWorkerSlots++
+    })
+
+    const result = renderer._activateBaseCanvasAfterGPUWork(4, 12)
+    expect(result).toBeNull()
+    expect(fenceCalls).toBe(0)
+    expect(renderer._presentationOwner).toBeUndefined()
+
+    renderer._render({
+      images: [],
+      asyncRender: true,
+      times: {},
+      width: 3840,
+      height: 2160,
+      colorSpace: null,
+      requestId: 7,
+      renderEpoch: 4,
+      presentationId: 9
+    })
+
+    expect(fenceCalls).toBe(0)
+    expect(releasedWorkerSlots).toBe(1)
+    expect(renderer._demandTimings.has(7)).toBe(false)
+    expect(renderer._timingCompensationSeconds).toBeGreaterThan(0)
+    expect(renderer._presentationOwner).toBeUndefined()
+  })
+
+  test('learns WebGPU latency from queue completion without holding the worker slot when stages are active', async () => {
     const renderer = Object.create(AkariSub.prototype) as any
     const gpu = new WebGPURenderer() as any
     let completeGPUWork!: () => void
@@ -703,9 +755,11 @@ describe('subtitle timing compensation', () => {
       _timingCompensationSeconds: 0,
       _demandTimings: new Map([[7, { dispatchedAt: performance.now() - 50, renderEpoch: 4 }]]),
       _prepareForce: false,
+      _presentationOwner: presentationWith(renderer),
       _activateBaseCanvas: () => activations++,
       _finishWorkerSlot: () => releasedWorkerSlots++
     })
+    renderer._presentation.register({ style: { opacity: '1' }, remove: () => {} } as any, 12)
 
     renderer._render({
       images: [],
@@ -735,7 +789,7 @@ describe('subtitle timing compensation', () => {
     expect(releasedWorkerSlots).toBe(1)
   })
 
-  test('retires WebGPU timing without learning when queue completion fails', async () => {
+  test('retires WebGPU timing without learning when queue completion fails while stages are active', async () => {
     const renderer = Object.create(AkariSub.prototype) as any
     const gpu = new WebGPURenderer() as any
     let failGPUWork!: (error: Error) => void
@@ -759,9 +813,11 @@ describe('subtitle timing compensation', () => {
       _timingCompensationSeconds: 0,
       _demandTimings: new Map([[7, { dispatchedAt: performance.now() - 50, renderEpoch: 4 }]]),
       _prepareForce: false,
+      _presentationOwner: presentationWith(renderer),
       _activateBaseCanvas: () => activations++,
       _finishWorkerSlot: () => releasedWorkerSlots++
     })
+    renderer._presentation.register({ style: { opacity: '1' }, remove: () => {} } as any, 12)
 
     renderer._render({
       images: [],
@@ -788,7 +844,7 @@ describe('subtitle timing compensation', () => {
     expect(releasedWorkerSlots).toBe(1)
   })
 
-  test('does not reveal WebGPU work from an obsolete render epoch', async () => {
+  test('does not reveal WebGPU work from an obsolete render epoch when stages are active', async () => {
     const renderer = Object.create(AkariSub.prototype) as any
     const gpu = new WebGPURenderer() as any
     let completeGPUWork!: () => void
@@ -803,8 +859,10 @@ describe('subtitle timing compensation', () => {
       _gpuRenderer: gpu,
       _destroyed: false,
       _renderEpoch: 4,
+      _presentationOwner: presentationWith(renderer),
       _activateBaseCanvas: () => activations++
     })
+    renderer._presentation.register({ style: { opacity: '1' }, remove: () => {} } as any, 12)
 
     renderer._activateBaseCanvasAfterGPUWork(4, 12)
     renderer._renderEpoch = 5
