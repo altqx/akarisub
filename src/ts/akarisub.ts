@@ -238,6 +238,8 @@ export default class AkariSub extends EventTarget {
   private _lastPresentedFrameIndex?: number
   private _refreshSamples: number[] = []
   private _refreshRafHandle: number | null = null
+  private _refreshRafGeneration: number = 0
+  private _refreshListenersAttached: boolean = false
   private _lastRefreshRafTime?: number
   private _prepareQueue: number[] = []
   private _prepareRequests = new Map<number, PrepareRequest>()
@@ -271,6 +273,7 @@ export default class AkariSub extends EventTarget {
   private _boundUpdateColorSpace: () => void
   private _boundHandleRVFC: (now: number, metadata: VideoFrameCallbackMetadata) => void
   private _boundVisibilityChange: () => void
+  private _boundWindowResize: () => void
 
   private _gpuRenderer: AnyGPURenderer | null = null
   private _rendererType: RendererType = 'canvas2d'
@@ -483,8 +486,12 @@ export default class AkariSub extends EventTarget {
         this._startRefreshSampling(true)
       }
     }
-    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      document.addEventListener('visibilitychange', this._boundVisibilityChange, false)
+    this._boundWindowResize = () => {
+      if (this._destroyed || !this._frameTimeline) return
+      this._startRefreshSampling(true)
+    }
+    if (this._frameTimeline) {
+      this._attachRefreshListeners()
     }
 
     if (this._video) {
@@ -1768,8 +1775,13 @@ export default class AkariSub extends EventTarget {
   setFrameTimeline(frameTimes: FrameTimeline | null): void {
     this._frameTimeline = frameTimes ? normalizeFrameTimeline(frameTimes) : null
     this._prefetchSuspended = false
-    if (this._frameTimeline) this._startRefreshSampling(true)
-    else this._stopRefreshSampling()
+    if (this._frameTimeline) {
+      this._attachRefreshListeners()
+      this._startRefreshSampling(true)
+    } else {
+      this._detachRefreshListeners()
+      this._stopRefreshSampling()
+    }
     this._bumpRenderEpoch()
     void this.sendMessage('frameTimelineMode', {
       enabled: this._frameTimeline != null && this.framePrefetch > 0
@@ -1952,7 +1964,32 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
+  private _attachRefreshListeners(): void {
+    if (this._destroyed || this._refreshListenersAttached) return
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function' && this._boundVisibilityChange) {
+      document.addEventListener('visibilitychange', this._boundVisibilityChange, false)
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && this._boundWindowResize) {
+      window.addEventListener('resize', this._boundWindowResize, false)
+    }
+    this._refreshListenersAttached = true
+  }
+
+  /** @internal */
+  private _detachRefreshListeners(): void {
+    if (!this._refreshListenersAttached) return
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function' && this._boundVisibilityChange) {
+      document.removeEventListener('visibilitychange', this._boundVisibilityChange, false)
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function' && this._boundWindowResize) {
+      window.removeEventListener('resize', this._boundWindowResize, false)
+    }
+    this._refreshListenersAttached = false
+  }
+
+  /** @internal */
   private _stopRefreshSampling(): void {
+    this._refreshRafGeneration = (this._refreshRafGeneration ?? 0) + 1
     if (this._refreshRafHandle != null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this._refreshRafHandle)
     }
@@ -1971,6 +2008,14 @@ export default class AkariSub extends EventTarget {
       return
     }
 
+    const samples = (this._refreshSamples ??= [])
+    if (reset) {
+      // Always discard stale samples on display/timeline resets, even while
+      // paused or hidden, so resuming on a different-refresh monitor re-samples.
+      this._stopRefreshSampling()
+      samples.length = 0
+    }
+
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
       this._stopRefreshSampling()
       return
@@ -1981,17 +2026,13 @@ export default class AkariSub extends EventTarget {
       return
     }
 
-    const samples = (this._refreshSamples ??= [])
-    if (reset) {
-      this._stopRefreshSampling()
-      samples.length = 0
-    }
-
     if (this._refreshRafHandle != null) return
     if (!reset && samples.length >= AkariSub.REFRESH_SAMPLE_TARGET) return
 
+    const generation = ++this._refreshRafGeneration
     let ticks = 0
     const sample = (time: number): void => {
+      if (generation !== this._refreshRafGeneration) return
       this._refreshRafHandle = null
       if (
         this._destroyed ||
@@ -2255,12 +2296,24 @@ export default class AkariSub extends EventTarget {
   private _framePeriodMsAt(frameIndex?: number): number | null {
     const timeline = this._frameTimeline
     if (!timeline || timeline.length < 2) return null
-    const index = frameIndex != null && frameIndex >= 0 ? Math.min(frameIndex, timeline.length - 1) : 0
-    const intervalSec =
-      index + 1 < timeline.length ? timeline[index + 1] - timeline[index] : timeline[index] - timeline[index - 1]
-    if (!Number.isFinite(intervalSec) || intervalSec <= 0) return null
-    const playbackRate = Math.max(0.1, this._videoPlaybackRateForWorker())
-    const periodMs = (intervalSec * 1000) / playbackRate
+    const rawRate = Math.abs(this._videoPlaybackRateForWorker())
+    if (!Number.isFinite(rawRate) || rawRate === 0) return null
+    const playbackRate = Math.max(0.1, rawRate)
+
+    // Use the local median of up to 5 adjacent intervals so single-frame VFR
+    // glitches or long still-frame gaps do not skew overload detection.
+    const center = frameIndex != null && frameIndex >= 0 ? Math.min(frameIndex, timeline.length - 2) : 0
+    const start = Math.max(0, center - 2)
+    const end = Math.min(timeline.length - 2, center + 2)
+    const intervals: number[] = []
+    for (let i = start; i <= end; i++) {
+      const dt = timeline[i + 1] - timeline[i]
+      if (Number.isFinite(dt) && dt > 0) intervals.push(dt)
+    }
+    if (intervals.length === 0) return null
+    intervals.sort((a, b) => a - b)
+    const medianSec = intervals[intervals.length >> 1]
+    const periodMs = (medianSec * 1000) / playbackRate
     return periodMs >= 1 && periodMs <= 1000 ? periodMs : null
   }
 
@@ -2273,7 +2326,7 @@ export default class AkariSub extends EventTarget {
 
   /** @internal */
   private _observeRenderDuration(durationMs: number, frameIndex?: number): void {
-    if (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > 5000) return
+    if (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > 2000) return
     const framePeriodMs = this._framePeriodMsAt(frameIndex)
     if (framePeriodMs == null) return
 
@@ -2713,18 +2766,36 @@ export default class AkariSub extends EventTarget {
     const playbackRate = this._videoPlaybackRateForWorker()
     const isPaused = this._isVideoPausedForWorker()
 
+    const previousSyncedTime = this._lastSyncedMediaTime
+    const previousSyncedRate = this._lastSyncedPlaybackRate
+
     const isPassiveNetworkEvent = event?.type === 'progress' || event?.type === 'stalled'
     if (
       isPassiveNetworkEvent &&
       this._lastSyncedPaused === isPaused &&
-      this._lastSyncedMediaTime === currentTime &&
-      this._lastSyncedPlaybackRate === playbackRate
+      previousSyncedTime === currentTime &&
+      previousSyncedRate === playbackRate
     ) {
       return
     }
     this._lastSyncedPaused = isPaused
     this._lastSyncedMediaTime = currentTime
     this._lastSyncedPlaybackRate = playbackRate
+
+    if (this._prefetchSuspended) {
+      const rateDecreased =
+        previousSyncedRate != null && Math.abs(playbackRate) < Math.abs(previousSyncedRate) - 0.05
+      const largeSeek =
+        (event?.type === 'seeking' || event?.type === 'seeked') &&
+        previousSyncedTime != null &&
+        Math.abs(currentTime - previousSyncedTime) > 5
+      if (rateDecreased || largeSeek) {
+        this._prefetchSuspended = false
+        this._slowRenderStreak = 0
+        this._fastRenderStreak = 0
+        this._consecutiveObsoleteFallbacks = 0
+      }
+    }
 
     if (this._frameTimeline) {
       if (isPaused) this._stopRefreshSampling()
@@ -3673,9 +3744,7 @@ export default class AkariSub extends EventTarget {
     if (this._destroyed) return error
 
     this._stopRefreshSampling()
-    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function' && this._boundVisibilityChange) {
-      document.removeEventListener('visibilitychange', this._boundVisibilityChange, false)
-    }
+    this._detachRefreshListeners()
     this._gpuRecovery.destroy()
     this._recoveryCanvas?.remove()
     this._recoveryCanvas = null

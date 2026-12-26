@@ -2167,6 +2167,7 @@ self.getColorSpace = (): void => {
 self.freeTrack = (): void => {
   stopWarmup()
   renderScheduler.cancelPausedRender()
+  renderScheduler.resetThrottle()
   trackLifecycle.invalidate()
   firstTrackEventStartTime = null
   protectedTrackContent = false
@@ -2206,6 +2207,8 @@ const afterStreamingMutation = (incremental = false): void => {
 self.initStreamingTrack = ({ options }: { options: StreamingTrackOptions }): void => {
   resetFontAcquisition()
   stopWarmup()
+  renderScheduler.cancelPausedRender()
+  renderScheduler.resetThrottle()
   trackLifecycle.invalidate()
   protectedTrackContent = false
   resetCueState(lastCurrentTime)
@@ -2325,6 +2328,8 @@ const trackLifecycle = new TrackLifecycle({
   changed: generation => {
     resetFontAcquisition()
     stopWarmup()
+    renderScheduler.cancelPausedRender()
+    renderScheduler.resetThrottle()
     fullTrackWarmupGeneration = generation
     fullTrackWarmupPromise = null
     fullTrackWarmupStarted = false
@@ -2408,11 +2413,16 @@ const getRenderClockTime = (): number =>
 const setCurrentTime = (currentTime: number): void => {
   if (!Number.isFinite(currentTime)) return
 
+  const previousTime = projectedCurrentTime()
   lastCurrentTime = currentTime
   lastCurrentTimeReceivedAt = nowMs()
 
   if (onDemandRenderMode) {
     return
+  }
+
+  if (!_isPaused && Math.abs(currentTime - previousTime) > 0.25) {
+    renderScheduler.resetThrottle()
   }
 
   if (!renderScheduler.hasActiveRaf) {
@@ -2861,6 +2871,7 @@ self.demand = ({
   renderEpoch?: number
   presentationId?: number
 }): void => {
+  renderScheduler.cancelPausedRender()
   lastCurrentTime = time
   lastCurrentTimeReceivedAt = nowMs()
   if (presentationId != null) latestPresentationId = Math.max(latestPresentationId, presentationId)
@@ -2879,6 +2890,7 @@ self.prepare = ({
   renderEpoch: number
   force?: boolean
 }): void => {
+  renderScheduler.cancelPausedRender()
   render(time, force ? 1 : 0, undefined, renderEpoch, prepareId)
 }
 
@@ -3920,8 +3932,12 @@ self.canvas = ({
   if (width == null) throw new Error('Invalid canvas size specified')
   self.width = width
   self.height = height
+  renderScheduler.resetThrottle()
   if (akariSubHandle) requireApi().resizeCanvas(akariSubHandle, width, height, videoWidth, videoHeight)
-  if (force) render(getRenderClockTime(), true)
+  if (force) {
+    renderScheduler.cancelPausedRender()
+    render(getRenderClockTime(), true)
+  }
 }
 
 self.video = ({
@@ -3941,8 +3957,8 @@ self.video = ({
 }): void => {
   applyCanvasColorSpace(nextColorSpace, hdr)
   if (renderAhead != null && Number.isFinite(renderAhead)) configuredRenderAheadSeconds = renderAhead
-  if (currentTime != null) setCurrentTime(currentTime)
   if (isPaused != null) setIsPaused(isPaused)
+  if (currentTime != null) setCurrentTime(currentTime)
   if (newRate != null) setPlaybackRate(newRate)
 }
 
@@ -4028,6 +4044,7 @@ self.rawAssDebug = async ({
       reply({ ok: true, ...state() })
       return
     case 'capture': {
+      renderScheduler.cancelPausedRender()
       rawAssLastPaint = null
       rawAssLastAtlas = null
       render(typeof time === 'number' ? time : getRenderClockTime(), true)
@@ -4079,6 +4096,7 @@ self.rawAssDebug = async ({
       reply({ ok: !!rawAssLoseContext, ...state() })
       return
     case 'stats':
+      renderScheduler.flushPausedRender()
       reply({ ok: true, ...state() })
       return
   }
@@ -4304,6 +4322,7 @@ self.defaultFont = ({ font }: { font: string }): void => {
 }
 
 self.getStats = (): void => {
+  renderScheduler.flushPausedRender()
   const avgRenderTime = metrics.framesRendered > 0 ? metrics.totalRenderTime / metrics.framesRendered : 0
 
   postMessage({

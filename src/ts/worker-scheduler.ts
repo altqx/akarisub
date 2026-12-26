@@ -23,6 +23,7 @@ export interface WorkerRenderScheduler {
   scheduleRaf: () => void
   cancelRaf: () => void
   schedulePausedRender: () => void
+  flushPausedRender: () => boolean
   cancelPausedRender: () => void
   resetThrottle: () => void
   destroy: () => void
@@ -72,10 +73,13 @@ export const createWorkerRenderScheduler = (options: WorkerRenderSchedulerOption
     if (options.isPaused() || options.isOnDemand()) return
 
     if (options.usingNativeRaf && !options.hasForcedRender()) {
-      const fps = options.getTargetFps()
-      if (Number.isFinite(fps) && fps > 0) {
+      const rawFps = options.getTargetFps()
+      if (Number.isFinite(rawFps) && rawFps > 0) {
+        const fps = Math.min(1000, rawFps)
+        const step = 1000 / fps
+        const margin = Math.min(2, step * 0.25)
         const now = options.nowMs()
-        if (nextNativeRafRenderAt > 0 && now + 2 < nextNativeRafRenderAt) {
+        if (nextNativeRafRenderAt > 0 && nextNativeRafRenderAt - now <= step * 2 && now + margin < nextNativeRafRenderAt) {
           rafId = options.requestAnimationFrame(onAnimationFrame)
           return
         }
@@ -101,6 +105,15 @@ export const createWorkerRenderScheduler = (options: WorkerRenderSchedulerOption
     rafId = options.requestAnimationFrame(onAnimationFrame)
   }
 
+  const flushPausedRender = (): boolean => {
+    if (pausedRenderTimer === null) return false
+    clearTimer(pausedRenderTimer)
+    pausedRenderTimer = null
+    if (!options.isPaused() || options.isOnDemand() || !options.canRenderPaused()) return false
+    renderLoop(false)
+    return true
+  }
+
   const schedulePausedRender = (): void => {
     if (pausedRenderTimer !== null) return
     pausedRenderTimer = scheduleTimer(() => {
@@ -122,6 +135,7 @@ export const createWorkerRenderScheduler = (options: WorkerRenderSchedulerOption
     scheduleRaf,
     cancelRaf,
     schedulePausedRender,
+    flushPausedRender,
     cancelPausedRender,
     resetThrottle: () => {
       nextNativeRafRenderAt = 0

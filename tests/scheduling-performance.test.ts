@@ -589,3 +589,399 @@ describe('Fix 6: Bounded refresh-rate sampling lifecycle', () => {
     }
   })
 })
+
+describe('PR #20 risk-hardening edge cases', () => {
+  test('flushPausedRender renders pending paused seek synchronously once and clears timer', () => {
+    let paused = true
+    let currentTime = 0
+    let timerId = 1
+    const timers = new Map<number, () => void>()
+    const renderedTimes: number[] = []
+
+    const scheduler = createWorkerRenderScheduler({
+      usingNativeRaf: true,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+      nowMs: () => 0,
+      getTargetFps: () => 24,
+      isPaused: () => paused,
+      isOnDemand: () => false,
+      hasForcedRender: () => false,
+      canRenderPaused: () => true,
+      onRender: () => renderedTimes.push(currentTime),
+      scheduleTimer: (cb) => {
+        const id = timerId++
+        timers.set(id, cb)
+        return id as unknown as ReturnType<typeof setTimeout>
+      },
+      clearTimer: (id) => {
+        timers.delete(id as unknown as number)
+      }
+    })
+
+    // Nothing pending -> flush is a no-op
+    expect(scheduler.flushPausedRender()).toBe(false)
+
+    // Burst of 50 paused seeks followed immediately by getStats() flush
+    for (let i = 1; i <= 50; i++) {
+      currentTime = i * 0.2
+      scheduler.schedulePausedRender()
+    }
+    expect(scheduler.hasPendingPausedRender).toBe(true)
+    expect(scheduler.flushPausedRender()).toBe(true)
+    expect(scheduler.hasPendingPausedRender).toBe(false)
+    expect(timers.size).toBe(0)
+    expect(renderedTimes).toEqual([10])
+
+    // Second flush does not double-render
+    expect(scheduler.flushPausedRender()).toBe(false)
+    expect(renderedTimes).toEqual([10])
+  })
+
+  test('rapid paused setCurrentTime followed by immediate resume renders once at new timestamp without delay', () => {
+    let paused = true
+    let now = 500
+    let currentTime = 1.0
+    let timerId = 1
+    let rafSeq = 1
+    const timers = new Map<number, () => void>()
+    const rafs = new Map<number, (ts?: number) => void>()
+    const renders: Array<{ time: number; force: boolean | number }> = []
+
+    const scheduler = createWorkerRenderScheduler({
+      usingNativeRaf: true,
+      requestAnimationFrame: (cb) => {
+        const id = rafSeq++
+        rafs.set(id, cb)
+        return id
+      },
+      cancelAnimationFrame: (id) => {
+        rafs.delete(id)
+      },
+      nowMs: () => now,
+      getTargetFps: () => 24,
+      isPaused: () => paused,
+      isOnDemand: () => false,
+      hasForcedRender: () => false,
+      canRenderPaused: () => true,
+      onRender: (force) => renders.push({ time: currentTime, force }),
+      scheduleTimer: (cb) => {
+        const id = timerId++
+        timers.set(id, cb)
+        return id as unknown as ReturnType<typeof setTimeout>
+      },
+      clearTimer: (id) => {
+        timers.delete(id as unknown as number)
+      }
+    })
+
+    // Paused seek schedules coalesced macrotask
+    currentTime = 42.5
+    scheduler.schedulePausedRender()
+    expect(timers.size).toBe(1)
+
+    // Immediate resume cancels paused timer, resets throttle, and schedules RAF
+    paused = false
+    scheduler.cancelPausedRender()
+    scheduler.resetThrottle()
+    scheduler.scheduleRaf()
+    expect(timers.size).toBe(0)
+    expect(renders).toEqual([])
+
+    // Very first RAF tick renders immediately at 42.5 with force=false
+    const entries = [...rafs.entries()]
+    rafs.clear()
+    for (const [, cb] of entries) cb(516.67)
+    expect(renders).toEqual([{ time: 42.5, force: false }])
+  })
+
+  test('RAF throttling handles targetFps <= 0, NaN, > refreshRate, backwards clock, and seek reset without stalling', () => {
+    for (const badFps of [0, -10, Number.NaN, Number.POSITIVE_INFINITY, 120, 5000]) {
+      let now = 100
+      let rafSeq = 1
+      const rafs = new Map<number, (ts?: number) => void>()
+      let renderCount = 0
+
+      const scheduler = createWorkerRenderScheduler({
+        usingNativeRaf: true,
+        requestAnimationFrame: (cb) => {
+          const id = rafSeq++
+          rafs.set(id, cb)
+          return id
+        },
+        cancelAnimationFrame: (id) => {
+          rafs.delete(id)
+        },
+        nowMs: () => now,
+        getTargetFps: () => badFps,
+        isPaused: () => false,
+        isOnDemand: () => false,
+        hasForcedRender: () => false,
+        canRenderPaused: () => true,
+        onRender: () => renderCount++
+      })
+
+      scheduler.scheduleRaf()
+      for (let i = 0; i < 12; i++) {
+        now += 1000 / 60
+        const entries = [...rafs.entries()]
+        rafs.clear()
+        for (const [, cb] of entries) cb(now)
+      }
+
+      // Must always make forward progress and render all ticks when fps >= 60 or non-positive
+      expect(renderCount).toBeGreaterThanOrEqual(12)
+
+      // Backwards clock jump must not stall the next tick
+      now = 10
+      const beforeBackwards = renderCount
+      const entries = [...rafs.entries()]
+      rafs.clear()
+      for (const [, cb] of entries) cb(now)
+      expect(renderCount).toBe(beforeBackwards + 1)
+
+      scheduler.destroy()
+    }
+
+    // Resetting throttle mid-interval (e.g., seek while playing at 24fps on 60Hz) renders on the very next tick
+    let now = 1000
+    let rafSeq = 1
+    const rafs = new Map<number, (ts?: number) => void>()
+    let renderCount = 0
+    const scheduler = createWorkerRenderScheduler({
+      usingNativeRaf: true,
+      requestAnimationFrame: (cb) => {
+        const id = rafSeq++
+        rafs.set(id, cb)
+        return id
+      },
+      cancelAnimationFrame: (id) => {
+        rafs.delete(id)
+      },
+      nowMs: () => now,
+      getTargetFps: () => 24,
+      isPaused: () => false,
+      isOnDemand: () => false,
+      hasForcedRender: () => false,
+      canRenderPaused: () => true,
+      onRender: () => renderCount++
+    })
+
+    scheduler.scheduleRaf()
+    // Tick 1 renders immediately
+    const tick = () => {
+      const entries = [...rafs.entries()]
+      rafs.clear()
+      for (const [, cb] of entries) cb(now)
+    }
+    tick()
+    expect(renderCount).toBe(1)
+
+    // Tick 2 at +16.67ms would normally be throttled at 24fps, but resetThrottle() lets it render immediately
+    now += 16.67
+    scheduler.resetThrottle()
+    tick()
+    expect(renderCount).toBe(2)
+    scheduler.destroy()
+  })
+
+  test('prefetch overload detection scales by playback rate, resists VFR glitches and single hiccups, and resets on seek/rate drop', () => {
+    // VFR timeline: 24fps with a single 2ms glitch at index 2
+    const vfrTimeline = new Float64Array([0, 0.0417, 0.0834, 0.0854, 0.1271, 0.1688, 0.2105])
+    const renderer = Object.create(AkariSub.prototype) as any
+    const video = { paused: false, ended: false, currentTime: 0.0834, playbackRate: 1 }
+
+    Object.assign(renderer, {
+      _destroyed: false,
+      _onDemandRender: false,
+      _video: video,
+      _playstate: false,
+      _timeOffset: 0,
+      _frameTimeline: vfrTimeline,
+      framePrefetch: 2,
+      _prefetchSuspended: false,
+      _slowRenderStreak: 0,
+      _fastRenderStreak: 0,
+      _consecutiveObsoleteFallbacks: 0,
+      _prepareQueue: [],
+      _refreshSamples: [],
+      _refreshRafHandle: null,
+      _refreshRafGeneration: 0,
+      setCurrentTime: () => {}
+    })
+
+    // Local median ignores the single 2ms VFR glitch -> period is ~41.7ms
+    expect(renderer._framePeriodMsAt(2)).toBeCloseTo(41.7, 1)
+
+    // 0.5x rate doubles frame period (~83.4ms), so 50ms render is NOT slow
+    video.playbackRate = 0.5
+    expect(renderer._framePeriodMsAt(2)).toBeCloseTo(83.4, 1)
+    renderer._observeRenderDuration(50, 2)
+    renderer._observeRenderDuration(50, 2)
+    expect(renderer._prefetchSuspended).toBe(false)
+
+    // 4x rate quarters frame period (~10.4ms); single transient hiccup does NOT suspend
+    video.playbackRate = 4
+    expect(renderer._framePeriodMsAt(2)).toBeCloseTo(10.425, 1)
+    renderer._observeRenderDuration(20, 2)
+    expect(renderer._prefetchSuspended).toBe(false)
+    renderer._observeRenderDuration(5, 2) // recovers streak
+    expect(renderer._slowRenderStreak).toBe(0)
+
+    // Two consecutive slow frames at 4x DO suspend prefetch
+    renderer._observeRenderDuration(20, 2)
+    renderer._observeRenderDuration(20, 2)
+    expect(renderer._prefetchSuspended).toBe(true)
+
+    // Dropping playback rate from 4x back to 1x resets _prefetchSuspended
+    renderer._lastSyncedPlaybackRate = 4
+    renderer._lastSyncedMediaTime = 0.0834
+    video.playbackRate = 1
+    renderer._syncVideoClock(new Event('ratechange'))
+    expect(renderer._prefetchSuspended).toBe(false)
+
+    // Re-suspend, then verify small seek (<= 5s) keeps suspension while large seek (> 5s) clears it
+    renderer._prefetchSuspended = true
+    renderer._lastSyncedMediaTime = 10
+    video.currentTime = 12
+    renderer._syncVideoClock(new Event('seeked'))
+    expect(renderer._prefetchSuspended).toBe(true)
+
+    video.currentTime = 30
+    renderer._syncVideoClock(new Event('seeked'))
+    expect(renderer._prefetchSuspended).toBe(false)
+  })
+
+  test('refresh sampler is safe without DOM, never leaks listeners across setFrameTimeline/destroy, and re-samples after paused monitor change', () => {
+    const origDoc = globalThis.document
+    const origWin = globalThis.window
+    const origRaf = globalThis.requestAnimationFrame
+    const origCancelRaf = globalThis.cancelAnimationFrame
+
+    try {
+      // 1. Non-DOM environment (no document/window) does not throw
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: undefined })
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: undefined })
+
+      const headless = Object.create(AkariSub.prototype) as any
+      Object.assign(headless, {
+        _destroyed: false,
+        _refreshListenersAttached: false,
+        _refreshRafHandle: null,
+        _refreshRafGeneration: 0,
+        _refreshSamples: [],
+        _boundVisibilityChange: () => {},
+        _boundWindowResize: () => {}
+      })
+      expect(() => headless._attachRefreshListeners()).not.toThrow()
+      expect(() => headless._detachRefreshListeners()).not.toThrow()
+
+      // 2. Listener attach/detach is strictly balanced (0 leaks across repeated setFrameTimeline + destroy)
+      let docAdded = 0
+      let docRemoved = 0
+      let winAdded = 0
+      let winRemoved = 0
+      let nextRafId = 1
+      const rafs = new Map<number, (ts: number) => void>()
+
+      Object.defineProperty(globalThis, 'document', {
+        configurable: true,
+        value: {
+          visibilityState: 'visible',
+          addEventListener: () => docAdded++,
+          removeEventListener: () => docRemoved++
+        }
+      })
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: {
+          addEventListener: () => winAdded++,
+          removeEventListener: () => winRemoved++
+        }
+      })
+      ;(globalThis as any).requestAnimationFrame = (cb: (ts: number) => void) => {
+        const id = nextRafId++
+        rafs.set(id, cb)
+        return id
+      }
+      ;(globalThis as any).cancelAnimationFrame = (id: number) => {
+        rafs.delete(id)
+      }
+
+      const video = { paused: false, ended: false, currentTime: 0, playbackRate: 1 }
+      const renderer = Object.create(AkariSub.prototype) as any
+      Object.assign(renderer, {
+        _destroyed: false,
+        _video: video,
+        _playstate: false,
+        _canvasParent: {},
+        _frameTimeline: new Float64Array([0, 0.0417]),
+        framePrefetch: 2,
+        _refreshSamples: [],
+        _refreshRafHandle: null,
+        _refreshRafGeneration: 0,
+        _refreshListenersAttached: false,
+        _boundVisibilityChange: () => {},
+        _boundWindowResize: () => {},
+        _bumpRenderEpoch: () => {},
+        sendMessage: () => Promise.resolve(),
+        _syncVideoClock: () => {},
+        _currentExactFrameMediaTime: () => 0,
+        _primePreparedFrames: () => {},
+        _dispatchNextPreparation: () => {}
+      })
+
+      renderer.setFrameTimeline([0, 0.0417])
+      renderer.setFrameTimeline([0, 0.0167]) // second call must not double-attach
+      expect(docAdded).toBe(1)
+      expect(winAdded).toBe(1)
+
+      // Collect 48 samples at 60Hz (16.67ms)
+      let ts = 1000
+      for (let i = 0; i < 60 && rafs.size > 0; i++) {
+        const entries = [...rafs.entries()]
+        rafs.clear()
+        ts += 16.67
+        for (const [, cb] of entries) cb(ts)
+      }
+      expect(renderer._refreshSamples.length).toBe(48)
+
+      // Pause and simulate moving to a 120Hz monitor (triggers reset while paused!)
+      video.paused = true
+      renderer._playstate = true
+      renderer._startRefreshSampling(true)
+      expect(renderer._refreshSamples.length).toBe(0) // stale 60Hz samples cleared!
+      expect(rafs.size).toBe(0) // does not spin while paused
+
+      // Resume on 120Hz monitor -> immediately collects 48 fresh 8.33ms samples and stops
+      video.paused = false
+      renderer._playstate = false
+      renderer._startRefreshSampling()
+      expect(rafs.size).toBe(1)
+      for (let i = 0; i < 60 && rafs.size > 0; i++) {
+        const entries = [...rafs.entries()]
+        rafs.clear()
+        ts += 8.33
+        for (const [, cb] of entries) cb(ts)
+      }
+      expect(renderer._refreshSamples.length).toBe(48)
+      expect(renderer._refreshSamples[0]).toBeCloseTo(8.33, 2)
+      expect(rafs.size).toBe(0)
+
+      // Clearing timeline detaches cleanly with 0 leaks
+      renderer.setFrameTimeline(null)
+      expect(docRemoved).toBe(1)
+      expect(winRemoved).toBe(1)
+      renderer._detachRefreshListeners() // idempotent
+      expect(docRemoved).toBe(1)
+      expect(winRemoved).toBe(1)
+    } finally {
+      ;(globalThis as any).requestAnimationFrame = origRaf
+      ;(globalThis as any).cancelAnimationFrame = origCancelRaf
+      if (origDoc === undefined) Reflect.deleteProperty(globalThis, 'document')
+      else Object.defineProperty(globalThis, 'document', { configurable: true, value: origDoc })
+      if (origWin === undefined) Reflect.deleteProperty(globalThis, 'window')
+      else Object.defineProperty(globalThis, 'window', { configurable: true, value: origWin })
+    }
+  })
+})
