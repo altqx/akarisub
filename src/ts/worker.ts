@@ -42,7 +42,7 @@ import type {
   SubtitleColorSpace,
   WorkerInboundMessage
 } from './types'
-import { parseAss, dropBlur, fixPlayRes, libassYCbCrMap } from './utils'
+import { dropBlur, fixPlayRes, libassYCbCrMap } from './utils'
 import {
   applyWebGL2ColorSpace,
   canvas2dContextSettings,
@@ -60,7 +60,16 @@ import {
   hasRenderableAssPrefix
 } from './asset-loader'
 import { diffActiveCues, isCueActiveAt, resolveCueTracking, toLibassTimestampMs } from './cue-events'
-import { collectNeededScripts, matchFontSubsets, normalizeFontFamilySource } from './font-subsets'
+import {
+  availableFontsHaveAsciiUnicodeRange,
+  availableFontsHaveSubsets,
+  extractAssFontFamilies,
+  extractEventFontFamilies,
+  matchFontSubsets,
+  normalizeFontFamilySource,
+  subsetIdentity
+} from './font-subsets'
+import { CodepointIndex } from './unicode-scripts'
 import { parseStreamingTrackOptions } from './streaming'
 import { bitmapFailureAction, collectSettledBitmaps } from './bitmap-settlements'
 
@@ -117,6 +126,8 @@ let maxSubtitleBytes = MAX_SUBTITLE_BYTES
 let useFontconfigProvider = true
 let blendMode: 'js' | 'wasm' = 'wasm'
 let availableFonts: Record<string, FontFamilySource> = {}
+let hasSubsettedAvailableFonts = false
+let hasAsciiUnicodeRangeSubsets = false
 const fontMap_: Record<string, boolean> = {}
 const loadedFontSubsets = new Set<string>()
 const neededFontScripts = new Set<string>(['latn'])
@@ -1663,26 +1674,70 @@ const contentToText = (content: string | Uint8Array | ArrayBuffer): string => {
   return typeof content === 'string' ? content : new TextDecoder('utf-8').decode(toUint8Array(content))
 }
 
-const ingestSubtitleText = (content: string): void => {
-  const next = collectNeededScripts(content, neededFontScripts)
-  neededFontScripts.clear()
-  for (const script of next) neededFontScripts.add(script)
-  processAvailableFonts(content)
-  loadMatchingFontSubsets(content)
+const allAvailableFontsLoaded = (): boolean => {
+  if (!availableFonts) return true
+  for (const family in availableFonts) {
+    if (!Object.prototype.hasOwnProperty.call(availableFonts, family)) continue
+    const subsets = normalizeFontFamilySource(availableFonts[family])
+    for (let i = 0; i < subsets.length; i++) {
+      if (!loadedFontSubsets.has(subsetIdentity(family, i, subsets[i]))) return false
+    }
+  }
+  return true
 }
 
-const loadMatchingFontSubsets = (text?: string): void => {
+const ingestSubtitleText = (
+  content: string,
+  options?: { isFragment?: boolean; scanStyles?: boolean; scanFn?: boolean; scanCodepoints?: boolean }
+): void => {
+  if (!content) return
+  if (!useLocalFonts && allAvailableFontsLoaded()) return
+  let codepoints: CodepointIndex | undefined
+  if (hasSubsettedAvailableFonts && lazyFonts && options?.scanCodepoints !== false) {
+    const recordAscii = hasAsciiUnicodeRangeSubsets || !neededFontScripts.has('latn')
+    codepoints = CodepointIndex.fromAss(content, neededFontScripts, recordAscii)
+  }
+  processAvailableFonts(content, options, codepoints)
+  if (hasSubsettedAvailableFonts && lazyFonts && options?.scanCodepoints !== false) {
+    loadMatchingFontSubsets(codepoints)
+  }
+}
+
+const ingestEventTexts = (texts: readonly string[]): void => {
+  if (texts.length === 0) return
+  if (!useLocalFonts && allAvailableFontsLoaded()) return
+  let codepoints: CodepointIndex | undefined
+  if (hasSubsettedAvailableFonts && lazyFonts) {
+    const recordAscii = hasAsciiUnicodeRangeSubsets || !neededFontScripts.has('latn')
+    codepoints = new CodepointIndex()
+    for (let i = 0; i < texts.length; i++) {
+      const text = texts[i]
+      if (text) codepoints.addAssText(text, neededFontScripts, recordAscii)
+    }
+  }
+  const families = extractEventFontFamilies(texts)
+  for (const family of families) {
+    findAvailableFonts(family, codepoints)
+  }
+  if (hasSubsettedAvailableFonts && lazyFonts) {
+    loadMatchingFontSubsets(codepoints)
+  }
+}
+
+const loadMatchingFontSubsets = (codepoints?: CodepointIndex): void => {
   if (!availableFonts) return
   for (const [family, source] of Object.entries(availableFonts)) {
     if (!fontMap_[family]) continue
     const subsets = lazyFonts
-      ? matchFontSubsets(family, source, neededFontScripts, text)
-      : normalizeFontFamilySource(source).map((subset, index) => ({
-          family,
-          index,
-          subset,
-          identity: `${family}#${index}`
-        }))
+      ? matchFontSubsets(family, source, neededFontScripts, codepoints, loadedFontSubsets)
+      : normalizeFontFamilySource(source)
+          .map((subset, index) => ({
+            family,
+            index,
+            subset,
+            identity: subsetIdentity(family, index, subset)
+          }))
+          .filter((match) => !loadedFontSubsets.has(match.identity))
     for (const match of subsets) {
       loadFontSubset(match.family, match.identity, match.subset.src)
     }
@@ -1717,16 +1772,17 @@ const resetFontAcquisition = (): void => {
   for (const start of queuedFontFetches.splice(0)) start()
 }
 
-const findAvailableFonts = (font: string): void => {
+const findAvailableFonts = (font: string, codepoints?: CodepointIndex): void => {
   font = font.trim().toLowerCase()
   if (font.startsWith('@')) font = font.substring(1)
+  if (!font) return
 
   if (!requestedFontFamilies.has(font)) {
     if (requestedFontFamilies.size >= MAX_FONT_FAMILIES_PER_TRACK) return
     requestedFontFamilies.add(font)
   }
 
-  const source = availableFonts[font]
+  const source = availableFonts?.[font]
   if (!source) {
     if (fontMap_[font]) return
     if (
@@ -1747,19 +1803,19 @@ const findAvailableFonts = (font: string): void => {
   }
 
   const matches = lazyFonts
-    ? matchFontSubsets(font, source, neededFontScripts)
-    : normalizeFontFamilySource(source).map((subset, index) => ({
-        family: font,
-        index,
-        subset,
-        identity: `${font}#${index}`
-      }))
+    ? matchFontSubsets(font, source, neededFontScripts, codepoints, loadedFontSubsets)
+    : normalizeFontFamilySource(source)
+        .map((subset, index) => ({
+          family: font,
+          index,
+          subset,
+          identity: subsetIdentity(font, index, subset)
+        }))
+        .filter((match) => !loadedFontSubsets.has(match.identity))
 
   if (matches.length === 0) {
-    const unconstrained = normalizeFontFamilySource(source).filter(
-      (subset) => subset.unicodeRange == null && (subset.scripts == null || subset.scripts.length === 0)
-    )
-    if (unconstrained.length === 0) return
+    if (hasSubsettedAvailableFonts) fontMap_[font] = true
+    return
   }
 
   for (const match of matches) {
@@ -1905,50 +1961,15 @@ const writeFontToFSImmediate = (uint8: Uint8Array, isFallback: boolean = true): 
   return success
 }
 
-const processAvailableFonts = (content: string): void => {
-  if (!availableFonts) return
-  const isLargeFile = content.length > 500000
-
-  if (isLargeFile) {
-    const stylesMatch = content.match(/\[V4\+?\s*Styles?\][^\[]*(?=\[|$)/i)
-    if (stylesMatch) {
-      const stylesSection = stylesMatch[0]
-      const styleFontMatches = stylesSection.matchAll(/^Style:[^,]*,([^,]+)/gm)
-      for (const match of styleFontMatches) {
-        findAvailableFonts(match[1].trim())
-      }
-    }
-
-    const eventsMatch = content.match(/\[Events\][\s\S]*/i)
-    if (eventsMatch) {
-      const eventsContent = eventsMatch[0]
-      const fnMatches = eventsContent.matchAll(/\\fn([^\\}]*?)[\\}]/g)
-      let count = 0
-      for (const match of fnMatches) {
-        findAvailableFonts(match[1])
-        if (++count >= 1000) break
-      }
-    }
-  } else {
-    const sections = parseAss(content, true)
-
-    for (let i = 0; i < sections.length; i++) {
-      for (let j = 0; j < sections[i].body.length; j++) {
-        const entry = sections[i].body[j]
-        if (entry.key === 'Style' && typeof entry.value === 'object' && !Array.isArray(entry.value)) {
-          findAvailableFonts((entry.value as Record<string, string>).Fontname)
-        }
-      }
-    }
-
-    const eventsMatch = content.match(/\[Events\][\s\S]*/i)
-    if (eventsMatch) {
-      const eventsContent = eventsMatch[0]
-      const fnMatches = eventsContent.matchAll(/\\fn([^\\}]*?)[\\}]/g)
-      for (const match of fnMatches) {
-        findAvailableFonts(match[1])
-      }
-    }
+const processAvailableFonts = (
+  content: string,
+  options?: { isFragment?: boolean; scanStyles?: boolean; scanFn?: boolean },
+  codepoints?: CodepointIndex
+): void => {
+  if (!availableFonts && !useLocalFonts) return
+  const families = extractAssFontFamilies(content, options)
+  for (const family of families) {
+    findAvailableFonts(family, codepoints)
   }
 }
 
@@ -1977,9 +1998,12 @@ const publishPartialTrack = (text: string): boolean => {
   return true
 }
 
-const scanAssFonts = (fragment: string): void => {
+const scanAssFonts = (
+  fragment: string,
+  options?: { isFragment?: boolean; scanStyles?: boolean; scanFn?: boolean; scanCodepoints?: boolean }
+): void => {
   if (!fragment) return
-  ingestSubtitleText(fragment)
+  ingestSubtitleText(fragment, options)
 }
 
 const rebuildCueTimes = (): void => {
@@ -2100,7 +2124,7 @@ const loadSubtitleUrl = async (
   isCurrent: () => boolean,
   onPartialTrack?: (text: string) => void,
   announcePartial = true
-): Promise<{ content: string; emittedPartialReady: boolean }> => {
+): Promise<{ content: string; emittedPartialReady: boolean; fontsScanned: boolean }> => {
   const decoder = new AssStreamDecoder()
   let emittedPartialReady = false
   let seenBytes = 0
@@ -2112,21 +2136,29 @@ const loadSubtitleUrl = async (
     if (debug) console.log('[AkariSub] Emitting partial_ready while the subtitle asset is still loading')
   }
 
-  const bytes = await fetchBoundedAsset(url, {
+  await fetchBoundedAsset(url, {
     maxBytes: maxSubtitleBytes,
     timeoutMs: SUBTITLE_FETCH_TIMEOUT_MS,
     signal,
     label: 'Subtitle',
+    collectBytes: false,
     onChunk: (chunk, info) => {
       if (!isCurrent()) return
       seenBytes = Math.max(seenBytes, info.offset + chunk.byteLength)
-      const { completeText, newComplete } = decoder.push(chunk)
-      scanAssFonts(newComplete)
+      const { newComplete } = decoder.push(chunk)
+      if (newComplete) {
+        scanAssFonts(newComplete, {
+          isFragment: true,
+          scanStyles: true,
+          scanFn: decoder.seenEvents,
+          scanCodepoints: decoder.seenEvents
+        })
+      }
       const moreComing = info.total != null && seenBytes < info.total
       if (!moreComing || emittedPartialReady) return
       if (!announcePartial) return
-      if (onPartialTrack && hasRenderableAssPrefix(completeText)) {
-        onPartialTrack(completeText)
+      if (onPartialTrack && decoder.hasRenderablePrefix) {
+        onPartialTrack(decoder.getCompleteText())
         emitPartialReady()
       } else if ((info.total ?? 0) > LARGE_SUBTITLE_BYTES) {
         emitPartialReady()
@@ -2138,7 +2170,17 @@ const loadSubtitleUrl = async (
     throw new DOMException('The operation was aborted.', 'AbortError')
   }
 
-  return { content: new TextDecoder('utf-8').decode(bytes), emittedPartialReady }
+  const { content, tail } = decoder.finishWithTail()
+  if (tail) {
+    scanAssFonts(tail, {
+      isFragment: true,
+      scanStyles: true,
+      scanFn: decoder.seenEvents,
+      scanCodepoints: decoder.seenEvents
+    })
+  }
+
+  return { content, emittedPartialReady, fontsScanned: true }
 }
 
 const finishTrackLoad = (requestId?: number): void => {
@@ -2229,7 +2271,7 @@ self.appendSubtitleData = ({ content }: { content: string | Uint8Array | ArrayBu
   const api = requireStreamingApi()
   assertStreamingPacket(content)
   assertStreamingCapacity()
-  ingestSubtitleText(contentToText(content))
+  ingestSubtitleText(contentToText(content), { isFragment: true })
   withProcessBytes(content, (ptr, size) => {
     api.processData(requireHandle(), ptr, size)
   })
@@ -2248,7 +2290,7 @@ self.appendSubtitleChunk = ({
   const api = requireStreamingApi()
   assertStreamingPacket(content)
   assertStreamingCapacity()
-  ingestSubtitleText(contentToText(content))
+  ingestSubtitleText(contentToText(content), { isFragment: true })
   const startMs = toLibassTimestampMs(start)
   const durationMs = toLibassTimestampMs(duration)
   withProcessBytes(content, (ptr, size) => {
@@ -2262,11 +2304,13 @@ self.appendEvents = ({ events }: { events: Partial<ASSEvent>[] }): void => {
   const handle = requireHandle()
   assertStreamingEventBatch(events)
   assertStreamingCapacity(events.length)
+  const texts: string[] = []
   for (const event of events) {
-    if (event.Text) ingestSubtitleText(event.Text)
+    if (event.Text) texts.push(event.Text)
     const index = api.allocEvent(handle)
     if (index >= 0) applyEventFields(index, event)
   }
+  if (texts.length > 0) ingestEventTexts(texts)
   afterStreamingMutation(true)
 }
 
@@ -3466,6 +3510,8 @@ self.init = async (data: any): Promise<void> => {
     }
 
     availableFonts = data.availableFonts
+    hasSubsettedAvailableFonts = availableFontsHaveSubsets(availableFonts)
+    hasAsciiUnicodeRangeSubsets = hasSubsettedAvailableFonts && availableFontsHaveAsciiUnicodeRange(availableFonts)
     lazyFonts = data.lazyFonts !== false
     debug = data.debug
     targetFps = data.targetFps || targetFps
@@ -3486,13 +3532,15 @@ self.init = async (data: any): Promise<void> => {
         const source = availableFonts?.[fontKey]
         if (!source) continue
         const matches = lazyFonts
-          ? matchFontSubsets(fontKey, source, neededFontScripts)
-          : normalizeFontFamilySource(source).map((subset, index) => ({
-              family: fontKey,
-              index,
-              subset,
-              identity: `${fontKey}#${index}`
-            }))
+          ? matchFontSubsets(fontKey, source, neededFontScripts, undefined, loadedFontSubsets)
+          : normalizeFontFamilySource(source)
+              .map((subset, index) => ({
+                family: fontKey,
+                index,
+                subset,
+                identity: subsetIdentity(fontKey, index, subset)
+              }))
+              .filter((match) => !loadedFontSubsets.has(match.identity))
         for (const match of matches) {
           if (loadedFontSubsets.has(match.identity)) continue
           const src = match.subset.src
@@ -3560,6 +3608,7 @@ self.init = async (data: any): Promise<void> => {
     let subContent = data.subContent
     let decryptedSubContent: Uint8Array | null = null
     let emittedPartialReady = false
+    let fontsAlreadyScanned = false
 
     if (data.encryptedSubContent) {
       protectedTrackContent = true
@@ -3572,6 +3621,7 @@ self.init = async (data: any): Promise<void> => {
         const loaded = await trackLifecycle.initialUrl(data.subUrl)
         subContent = loaded.content
         emittedPartialReady = loaded.emittedPartialReady
+        fontsAlreadyScanned = !!loaded.fontsScanned
       }
     }
 
@@ -3585,7 +3635,7 @@ self.init = async (data: any): Promise<void> => {
     }
 
     if (typeof subContent === 'string') {
-      ingestSubtitleText(subContent)
+      if (!fontsAlreadyScanned) ingestSubtitleText(subContent)
       if (clampPos) subContent = fixPlayRes(subContent)
       if (dropAllBlur) subContent = dropBlur(subContent)
     } else if (debug && (clampPos || dropAllBlur)) {
@@ -4212,7 +4262,7 @@ const readStyle = (index: number): ASSStyle => {
 }
 
 self.createEvent = ({ event }: { event: Partial<ASSEvent> }): void => {
-  if (event.Text) ingestSubtitleText(event.Text)
+  if (event.Text) ingestEventTexts([event.Text])
   const index = requireApi().allocEvent(requireHandle())
   if (index >= 0) applyEventFields(index, event)
   syncTotalEventsMetric()
@@ -4237,7 +4287,7 @@ self.getEvents = (): void => {
 }
 
 self.setEvent = ({ event, index }: { event: Partial<ASSEvent>; index: number }): void => {
-  if (event.Text) ingestSubtitleText(event.Text)
+  if (event.Text) ingestEventTexts([event.Text])
   applyEventFields(index, event)
   rebuildCueTimes()
   if (lastActiveCues.has(index)) lastActiveCues.set(index, readCueEvent(index))

@@ -111,10 +111,25 @@ export interface ASSSection {
   body: ASSBodyEntry[]
 }
 
+const EVENTS_HEADER_RE = /^\[events\]$/im
+
+/** Return the character offset of the `[Events]` section header line, or `-1` if absent. */
+export function findEventsHeaderIndex(content: string): number {
+  const match = EVENTS_HEADER_RE.exec(content)
+  return match ? match.index : -1
+}
+
 /** Parse ASS/SSA text into named sections. Stops before `[Events]` when `stopAtEvents` is set. */
 export function parseAss(content: string, stopAtEvents: boolean = false): ASSSection[] {
   const sections: ASSSection[] = []
-  const lines = content.split(/[\r\n]+/g)
+  let source = content
+  if (stopAtEvents) {
+    const eventsIdx = findEventsHeaderIndex(content)
+    if (eventsIdx !== -1) {
+      source = content.slice(0, eventsIdx)
+    }
+  }
+  const lines = source.split(/[\r\n]+/g)
   const lineCount = lines.length
   let format: string[] | null = null
   let currentSection: ASSSection | null = null
