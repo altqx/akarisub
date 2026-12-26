@@ -28,6 +28,11 @@ import {
   assertSubtitleBudget
 } from './subtitle-budget'
 import { createFontReloadScheduler } from './font-reload'
+import {
+  DEFAULT_MAX_RUNTIME_FONT_BYTES,
+  MAX_CONCURRENT_FONT_FETCHES,
+  createFontAcquisition
+} from './font-acquisition'
 
 import type {
   ASSEvent,
@@ -129,15 +134,11 @@ const pendingFontFamilies = new Set<string>()
 // Subtitle-driven font acquisition budgets.
 const MAX_FONT_FAMILIES_PER_TRACK = 256
 const MAX_LOCAL_FONT_REQUESTS_PER_TRACK = 32
-const MAX_RUNTIME_FONT_BYTES = 256 * 1024 * 1024
-const MAX_CONCURRENT_FONT_FETCHES = 4
+const MAX_RUNTIME_FONT_BYTES = DEFAULT_MAX_RUNTIME_FONT_BYTES
 const requestedFontFamilies = new Set<string>()
 const requestedLocalFonts = new Set<string>()
 const missingLocalFonts = new Set<string>()
-let runtimeFontBytes = 0
-let fontGeneration = 0
-let activeFontFetches = 0
-const queuedFontFetches: Array<() => void> = []
+let nativeFetch: typeof fetch | undefined
 const LOCAL_FONT_WAIT_MS = 5_000
 const FONT_WAIT_TIMEOUT_MS = 30_000
 let fontWaiters: Array<() => void> = []
@@ -1595,11 +1596,13 @@ const requireHandle = (): number => {
 
 // Fonts added via addFont are explicitly requested, so they should be attached (high priority).
 // A correlated acknowledgement prevents callers from treating rejected bytes as loaded.
-const readBoundedFontUrl = (url: string): Promise<Uint8Array> =>
+const readBoundedFontUrl = (url: string, signal?: AbortSignal): Promise<Uint8Array> =>
   fetchBoundedAsset(url, {
     maxBytes: MAX_FONT_BYTES,
     timeoutMs: FONT_FETCH_TIMEOUT_MS,
-    label: 'Font'
+    signal,
+    label: 'Font',
+    fetchImpl: nativeFetch
   })
 
 self.addFont = async ({ font, requestId }: { font: string | Uint8Array; requestId: number }): Promise<void> => {
@@ -1609,6 +1612,7 @@ self.addFont = async ({ font, requestId }: { font: string | Uint8Array; requestI
       return
     }
     const success = writeFontToFS(bytes, false)
+    if (success && typeof font === 'string') fontAcquisition.markLoadedUrl(font, true)
     postMessage({
       target: 'addFont',
       requestId,
@@ -1709,12 +1713,18 @@ self.localFontResult = ({ font, success }: { font: string; success: boolean }): 
   else missingLocalFonts.add(font)
 }
 
-/** Start a new font-acquisition generation: drop queued fetches and reset per-track budgets. */
+const fontAcquisition = createFontAcquisition({
+  fetchFont: readBoundedFontUrl,
+  admitFont: (bytes, isFallback) => writeFontToFS(bytes, isFallback),
+  maxConcurrent: MAX_CONCURRENT_FONT_FETCHES,
+  maxRuntimeBytes: MAX_RUNTIME_FONT_BYTES
+})
+
+/** Start a new font-acquisition generation: abort in-flight fetches, drop queued ones, and reset per-track budgets. */
 const resetFontAcquisition = (): void => {
-  fontGeneration++
   requestedFontFamilies.clear()
   requestedLocalFonts.clear()
-  for (const start of queuedFontFetches.splice(0)) start()
+  fontAcquisition.reset()
 }
 
 const findAvailableFonts = (font: string): void => {
@@ -1773,35 +1783,7 @@ const asyncWrite = (
   settled?: (success: boolean) => void
 ): void => {
   if (typeof font === 'string') {
-    const generation = fontGeneration
-    const run = (): void => {
-      if (generation !== fontGeneration) {
-        settled?.(false)
-        return
-      }
-      activeFontFetches++
-      void readBoundedFontUrl(font)
-        .then((fontData) => {
-          runtimeFontBytes += fontData.byteLength
-          if (runtimeFontBytes > MAX_RUNTIME_FONT_BYTES) {
-            runtimeFontBytes -= fontData.byteLength
-            throw new Error('Font budget exceeded')
-          }
-          const success = writeFontToFS(fontData, isFallback)
-          if (!success) runtimeFontBytes -= fontData.byteLength
-          settled?.(success)
-        })
-        .catch((error) => {
-          console.error(error)
-          settled?.(false)
-        })
-        .finally(() => {
-          activeFontFetches--
-          queuedFontFetches.shift()?.()
-        })
-    }
-    if (activeFontFetches < MAX_CONCURRENT_FONT_FETCHES) run()
-    else queuedFontFetches.push(run)
+    fontAcquisition.fetch(font, isFallback, settled)
   } else {
     const success = writeFontToFS(font, isFallback)
     settled?.(success)
@@ -2117,11 +2099,12 @@ const loadSubtitleUrl = async (
     timeoutMs: SUBTITLE_FETCH_TIMEOUT_MS,
     signal,
     label: 'Subtitle',
+    fetchImpl: nativeFetch,
     onChunk: (chunk, info) => {
       if (!isCurrent()) return
       seenBytes = Math.max(seenBytes, info.offset + chunk.byteLength)
       const { completeText, newComplete } = decoder.push(chunk)
-      scanAssFonts(newComplete)
+      if (akariSubHandle) scanAssFonts(newComplete)
       const moreComing = info.total != null && seenBytes < info.total
       if (!moreComing || emittedPartialReady) return
       if (!announcePartial) return
@@ -3277,12 +3260,95 @@ self.init = async (data: any): Promise<void> => {
     }
   }
 
-  const _fetch = self.fetch
-  const setWasmUrl = (wasmUrl: string): void => {
-    if ((WebAssembly as any).instantiateStreaming) {
-      self.fetch = (_: any) => _fetch(wasmUrl)
+  const _fetch = self.fetch.bind(self)
+  nativeFetch = _fetch
+
+  // Prepare startup asset configuration before launching WASM so glue, WASM,
+  // fallback fonts, subtitle URL, and attached fonts all download concurrently
+  // in 1 RTT instead of a 5-6 RTT serial waterfall.
+  availableFonts = data.availableFonts
+  lazyFonts = data.lazyFonts !== false
+  debug = data.debug
+  maxSubtitleBytes = data.maxSubtitleBytes ?? MAX_SUBTITLE_BYTES
+
+  const fallbackFonts: string[] = []
+  const fallbackFontKeys = new Set<string>()
+  if (data.fallbackFonts && data.fallbackFonts.length > 0) {
+    for (const font of data.fallbackFonts) {
+      const originalFont = font.trim()
+      const key = originalFont.toLowerCase()
+      if (key && !fallbackFontKeys.has(key)) {
+        fallbackFontKeys.add(key)
+        fallbackFonts.push(originalFont)
+      }
     }
   }
+
+  type SettledResult<T> = { ok: true; value: T } | { ok: false; error: unknown }
+  const settlePromise = <T>(promise: Promise<T>): Promise<SettledResult<T>> =>
+    promise.then(
+      (value) => ({ ok: true as const, value }),
+      (error) => ({ ok: false as const, error })
+    )
+
+  const startupFontFetches = new Map<string, Promise<SettledResult<Uint8Array>>>()
+  const prefetchStartupFont = (url: string): Promise<SettledResult<Uint8Array>> => {
+    let existing = startupFontFetches.get(url)
+    if (!existing) {
+      existing = settlePromise(readBoundedFontUrl(url))
+      startupFontFetches.set(url, existing)
+    }
+    return existing
+  }
+
+  // Stage A (concurrent): Kick off fallback font URL downloads immediately.
+  interface PrefetchedFallbackFont {
+    fontKey: string
+    identity: string
+    src: string | Uint8Array
+    fetchPromise?: Promise<SettledResult<Uint8Array>>
+  }
+  const prefetchedFallbackFonts: PrefetchedFallbackFont[] = []
+  for (const font of fallbackFonts) {
+    const fontLower = font.trim().toLowerCase()
+    const fontKey = fontLower.startsWith('@') ? fontLower.substring(1) : fontLower
+    const source = availableFonts?.[fontKey]
+    if (!source) continue
+    const matches = lazyFonts
+      ? matchFontSubsets(fontKey, source, neededFontScripts)
+      : normalizeFontFamilySource(source).map((subset, index) => ({
+          family: fontKey,
+          index,
+          subset,
+          identity: `${fontKey}#${index}`
+        }))
+    for (const match of matches) {
+      if (loadedFontSubsets.has(match.identity)) continue
+      const src = match.subset.src
+      prefetchedFallbackFonts.push({
+        fontKey,
+        identity: match.identity,
+        src,
+        fetchPromise: typeof src === 'string' ? prefetchStartupFont(src) : undefined
+      })
+    }
+  }
+
+  // Stage B (concurrent): Kick off initial subtitle URL download immediately.
+  const prefetchedSubUrl: Promise<SettledResult<{ content: string; emittedPartialReady: boolean }>> | null =
+    !data.encryptedSubContent && !data.subContent && typeof data.subUrl === 'string' && data.subUrl
+      ? settlePromise(trackLifecycle.initialUrl(data.subUrl))
+      : null
+
+  // Stage C (concurrent): Kick off attached font URL downloads immediately.
+  interface PrefetchedAttachedFont {
+    font: string | Uint8Array
+    fetchPromise?: Promise<SettledResult<Uint8Array>>
+  }
+  const prefetchedAttachedFonts: PrefetchedAttachedFont[] = (data.fonts || []).map((font: string | Uint8Array) => ({
+    font,
+    fetchPromise: typeof font === 'string' ? prefetchStartupFont(font) : undefined
+  }))
 
   const restoreFetch = (): void => {
     self.fetch = _fetch
@@ -3290,11 +3356,40 @@ self.init = async (data: any): Promise<void> => {
 
   const loadWasm = async (wasmUrl: string, glueUrl?: string): Promise<AkariSubModule> => {
     const jsGlueUrl = glueUrl || glueUrlFromWasmUrl(wasmUrl)
-    const glue = (await import(/* @vite-ignore */ jsGlueUrl)) as {
-      default: (opts?: Record<string, unknown>) => Promise<AkariSubModule>
+    const streamingSupported = !!(WebAssembly as any).instantiateStreaming
+    // Fetch the WASM binary concurrently with the JS glue module import.
+    const prefetchedWasm: Promise<Response> | null = streamingSupported ? _fetch(wasmUrl) : null
+    prefetchedWasm?.catch(() => {})
+    let wasmConsumed = false
+
+    let glue: { default: (opts?: Record<string, unknown>) => Promise<AkariSubModule> }
+    try {
+      glue = (await import(/* @vite-ignore */ jsGlueUrl)) as {
+        default: (opts?: Record<string, unknown>) => Promise<AkariSubModule>
+      }
+    } catch (error) {
+      if (prefetchedWasm && !wasmConsumed) {
+        void prefetchedWasm
+          .then((res) => res.body?.cancel().catch(() => {}))
+          .catch(() => {})
+      }
+      throw error
     }
+
     const WASM = glue.default
-    setWasmUrl(wasmUrl)
+    if (streamingSupported) {
+      self.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const reqUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (reqUrl === wasmUrl || reqUrl.endsWith('.wasm') || reqUrl.includes('.wasm?')) {
+          if (prefetchedWasm && !wasmConsumed) {
+            wasmConsumed = true
+            return prefetchedWasm
+          }
+          return _fetch(wasmUrl)
+        }
+        return _fetch(input, init)
+      }
+    }
     try {
       return await WASM({
         mainScriptUrlOrBlob: jsGlueUrl,
@@ -3307,10 +3402,15 @@ self.init = async (data: any): Promise<void> => {
           }
           return path
         },
-        wasm: !(WebAssembly as any).instantiateStreaming ? (read_(wasmUrl, true) as ArrayBuffer) : undefined
+        wasm: !streamingSupported ? (read_(wasmUrl, true) as ArrayBuffer) : undefined
       })
     } finally {
       restoreFetch()
+      if (prefetchedWasm && !wasmConsumed) {
+        void prefetchedWasm
+          .then((res) => res.body?.cancel().catch(() => {}))
+          .catch(() => {})
+      }
     }
   }
 
@@ -3365,19 +3465,6 @@ self.init = async (data: any): Promise<void> => {
       atlasReset: Module._akarisub_atlas_reset,
       setBlendThreads: Module._akarisub_set_blend_threads,
       getBlendThreads: Module._akarisub_get_blend_threads
-    }
-
-    const fallbackFonts: string[] = []
-    const fallbackFontKeys = new Set<string>()
-    if (data.fallbackFonts && data.fallbackFonts.length > 0) {
-      for (const font of data.fallbackFonts) {
-        const originalFont = font.trim()
-        const key = originalFont.toLowerCase()
-        if (key && !fallbackFontKeys.has(key)) {
-          fallbackFontKeys.add(key)
-          fallbackFonts.push(originalFont)
-        }
-      }
     }
 
     try {
@@ -3475,45 +3562,37 @@ self.init = async (data: any): Promise<void> => {
     dropAllBlur = data.dropAllBlur
     clampPos = data.clampPos
 
-    // Load fallback fonts asynchronously to avoid blocking worker thread
-    // This is critical for mobile devices where sync XHR can cause timeouts
+    // Admit prefetched fallback fonts asynchronously in original order now that
+    // the live libass handle exists.
     const loadFallbackFontsAsync = async (): Promise<void> => {
       const fontPromises: Promise<void>[] = []
 
-      for (const font of fallbackFonts) {
-        const fontLower = font.trim().toLowerCase()
-        const fontKey = fontLower.startsWith('@') ? fontLower.substring(1) : fontLower
-        const source = availableFonts?.[fontKey]
-        if (!source) continue
-        const matches = lazyFonts
-          ? matchFontSubsets(fontKey, source, neededFontScripts)
-          : normalizeFontFamilySource(source).map((subset, index) => ({
-              family: fontKey,
-              index,
-              subset,
-              identity: `${fontKey}#${index}`
-            }))
-        for (const match of matches) {
-          if (loadedFontSubsets.has(match.identity)) continue
-          const src = match.subset.src
-          if (typeof src === 'string') {
-            const promise = readBoundedFontUrl(src)
-              .then((fontData) => {
-                const accepted = writeFontToFSImmediate(fontData, true)
-                if (accepted) {
-                  loadedFontSubsets.add(match.identity)
-                  fontMap_[fontKey] = true
-                  if (debug) console.log('[AkariSub] Loaded fallback font async:', fontKey)
-                }
-              })
-              .catch((error) => {
-                console.error('Failed to load fallback font:', fontKey, error)
-              })
-            fontPromises.push(promise)
-          } else if (writeFontToFSImmediate(src, true)) {
-            loadedFontSubsets.add(match.identity)
-            fontMap_[fontKey] = true
-          }
+      for (const item of prefetchedFallbackFonts) {
+        if (loadedFontSubsets.has(item.identity)) continue
+        if (typeof item.src === 'string' && item.fetchPromise) {
+          const srcUrl = item.src
+          const promise = item.fetchPromise.then((result) => {
+            if (!result.ok) {
+              console.error('Failed to load fallback font:', item.fontKey, result.error)
+              return
+            }
+            if (fontAcquisition.hasLoadedUrl(srcUrl, true)) {
+              loadedFontSubsets.add(item.identity)
+              fontMap_[item.fontKey] = true
+              return
+            }
+            const accepted = writeFontToFSImmediate(result.value, true)
+            if (accepted) {
+              fontAcquisition.markLoadedUrl(srcUrl, false)
+              loadedFontSubsets.add(item.identity)
+              fontMap_[item.fontKey] = true
+              if (debug) console.log('[AkariSub] Loaded fallback font async:', item.fontKey)
+            }
+          })
+          fontPromises.push(promise)
+        } else if (typeof item.src !== 'string' && writeFontToFSImmediate(item.src, true)) {
+          loadedFontSubsets.add(item.identity)
+          fontMap_[item.fontKey] = true
         }
       }
 
@@ -3547,8 +3626,8 @@ self.init = async (data: any): Promise<void> => {
       requireApi().setBlendThreads?.(akariSubHandle, 4)
     }
 
-    // Admission requires a live libass handle. Load fallback bytes only after
-    // creation so rejected files are never retained in MEMFS or fontMap_.
+    // Admission requires a live libass handle. Admit prefetched fallback bytes only
+    // after creation so rejected files are never retained in MEMFS or fontMap_.
     await loadFallbackFontsAsync()
 
     if (fallbackFonts.length > 0) {
@@ -3568,10 +3647,11 @@ self.init = async (data: any): Promise<void> => {
     } else {
       protectedTrackContent = false
       if (subContent) assertSubtitleBudget(subContent, maxSubtitleBytes)
-      if (!subContent && typeof data.subUrl === 'string' && data.subUrl) {
-        const loaded = await trackLifecycle.initialUrl(data.subUrl)
-        subContent = loaded.content
-        emittedPartialReady = loaded.emittedPartialReady
+      if (!subContent && prefetchedSubUrl) {
+        const subResult = await prefetchedSubUrl
+        if (!subResult.ok) throw subResult.error
+        subContent = subResult.value.content
+        emittedPartialReady = subResult.value.emittedPartialReady
       }
     }
 
@@ -3592,26 +3672,29 @@ self.init = async (data: any): Promise<void> => {
       console.warn('[AkariSub] Text rewrite options are skipped for protected binary subtitle content')
     }
 
-    // Load attached/preloaded fonts before ready to avoid runtime font churn during first playback.
+    // Admit prefetched attached/preloaded fonts before ready to avoid runtime font churn during first playback.
     let hasAttachedFonts = false
     const attachedFontPromises: Promise<void>[] = []
 
-    for (const font of data.fonts || []) {
-      if (typeof font === 'string') {
-        const promise = readBoundedFontUrl(font)
-          .then((fontData) => {
-            const accepted = writeFontToFSImmediate(fontData, false)
-            if (accepted) {
-              hasAttachedFonts = true
-              if (debug) console.log('[AkariSub] Loaded attached font async:', font)
-            }
-          })
-          .catch((error) => {
-            console.error('Failed to load attached font:', font, error)
-          })
+    for (const item of prefetchedAttachedFonts) {
+      if (typeof item.font === 'string' && item.fetchPromise) {
+        const fontUrl = item.font
+        const promise = item.fetchPromise.then((result) => {
+          if (!result.ok) {
+            console.error('Failed to load attached font:', fontUrl, result.error)
+            return
+          }
+          if (fontAcquisition.hasLoadedUrl(fontUrl, false)) return
+          const accepted = writeFontToFSImmediate(result.value, false)
+          if (accepted) {
+            fontAcquisition.markLoadedUrl(fontUrl, true)
+            hasAttachedFonts = true
+            if (debug) console.log('[AkariSub] Loaded attached font async:', fontUrl)
+          }
+        })
         attachedFontPromises.push(promise)
-      } else {
-        if (writeFontToFSImmediate(font, false)) hasAttachedFonts = true
+      } else if (typeof item.font !== 'string') {
+        if (writeFontToFSImmediate(item.font, false)) hasAttachedFonts = true
       }
     }
 

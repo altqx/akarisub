@@ -1659,6 +1659,11 @@ export default class AkariSub extends EventTarget {
 
   /** Register a font URL or file. Fonts larger than 32 MiB are rejected. */
   async addFont(font: string | Uint8Array): Promise<void> {
+    return this._addFontInternal(font, false)
+  }
+
+  /** @internal */
+  private async _addFontInternal(font: string | Uint8Array, transferOwnedBuffer: boolean): Promise<void> {
     this._bumpRenderEpoch()
     if (typeof font !== 'string' && font.byteLength > AkariSub.MAX_FONT_BYTES) {
       throw new Error('Font files are limited to 32 MiB')
@@ -1668,11 +1673,20 @@ export default class AkariSub extends EventTarget {
       (await Promise.race([this._loaded.then(() => true), this._destroyedSignal.then(() => false)]))
     if (!ready || this._destroyed) throw new Error('Renderer was destroyed before the font could be added')
     const requestId = this._nextFontRequestId++
+    const transferable =
+      transferOwnedBuffer &&
+      font instanceof Uint8Array &&
+      font.byteOffset === 0 &&
+      font.byteLength === font.buffer.byteLength &&
+      font.buffer instanceof ArrayBuffer
+        ? [font.buffer]
+        : undefined
     const result = await this._fetchFromWorker<{ success: boolean; error?: string }>({
       target: 'addFont',
       font,
       requestId,
-      timeoutMs: null
+      timeoutMs: null,
+      transferable
     })
     if (!result.success) throw new Error(result.error || 'The renderer rejected the font')
     this._syncVideoClock()
@@ -1785,6 +1799,14 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
+  private _replyLocalFontFailure(font: string): void {
+    if (this._destroyed) return
+    void this.sendMessage('localFontResult', { font, success: false }).catch((error) => {
+      if (!this._destroyed) console.warn('Local font result:', error)
+    })
+  }
+
+  /** @internal */
   private async _sendLocalFont(name: string): Promise<void> {
     let success = false
     try {
@@ -1792,7 +1814,8 @@ export default class AkariSub extends EventTarget {
       if (font) {
         const blob = await font.blob()
         const buffer = await blob.arrayBuffer()
-        await this.addFont(new Uint8Array(buffer))
+        // Transfer the freshly allocated ArrayBuffer zero-copy to the worker.
+        await this._addFontInternal(new Uint8Array(buffer), true)
         success = true
       }
     } catch (error) {
@@ -1809,17 +1832,25 @@ export default class AkariSub extends EventTarget {
   /** @internal */
   private _getLocalFont(data: { font: string }): void {
     try {
-      if (navigator?.permissions?.query) {
-        ;(navigator.permissions.query as any)({ name: 'local-fonts' }).then((permission: any) => {
-          if (permission.state === 'granted') {
-            void this._sendLocalFont(data.font)
-          }
-        })
+      if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+        ;(navigator.permissions.query as any)({ name: 'local-fonts' })
+          .then((permission: any) => {
+            if (permission?.state === 'granted') {
+              void this._sendLocalFont(data.font)
+            } else {
+              this._replyLocalFontFailure(data.font)
+            }
+          })
+          .catch((e: unknown) => {
+            console.warn('Local fonts API:', e)
+            this._replyLocalFontFailure(data.font)
+          })
       } else {
-        void this._sendLocalFont(data.font)
+        this._replyLocalFontFailure(data.font)
       }
     } catch (e) {
       console.warn('Local fonts API:', e)
+      this._replyLocalFontFailure(data.font)
     }
   }
 
