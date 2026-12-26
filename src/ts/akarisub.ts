@@ -121,6 +121,24 @@ interface CanvasSize {
   height: number
 }
 
+interface ComputedResizeLayout {
+  width: number
+  height: number
+  top: number
+  left: number
+  cssWidth: string | null
+  cssHeight: string | null
+  storageWidth: number
+  storageHeight: number
+}
+
+interface WorkerCanvasState {
+  width: number
+  height: number
+  storageWidth: number
+  storageHeight: number
+}
+
 const transferredCanvasSize = (canvas: OffscreenCanvas): CanvasSize => ({ width: canvas.width, height: canvas.height })
 
 // Firefox can composite a scheduled opacity swap with the old stage already
@@ -166,6 +184,8 @@ const isLikelyWebKit = (): boolean => {
 export default class AkariSub extends EventTarget {
   private static readonly MAX_PENDING_DEMANDS = 3
   private static readonly MAX_FONT_BYTES = 32 * 1024 * 1024
+  private static readonly RESIZE_DEBOUNCE_MS = 64
+  private static readonly RESIZE_MAX_WAIT_MS = 200
 
   private static _hasAlphaBug: boolean | null = null
   private static _hasBitmapBug: boolean | null = null
@@ -203,6 +223,12 @@ export default class AkariSub extends EventTarget {
   private _workerReady: boolean = false
   private _frameBufferReadyEvent: DeferredReadyEvent | null = null
   private _ro?: ResizeObserver
+  private _resizeDebounceTimer: ReturnType<typeof setTimeout> | null = null
+  private _pendingObservedResize: boolean = false
+  private _pendingResizeReady: boolean = false
+  private _resizeBurstStartedAt: number | null = null
+  private _lastObservedResizeCommitAt: number = -Infinity
+  private _lastWorkerCanvas: WorkerCanvasState | null = null
   private _worker: Worker
   private _pendingDemandTimes: DemandMetadata[] = []
   private _demandTimings = new Map<number, DemandTiming>()
@@ -451,7 +477,7 @@ export default class AkariSub extends EventTarget {
     this.renderAhead = options.renderAhead ?? DEFAULT_RENDER_AHEAD
     this.framePrefetch = Math.max(0, Math.min(24, Math.floor(options.framePrefetch ?? 2)))
 
-    this._boundResize = this.resize.bind(this)
+    this._boundResize = () => this.resize()
     this._boundTimeUpdate = this._timeupdate.bind(this)
     this._boundSetRate = () => this._syncVideoClock(new Event('ratechange'))
     this._boundUpdateColorSpace = this._updateColorSpace.bind(this)
@@ -1123,6 +1149,7 @@ export default class AkariSub extends EventTarget {
       if (this._ctx && filter && filter !== 'none') this._ctx.filter = filter
     }
 
+    this._lastWorkerCanvas = null
     if (this._video) this.resize(0, 0, 0, 0, true)
   }
 
@@ -1147,19 +1174,11 @@ export default class AkariSub extends EventTarget {
     return this._canvas
   }
 
-  /**
-   * Resize the overlay canvas.
-   *
-   * When `width` or `height` is `0` and a video is attached, the overlay is
-   * fitted to the letterboxed video rectangle.
-   */
-  resize(
-    width: number = 0,
-    height: number = 0,
-    top: number = 0,
-    left: number = 0,
-    force: boolean = this._video?.paused ?? false
-  ): void {
+  /** @internal */
+  private _computeResizeLayout(width: number, height: number, top: number, left: number): ComputedResizeLayout {
+    let cssWidth: string | null = null
+    let cssHeight: string | null = null
+
     if ((!width || !height) && this._video) {
       const videoSize = getVideoPosition(this._video)
       let renderSize: { width: number; height: number }
@@ -1192,8 +1211,8 @@ export default class AkariSub extends EventTarget {
         left = videoSize.x
       }
 
-      this._canvas.style.width = videoSize.width + 'px'
-      this._canvas.style.height = videoSize.height + 'px'
+      cssWidth = videoSize.width + 'px'
+      cssHeight = videoSize.height + 'px'
     } else if ((!width || !height) && this._videoFrameClock) {
       const renderSize = computeCanvasSize(
         this._videoFrameClock.width,
@@ -1206,14 +1225,73 @@ export default class AkariSub extends EventTarget {
       height = renderSize.height
     }
 
-    this._canvas.style.top = top + 'px'
-    this._canvas.style.left = left + 'px'
-    this._presentation.layout(stage => this._syncStagedCanvasLayout(stage))
-
     // Explicit resize calls can also supply fractional CSS/DPR dimensions.
     // Keep canvas storage, GPU uploads and worker snapshots on the same size.
     width = Math.max(0, Math.floor(width))
     height = Math.max(0, Math.floor(height))
+
+    const storageWidth = this._videoWidth || this._video?.videoWidth || width || this._canvasctrl.width || 0
+    const storageHeight = this._videoHeight || this._video?.videoHeight || height || this._canvasctrl.height || 0
+
+    return { width, height, top, left, cssWidth, cssHeight, storageWidth, storageHeight }
+  }
+
+  /** @internal */
+  private _applyResizeCssLayout(layout: ComputedResizeLayout): boolean {
+    const style = this._canvas.style
+    let changed = false
+
+    if (layout.cssWidth !== null && style.width !== layout.cssWidth) {
+      style.width = layout.cssWidth
+      changed = true
+    }
+    if (layout.cssHeight !== null && style.height !== layout.cssHeight) {
+      style.height = layout.cssHeight
+      changed = true
+    }
+
+    const topCss = layout.top + 'px'
+    const leftCss = layout.left + 'px'
+    if (style.top !== topCss) {
+      style.top = topCss
+      changed = true
+    }
+    if (style.left !== leftCss) {
+      style.left = leftCss
+      changed = true
+    }
+
+    if (changed) {
+      this._presentation.layout((stage) => this._syncStagedCanvasLayout(stage))
+    }
+
+    return changed
+  }
+
+  /** @internal */
+  private _needsWorkerCanvasUpdate(layout: ComputedResizeLayout, explicitForce: boolean): boolean {
+    if (explicitForce) return true
+    const { width, height, storageWidth, storageHeight } = layout
+    if (width > 0 && height > 0 && (this._canvasctrl.width !== width || this._canvasctrl.height !== height)) {
+      return true
+    }
+    const last = this._lastWorkerCanvas
+    if (!last) return true
+    return (
+      !Object.is(last.width, width) ||
+      !Object.is(last.height, height) ||
+      !Object.is(last.storageWidth, storageWidth) ||
+      !Object.is(last.storageHeight, storageHeight)
+    )
+  }
+
+  /** @internal */
+  private _commitResizeBackingStore(
+    layout: ComputedResizeLayout,
+    force: boolean,
+    observedCommitAt?: number
+  ): void {
+    const { width, height, storageWidth, storageHeight } = layout
 
     if (width > 0 && height > 0 && (this._canvasctrl.width !== width || this._canvasctrl.height !== height)) {
       this._bumpRenderEpoch()
@@ -1225,14 +1303,22 @@ export default class AkariSub extends EventTarget {
       this._gpuRenderer.updateSize(width, height)
     }
 
+    // sendMessage('canvas', ...) drops pre-ready messages when a video is attached;
+    // avoid claiming the busy slot or caching worker state until the worker can receive it.
+    if (this._workerReady === false && this._video) {
+      return
+    }
+
     if (force && this.busy === false) {
       this.busy = true
     } else {
       force = false
     }
 
-    const storageWidth = this._videoWidth || this._video?.videoWidth || width || this._canvasctrl.width || 0
-    const storageHeight = this._videoHeight || this._video?.videoHeight || height || this._canvasctrl.height || 0
+    this._lastWorkerCanvas = { width, height, storageWidth, storageHeight }
+    if (observedCommitAt !== undefined) {
+      this._lastObservedResizeCommitAt = observedCommitAt
+    }
 
     this.sendMessage('canvas', {
       width,
@@ -1244,6 +1330,119 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
+  private _cancelPendingResize(): void {
+    if (this._resizeDebounceTimer != null) {
+      clearTimeout(this._resizeDebounceTimer)
+      this._resizeDebounceTimer = null
+    }
+    this._pendingObservedResize = false
+    this._pendingResizeReady = false
+    this._resizeBurstStartedAt = null
+  }
+
+  /** @internal */
+  private _scheduleObservedResizeTimer(): void {
+    if (this._resizeDebounceTimer != null) {
+      clearTimeout(this._resizeDebounceTimer)
+    }
+    this._resizeDebounceTimer = setTimeout(() => this._onObservedResizeTimer(), AkariSub.RESIZE_DEBOUNCE_MS)
+  }
+
+  /** @internal */
+  private _shouldFlushObservedResize(): boolean {
+    if (!this._pendingObservedResize || this._destroyed) return false
+    if (this._pendingResizeReady) return true
+    const burstStart = this._resizeBurstStartedAt
+    return burstStart != null && performance.now() - burstStart >= AkariSub.RESIZE_MAX_WAIT_MS
+  }
+
+  /** @internal */
+  private _onObservedResizeTimer(): void {
+    this._resizeDebounceTimer = null
+    if (this._destroyed || !this._pendingObservedResize) return
+    if (this.busy) {
+      this._pendingResizeReady = true
+      return
+    }
+    this._flushObservedResize()
+  }
+
+  /** @internal */
+  private _flushObservedResize(): void {
+    this._cancelPendingResize()
+    if (this._destroyed || !this._video) return
+
+    const layout = this._computeResizeLayout(0, 0, 0, 0)
+    this._applyResizeCssLayout(layout)
+    if (!this._needsWorkerCanvasUpdate(layout, false)) return
+
+    this._commitResizeBackingStore(layout, this._video.paused ?? false, performance.now())
+  }
+
+  /** @internal */
+  private _handleResizeObserver(): void {
+    if (this._destroyed || !this._video) return
+
+    const layout = this._computeResizeLayout(0, 0, 0, 0)
+    this._applyResizeCssLayout(layout)
+
+    if (!this._needsWorkerCanvasUpdate(layout, false)) {
+      if (this._pendingObservedResize) this._cancelPendingResize()
+      return
+    }
+
+    const now = performance.now()
+    const lastCommit = this._lastObservedResizeCommitAt ?? -Infinity
+    const inRecentWindow = this._pendingObservedResize || now - lastCommit < AkariSub.RESIZE_DEBOUNCE_MS
+
+    if (!inRecentWindow) {
+      if (!this.busy) {
+        this._commitResizeBackingStore(layout, this._video.paused ?? false, now)
+        return
+      }
+      this._pendingObservedResize = true
+      this._pendingResizeReady = true
+      this._resizeBurstStartedAt = now
+      this._scheduleObservedResizeTimer()
+      return
+    }
+
+    this._pendingObservedResize = true
+    if (this._resizeBurstStartedAt == null) {
+      this._resizeBurstStartedAt = now
+    }
+
+    if (now - this._resizeBurstStartedAt >= AkariSub.RESIZE_MAX_WAIT_MS) {
+      if (!this.busy) {
+        this._cancelPendingResize()
+        this._commitResizeBackingStore(layout, this._video.paused ?? false, now)
+        return
+      }
+      this._pendingResizeReady = true
+    }
+
+    this._scheduleObservedResizeTimer()
+  }
+
+  /**
+   * Resize the overlay canvas.
+   *
+   * When `width` or `height` is `0` and a video is attached, the overlay is
+   * fitted to the letterboxed video rectangle.
+   */
+  resize(width: number = 0, height: number = 0, top: number = 0, left: number = 0, force?: boolean): void {
+    this._cancelPendingResize()
+
+    const explicitForce = force === true
+    const layout = this._computeResizeLayout(width, height, top, left)
+    this._applyResizeCssLayout(layout)
+    if (!this._needsWorkerCanvasUpdate(layout, explicitForce)) return
+
+    const effectiveForce = force ?? (this._video?.paused ?? false)
+    this._commitResizeBackingStore(layout, effectiveForce)
+  }
+
+  /** @internal */
   private _timeupdate(event: Event): void {
     this._syncVideoClock(event)
   }
@@ -1252,6 +1451,8 @@ export default class AkariSub extends EventTarget {
   setVideo(video: HTMLVideoElement): void {
     if (video instanceof HTMLVideoElement) {
       this._removeListeners()
+      this._lastWorkerCanvas = null
+      this._lastObservedResizeCommitAt = -Infinity
       this._videoFrameClock = null
       this._video = video
       this._playstate = video.paused || video.ended
@@ -1287,7 +1488,7 @@ export default class AkariSub extends EventTarget {
       this._syncVideoClock()
 
       if (typeof ResizeObserver !== 'undefined') {
-        if (!this._ro) this._ro = new ResizeObserver(() => this.resize())
+        if (!this._ro) this._ro = new ResizeObserver(() => this._handleResizeObserver())
         this._ro.observe(video)
       }
     } else {
@@ -1838,6 +2039,7 @@ export default class AkariSub extends EventTarget {
 
   /** @internal */
   private _finishWorkerSlot(): void {
+    let nextDemand: DemandMetadata | undefined
     if (this._pendingDemandTimes.length > 0) {
       if (this._pendingDemandTimes.length > 1) {
         const latestDemand = this._pendingDemandTimes[this._pendingDemandTimes.length - 1]
@@ -1846,12 +2048,21 @@ export default class AkariSub extends EventTarget {
         this._pendingDemandTimes.push(latestDemand)
       }
 
-      const nextDemand = this._pendingDemandTimes.shift()
-      if (nextDemand) {
-        if (!this._tryPresentPreparedDemand(nextDemand)) {
-          this._demandRender(nextDemand)
-          return
-        }
+      nextDemand = this._pendingDemandTimes.shift()
+    }
+
+    if (this._shouldFlushObservedResize()) {
+      this.busy = false
+      this._flushObservedResize()
+      if (this.busy) return
+      if (nextDemand) nextDemand.force = true
+    }
+
+    if (nextDemand) {
+      if (!this._tryPresentPreparedDemand(nextDemand)) {
+        this.busy = true
+        this._demandRender(nextDemand)
+        return
       }
     }
 
@@ -2760,6 +2971,7 @@ export default class AkariSub extends EventTarget {
     this.sendMessage('detachOffscreen')
     this.busy = false
     this._pendingDemandTimes.length = 0
+    this._lastWorkerCanvas = null
     this.resize(0, 0, 0, 0, true)
   }
 
@@ -2796,6 +3008,7 @@ export default class AkariSub extends EventTarget {
       },
       [offscreenCanvas]
     )
+    this._lastWorkerCanvas = null
     this.resize(0, 0, 0, 0, true)
   }
 
@@ -3105,6 +3318,7 @@ export default class AkariSub extends EventTarget {
   /** @internal */
   private _ready(): void {
     this._workerReady = true
+    this._lastWorkerCanvas = null
     this._init()
 
     if (this._video || this._videoFrameClock) {
@@ -3442,6 +3656,7 @@ export default class AkariSub extends EventTarget {
 
   /** @internal */
   private _removeListeners(): void {
+    this._cancelPendingResize()
     this._cancelRVFC()
 
     if (this._video) {
@@ -3474,6 +3689,9 @@ export default class AkariSub extends EventTarget {
     const error = err ? this._error(err) : undefined
 
     if (this._destroyed) return error
+
+    this._cancelPendingResize()
+    this._ro?.disconnect?.()
 
     if (this._refreshRafHandle != null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this._refreshRafHandle)

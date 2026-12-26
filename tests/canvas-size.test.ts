@@ -28,7 +28,7 @@ describe('subtitle canvas pixel dimensions', () => {
     })
   })
 
-  test('sends identical integer sizes to the canvas, GPU and worker on repeated explicit resize', () => {
+  test('sends identical integer sizes to the canvas, GPU and worker and skips redundant no-op resize', () => {
     const renderer = Object.create(AkariSub.prototype) as any
     let width = 0
     let height = 0
@@ -53,6 +53,7 @@ describe('subtitle canvas pixel dimensions', () => {
     Object.assign(renderer, {
       _canvas: canvas,
       _canvasctrl: canvas,
+      busy: false,
 
       _gpuRenderer: { updateSize: (w: number, h: number) => gpuSizes.push([w, h]) },
       _videoWidth: 1920,
@@ -63,7 +64,10 @@ describe('subtitle canvas pixel dimensions', () => {
 
     // Fractional sizes observed with Windows display scaling/browser zoom.
     renderer.resize(1569.287640094757, 883.0136204957962, 2.5, 3.25, false)
+    // Identical second call with force=false is a no-op and must not resend to GPU/worker.
     renderer.resize(1569.287640094757, 883.0136204957962, 2.5, 3.25, false)
+    // Explicit force=true still sends the integer dimensions without bumping epoch again.
+    renderer.resize(1569.287640094757, 883.0136204957962, 2.5, 3.25, true)
 
     expect(epochs).toBe(1)
     expect([canvas.width, canvas.height]).toEqual([1569, 883])
@@ -71,12 +75,16 @@ describe('subtitle canvas pixel dimensions', () => {
       [1569, 883],
       [1569, 883]
     ])
-    expect(messages).toEqual(
-      [0, 1].map(() => ({
+    expect(messages).toEqual([
+      {
         target: 'canvas',
         data: { width: 1569, height: 883, videoWidth: 1920, videoHeight: 1080, force: false }
-      }))
-    )
+      },
+      {
+        target: 'canvas',
+        data: { width: 1569, height: 883, videoWidth: 1920, videoHeight: 1080, force: true }
+      }
+    ])
     expect(canvas.style).toEqual({ top: '2.5px', left: '3.25px' })
   })
 })
