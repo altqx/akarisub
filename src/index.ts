@@ -74,6 +74,8 @@ export {
   getBitmapBug,
   getColorSpaceFilterUrl,
   getColorMatrix3,
+  applyColorMatrixToRgba,
+  isIdentityColorMatrix,
   colorMatrix3ColumnMajor,
   getWasmUrl,
   getWasmGlueUrl,
@@ -97,6 +99,7 @@ export {
 } from './wrapper'
 
 export {
+  CodepointIndex,
   collectUnicodeScripts,
   collectUnicodeScriptsFromAss,
   expandScriptAlias,

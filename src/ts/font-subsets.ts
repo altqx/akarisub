@@ -1,13 +1,13 @@
 import type { FontBytes, FontFamilySource, FontSubsetSource } from './types'
 import {
+  CodepointIndex,
   collectUnicodeScriptsFromAss,
   codepointsOverlapRanges,
-  expandScriptList,
-  mergeScriptSets,
   parseUnicodeRange,
-  scriptsOverlap,
+  scriptAliasesOverlap,
   type UnicodeRange
 } from './unicode-scripts'
+import { findEventsHeaderIndex } from './utils'
 
 export type { FontFamilySource, FontSubsetSource }
 
@@ -42,6 +42,136 @@ export const fontFamilyHasSubsets = (value: unknown): boolean => {
   return subsets.some((subset) => subset.unicodeRange != null || (subset.scripts != null && subset.scripts.length > 0))
 }
 
+/** Return true when any family in `availableFonts` declares `unicodeRange` or `scripts` subsets. */
+export const availableFontsHaveSubsets = (availableFonts: AvailableFontsMap | null | undefined): boolean => {
+  if (!availableFonts) return false
+  for (const key in availableFonts) {
+    if (Object.prototype.hasOwnProperty.call(availableFonts, key) && fontFamilyHasSubsets(availableFonts[key])) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Return true when any subset in `availableFonts` declares a `unicodeRange` touching ASCII (`< 0x80`). */
+export const availableFontsHaveAsciiUnicodeRange = (availableFonts: AvailableFontsMap | null | undefined): boolean => {
+  if (!availableFonts) return false
+  for (const key in availableFonts) {
+    if (!Object.prototype.hasOwnProperty.call(availableFonts, key)) continue
+    const subsets = normalizeFontFamilySource(availableFonts[key])
+    for (let i = 0; i < subsets.length; i++) {
+      const rangeStr = subsets[i].unicodeRange
+      if (!rangeStr) continue
+      const ranges = parseUnicodeRange(rangeStr)
+      if (ranges.length > 0 && ranges[0][0] < 0x80) return true
+    }
+  }
+  return false
+}
+
+export const normalizeFontFamilyKey = (name: string): string => {
+  let normalized = name.trim().toLowerCase()
+  if (normalized.startsWith('@')) normalized = normalized.substring(1).trim()
+  return normalized
+}
+
+const STYLES_SECTION_RE = /^\[v4\+?\s*styles?\][ \t]*$/im
+const NEXT_SECTION_RE = /[\r\n]\[[^\r\n\]]+\]/g
+const FRAGMENT_STYLE_LINE_RE = /^Style:[^,\r\n]*,([^,\r\n]+)/gm
+const FN_OVERRIDE_RE = /\\fn([^\\}\r\n]+)(?=[\\}])/g
+
+const scanFnOverrideFonts = (text: string, startIdx: number, out: Set<string>): void => {
+  FN_OVERRIDE_RE.lastIndex = startIdx
+  let match: RegExpExecArray | null
+  while ((match = FN_OVERRIDE_RE.exec(text))) {
+    const key = normalizeFontFamilyKey(match[1])
+    if (key) out.add(key)
+  }
+}
+
+const extractStylesSectionFonts = (content: string, out: Set<string>): boolean => {
+  const stylesMatch = STYLES_SECTION_RE.exec(content)
+  if (!stylesMatch) return false
+  const bodyStart = stylesMatch.index + stylesMatch[0].length
+  NEXT_SECTION_RE.lastIndex = bodyStart
+  const nextMatch = NEXT_SECTION_RE.exec(content)
+  const bodyEnd = nextMatch ? nextMatch.index : content.length
+  const stylesBody = content.slice(bodyStart, bodyEnd)
+
+  let fontnameCol = 1
+  const lines = stylesBody.split(/[\r\n]+/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (!line) continue
+    if (line.startsWith('Format:')) {
+      const cols = line.slice(7).split(',')
+      for (let c = 0; c < cols.length; c++) {
+        if (cols[c].trim().toLowerCase() === 'fontname') {
+          fontnameCol = c
+          break
+        }
+      }
+    } else if (line.startsWith('Style:')) {
+      const cols = line.slice(6).split(',')
+      if (fontnameCol < cols.length) {
+        const key = normalizeFontFamilyKey(cols[fontnameCol])
+        if (key) out.add(key)
+      }
+    }
+  }
+  return true
+}
+
+/**
+ * Extract deduplicated normalized font family names from ASS content or a
+ * line-aligned streaming fragment without allocating a full `[Events]` copy.
+ */
+export const extractAssFontFamilies = (
+  content: string,
+  options?: { isFragment?: boolean; scanStyles?: boolean; scanFn?: boolean }
+): Set<string> => {
+  const out = new Set<string>()
+  if (!content) return out
+  const isFragment = options?.isFragment ?? false
+  const scanStyles = options?.scanStyles ?? true
+  const scanFn = options?.scanFn ?? true
+
+  if (scanStyles && content.includes('Style:')) {
+    const foundSection = extractStylesSectionFonts(content, out)
+    if (!foundSection && isFragment) {
+      FRAGMENT_STYLE_LINE_RE.lastIndex = 0
+      let match: RegExpExecArray | null
+      while ((match = FRAGMENT_STYLE_LINE_RE.exec(content))) {
+        const key = normalizeFontFamilyKey(match[1])
+        if (key) out.add(key)
+      }
+    }
+  }
+
+  if (scanFn) {
+    const eventsIdx = findEventsHeaderIndex(content)
+    if (eventsIdx !== -1) {
+      scanFnOverrideFonts(content, eventsIdx, out)
+    } else if (isFragment && content.includes('\\fn')) {
+      scanFnOverrideFonts(content, 0, out)
+    }
+  }
+
+  return out
+}
+
+/** Extract deduplicated normalized `\\fn` font family names from raw event texts. */
+export const extractEventFontFamilies = (texts: readonly string[]): Set<string> => {
+  const out = new Set<string>()
+  for (let i = 0; i < texts.length; i++) {
+    const text = texts[i]
+    if (text && text.includes('\\fn')) {
+      scanFnOverrideFonts(text, 0, out)
+    }
+  }
+  return out
+}
+
 export const subsetIdentity = (family: string, index: number, subset: FontSubsetSource): string => {
   const src = subset.src
   if (typeof src === 'string') return `${family}#${index}:${src}`
@@ -62,22 +192,26 @@ const subsetHasConstraints = (subset: FontSubsetSource): boolean => {
 /**
  * A subset with no range/script constraints is the whole font and always
  * loads. Constrained slices load when they overlap `neededScripts` or
- * `text`.
+ * `text` (or a pre-built `CodepointIndex`).
  */
 export const subsetMatchesNeed = (
   subset: FontSubsetSource,
   neededScripts: ReadonlySet<string>,
-  text?: string
+  text?: string | CodepointIndex
 ): boolean => {
   if (!subsetHasConstraints(subset)) return true
 
-  const offeredScripts = expandScriptList(subset.scripts)
-  if (scriptsOverlap(neededScripts, offeredScripts)) return true
+  if (scriptAliasesOverlap(neededScripts, subset.scripts)) return true
 
   if (subset.unicodeRange) {
     const ranges = parseUnicodeRange(subset.unicodeRange)
-    if (text && codepointsOverlapRanges(text, ranges)) return true
-    if (!text && unicodeRangesCoverScripts(ranges, neededScripts)) return true
+    if (text instanceof CodepointIndex) {
+      if (text.overlapsRanges(ranges)) return true
+    } else if (text) {
+      if (codepointsOverlapRanges(text, ranges, true)) return true
+    } else if (unicodeRangesCoverScripts(ranges, neededScripts)) {
+      return true
+    }
   }
 
   return false
@@ -110,8 +244,9 @@ const unicodeRangesCoverScripts = (ranges: readonly UnicodeRange[], neededScript
   for (const script of neededScripts) {
     const codepoint = SCRIPT_PROBE_CODEPOINTS[script]
     if (codepoint == null) continue
-    for (const [start, end] of ranges) {
-      if (codepoint >= start && codepoint <= end) return true
+    for (let i = 0; i < ranges.length; i++) {
+      const range = ranges[i]
+      if (codepoint >= range[0] && codepoint <= range[1]) return true
     }
   }
   return false
@@ -119,24 +254,52 @@ const unicodeRangesCoverScripts = (ranges: readonly UnicodeRange[], neededScript
 
 /**
  * Pick the slices of `family` that should be fetched for the current
- * scripts/text. Unconstrained sources always match.
+ * scripts/text. Unconstrained sources always match. Already-loaded subset
+ * identities in `loadedIdentities` are skipped before range matching.
  */
 export const matchFontSubsets = (
   family: string,
   source: unknown,
   neededScripts: ReadonlySet<string>,
-  text?: string
+  text?: string | CodepointIndex,
+  loadedIdentities?: ReadonlySet<string>
 ): FontSubsetMatch[] => {
   const subsets = normalizeFontFamilySource(source)
   const matches: FontSubsetMatch[] = []
-  for (const [index, subset] of subsets.entries()) {
-    if (!subsetMatchesNeed(subset, neededScripts, text)) continue
-    matches.push({
-      family,
-      index,
-      subset,
-      identity: subsetIdentity(family, index, subset)
-    })
+  let index: CodepointIndex | undefined = text instanceof CodepointIndex ? text : undefined
+  const rawText = typeof text === 'string' && text.length > 0 ? text : undefined
+
+  for (let i = 0; i < subsets.length; i++) {
+    const subset = subsets[i]
+    const identity = subsetIdentity(family, i, subset)
+    if (loadedIdentities?.has(identity)) continue
+
+    if (!subsetHasConstraints(subset)) {
+      matches.push({ family, index: i, subset, identity })
+      continue
+    }
+
+    if (scriptAliasesOverlap(neededScripts, subset.scripts)) {
+      matches.push({ family, index: i, subset, identity })
+      continue
+    }
+
+    if (subset.unicodeRange) {
+      const ranges = parseUnicodeRange(subset.unicodeRange)
+      if (ranges.length === 0) continue
+      if (index) {
+        if (index.overlapsRanges(ranges)) {
+          matches.push({ family, index: i, subset, identity })
+        }
+      } else if (rawText) {
+        index = CodepointIndex.fromAss(rawText)
+        if (index.overlapsRanges(ranges)) {
+          matches.push({ family, index: i, subset, identity })
+        }
+      } else if (unicodeRangesCoverScripts(ranges, neededScripts)) {
+        matches.push({ family, index: i, subset, identity })
+      }
+    }
   }
   return matches
 }
@@ -146,7 +309,7 @@ export const collectNeededScripts = (
   previous: ReadonlySet<string> = new Set(['latn'])
 ): Set<string> => {
   const scripts = new Set<string>(previous)
-  mergeScriptSets(scripts, collectUnicodeScriptsFromAss(text))
+  collectUnicodeScriptsFromAss(text, scripts)
   return scripts
 }
 

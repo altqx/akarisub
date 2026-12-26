@@ -207,6 +207,35 @@ describe('worker WebGPU raw ASS renderer', () => {
     expect(canvas.contextRequests).toBe(0)
   })
 
+  test('rejects software/fallback WebGPU adapters without binding the canvas', async () => {
+    const softwareAdapters = [
+      { isFallbackAdapter: true, requestDevice: async () => fakeDevice().device },
+      { info: { isFallbackAdapter: true }, requestDevice: async () => fakeDevice().device },
+      { info: { architecture: 'swiftshader', description: '' }, requestDevice: async () => fakeDevice().device },
+      { info: { description: 'Google SwiftShader' }, requestDevice: async () => fakeDevice().device },
+      { info: { description: 'llvmpipe (LLVM 17.0.6, 256 bits)' }, requestDevice: async () => fakeDevice().device },
+      { info: { description: 'lavapipe' }, requestDevice: async () => fakeDevice().device },
+      { info: { description: 'Microsoft Basic Render Driver' }, requestDevice: async () => fakeDevice().device }
+    ]
+    for (const adapter of softwareAdapters) {
+      let requestedDevice = false
+      install(navigator, 'gpu', {
+        requestAdapter: async () => ({
+          ...adapter,
+          requestDevice: async () => {
+            requestedDevice = true
+            return fakeDevice().device
+          }
+        }),
+        getPreferredCanvasFormat: () => 'bgra8unorm'
+      })
+      const { ok, canvas } = await initRenderer()
+      expect(ok).toBe(false)
+      expect(requestedDevice).toBe(false)
+      expect(canvas.contextRequests).toBe(0)
+    }
+  })
+
   test('leaves the canvas free when a probe canvas loses the device', async () => {
     let probes = 0
     install(
@@ -533,6 +562,24 @@ describe('worker WebGPU raw ASS renderer', () => {
     device.calls.length = 0
     renderer.renderAtlas(frame({ pixelsChanged: false, instancesChanged: false }), heapWithInstances(), 640, 360)
     expect(named(device, 'writeTexture')).toHaveLength(1)
+    renderer.destroy()
+  })
+
+  test('avoids per-frame reallocation oscillation when alternating orthogonal large and multi-page extents', async () => {
+    const { renderer } = await initRenderer()
+    const device = devices[0]
+    device.calls.length = 0
+
+    // Two incompatible extents whose union (4096x4096x32 = 512 MiB) exceeds 256 MiB,
+    // while both textures together (128 MiB + 128 MiB = 256 MiB) fit the budget.
+    const r = renderer as any
+    for (let i = 0; i < 10; i++) {
+      r._ensureTexture(4096, 4096, 8)
+      r._ensureTexture(4096, 1024, 32)
+    }
+
+    expect(renderer.atlasStats.textureAllocations).toBe(2)
+    expect(named(device, 'createTexture')).toHaveLength(2)
     renderer.destroy()
   })
 })

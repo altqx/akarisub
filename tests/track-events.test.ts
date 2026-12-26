@@ -266,7 +266,7 @@ describe('AkariSub track swap and callbacks', () => {
     expect(renderer._pendingTrackReadyWaiters.size).toBe(0)
   })
 
-  test('activatePreloadedTrack preserves color conversion verified before the worker response', async () => {
+  test('activatePreloadedTrack keeps offscreen Canvas2D attached on color-space mismatch', async () => {
     const renderer = Object.create(AkariSub.prototype) as any
     const calls: string[] = []
     installEventTargetMock(renderer)
@@ -303,9 +303,9 @@ describe('AkariSub track swap and callbacks', () => {
     })
 
     await expect(renderer.activatePreloadedTrack()).resolves.toEqual({ id: 8 })
-    expect(calls).toEqual(['bump', 'color', 'detach', 'sync'])
-    expect(renderer._ctx).toBeTruthy()
-    expect(renderer._ctx.filter).not.toBe('none')
+    expect(calls).toEqual(['bump', 'color', 'sync'])
+    expect(renderer._ctx).toBe(false)
+    expect(renderer._offscreenRender).toBe(true)
     expect(renderer._lastSubtitleColorSpace).toBe('BT709')
   })
 

@@ -133,45 +133,71 @@ const SCRIPT_ALIAS_TABLE: Record<string, readonly UnicodeScript[]> = {
   tc: ['hani']
 }
 
-const HEX = '[0-9A-Fa-f?]+'
-const UNICODE_RANGE_TOKEN = new RegExp(`U\\+(${HEX})(?:-(${HEX}))?`, 'g')
+const UNICODE_RANGE_TOKEN = /U\+([0-9A-Fa-f?]+)(?:-([0-9A-Fa-f?]+))?/gi
+const MAX_UNICODE_RANGE_CACHE = 4096
+const unicodeRangeCache = new Map<string, UnicodeRange[]>()
 
-const parseHexNibbleRange = (token: string): UnicodeRange => {
-  const startChars: string[] = []
-  const endChars: string[] = []
-  for (const ch of token.toUpperCase()) {
-    if (ch === '?') {
-      startChars.push('0')
-      endChars.push('F')
+const parseHexWildcard = (token: string, wildcardNibble: number): number => {
+  let value = 0
+  for (let i = 0; i < token.length; i++) {
+    const ch = token.charCodeAt(i)
+    let digit: number
+    if (ch >= 0x30 && ch <= 0x39) {
+      digit = ch - 0x30
+    } else if (ch >= 0x41 && ch <= 0x46) {
+      digit = ch - 0x41 + 10
+    } else if (ch >= 0x61 && ch <= 0x66) {
+      digit = ch - 0x61 + 10
+    } else if (ch === 0x3f /* '?' */) {
+      digit = wildcardNibble
     } else {
-      startChars.push(ch)
-      endChars.push(ch)
+      return Number.NaN
     }
+    value = value * 16 + digit
   }
-  return [Number.parseInt(startChars.join(''), 16), Number.parseInt(endChars.join(''), 16)]
+  return value
 }
 
-/** Expand CSS `unicode-range` into inclusive codepoint ranges. */
+/** Expand CSS `unicode-range` into sorted, merged inclusive codepoint ranges (cached). */
 export const parseUnicodeRange = (value: string): UnicodeRange[] => {
-  const ranges: UnicodeRange[] = []
+  const cached = unicodeRangeCache.get(value)
+  if (cached) return cached
+
+  let ranges: UnicodeRange[] = []
   UNICODE_RANGE_TOKEN.lastIndex = 0
   let match: RegExpExecArray | null
   while ((match = UNICODE_RANGE_TOKEN.exec(value))) {
     const startToken = match[1]
     const endToken = match[2]
-    if (endToken) {
-      const start = Number.parseInt(startToken.replace(/\?/g, '0'), 16)
-      const end = Number.parseInt(endToken.replace(/\?/g, 'F'), 16)
-      if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
-        ranges.push([start, end])
-      }
-      continue
-    }
-    const [start, end] = parseHexNibbleRange(startToken)
-    if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+    const start = parseHexWildcard(startToken, 0)
+    const end = parseHexWildcard(endToken ?? startToken, 0xf)
+    if (Number.isSafeInteger(start) && Number.isSafeInteger(end) && end >= start) {
       ranges.push([start, end])
     }
   }
+
+  if (ranges.length > 1) {
+    ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+    const merged: UnicodeRange[] = [ranges[0]]
+    for (let i = 1; i < ranges.length; i++) {
+      const prev = merged[merged.length - 1]
+      const curr = ranges[i]
+      if (curr[0] <= prev[1] + 1) {
+        if (curr[1] > prev[1]) {
+          merged[merged.length - 1] = [prev[0], curr[1]]
+        }
+      } else {
+        merged.push(curr)
+      }
+    }
+    ranges = merged
+  }
+
+  if (unicodeRangeCache.size >= MAX_UNICODE_RANGE_CACHE) {
+    const oldest = unicodeRangeCache.keys().next().value
+    if (oldest !== undefined) unicodeRangeCache.delete(oldest)
+  }
+  unicodeRangeCache.set(value, ranges)
   return ranges
 }
 
@@ -194,6 +220,209 @@ const scriptAt = (codepoint: number): UnicodeScript | null => {
   return null
 }
 
+const fastScriptAtBmp = (codepoint: number): UnicodeScript | null => {
+  if (codepoint >= 0x4e00 && codepoint <= 0x9fff) return 'hani'
+  if (codepoint >= 0x3040 && codepoint <= 0x309f) return 'hira'
+  if (codepoint >= 0x30a0 && codepoint <= 0x30ff) return 'kana'
+  if (codepoint >= 0xac00 && codepoint <= 0xd7af) return 'hang'
+  return scriptAt(codepoint)
+}
+
+/**
+ * Compact presence index for Unicode codepoints seen in subtitle text.
+ * Uses an 8 KiB BMP bitset (`Uint32Array(2048)`) plus a lazy `Set<number>` for
+ * astral (`> 0xFFFF`) codepoints so matching hundreds of `unicodeRange` subsets
+ * is O(R) bitwise work instead of rescanning the text per subset.
+ */
+export class CodepointIndex {
+  readonly bmp = new Uint32Array(2048)
+  astral: Set<number> | null = null
+  minCp = 0x110000
+  maxCp = -1
+  hasAny = false
+
+  static fromText(text: string, scripts?: Set<string>): CodepointIndex {
+    return new CodepointIndex().addText(text, { skipAssOverrides: false, scripts, recordAscii: true })
+  }
+
+  static fromAss(text: string, scripts?: Set<string>, recordAscii: boolean = true): CodepointIndex {
+    return new CodepointIndex().addAssText(text, scripts, recordAscii)
+  }
+
+  addAssText(text: string, scripts?: Set<string>, recordAscii: boolean = true): this {
+    return this.addText(text, { skipAssOverrides: true, scripts, recordAscii })
+  }
+
+  addText(
+    text: string,
+    options?: { skipAssOverrides?: boolean; scripts?: Set<string>; recordAscii?: boolean }
+  ): this {
+    const len = text.length
+    if (len === 0) return this
+
+    const skipOverrides = options?.skipAssOverrides ?? false
+    const scripts = options?.scripts
+    const recordAscii = options?.recordAscii ?? true
+    const bmp = this.bmp
+    let minCp = this.minCp
+    let maxCp = this.maxCp
+    let hasAny = this.hasAny
+    let hasLatn = scripts ? scripts.has('latn') : true
+    let noMoreCloseBrace = false
+    let astral = this.astral
+
+    for (let i = 0; i < len; ) {
+      const c = text.charCodeAt(i)
+      if (c < 0x80) {
+        if (skipOverrides && c === 0x7b && !noMoreCloseBrace) {
+          const close = text.indexOf('}', i + 1)
+          if (close !== -1) {
+            i = close + 1
+            continue
+          }
+          noMoreCloseBrace = true
+        }
+        if (recordAscii) {
+          bmp[c >>> 5] |= 1 << (c & 31)
+        }
+        if (!hasLatn) {
+          hasLatn = true
+          scripts!.add('latn')
+        }
+        i++
+        continue
+      }
+
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+        const next = text.charCodeAt(i + 1)
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          const cp = ((c - 0xd800) << 10) + (next - 0xdc00) + 0x10000
+          i += 2
+          if (astral === null) {
+            astral = new Set<number>()
+            this.astral = astral
+          }
+          if (!astral.has(cp)) {
+            astral.add(cp)
+            if (cp < minCp) minCp = cp
+            if (cp > maxCp) maxCp = cp
+            hasAny = true
+            if (scripts) {
+              const script = scriptAt(cp)
+              if (script) scripts.add(script)
+            }
+          }
+          continue
+        }
+      }
+
+      i++
+      const word = c >>> 5
+      const bit = 1 << (c & 31)
+      if ((bmp[word] & bit) === 0) {
+        bmp[word] |= bit
+        if (c < minCp) minCp = c
+        if (c > maxCp) maxCp = c
+        hasAny = true
+        if (scripts) {
+          if (c <= 0x024f) {
+            if (!hasLatn) {
+              hasLatn = true
+              scripts.add('latn')
+            }
+          } else {
+            const script = fastScriptAtBmp(c)
+            if (script) {
+              if (script === 'latn') hasLatn = true
+              scripts.add(script)
+            }
+          }
+        }
+      }
+    }
+
+    if (recordAscii) {
+      for (let w = 0; w < 4; w++) {
+        const bits = bmp[w]
+        if (bits !== 0) {
+          hasAny = true
+          const loCp = (w << 5) | (31 - Math.clz32(bits & -bits))
+          if (loCp < minCp) minCp = loCp
+          const hiCp = (w << 5) | (31 - Math.clz32(bits))
+          if (hiCp > maxCp) maxCp = hiCp
+        }
+      }
+    }
+
+    this.minCp = minCp
+    this.maxCp = maxCp
+    this.hasAny = hasAny
+    return this
+  }
+
+  has(codepoint: number): boolean {
+    if (!this.hasAny || codepoint < this.minCp || codepoint > this.maxCp) return false
+    if (codepoint <= 0xffff) {
+      return (this.bmp[codepoint >>> 5] & (1 << (codepoint & 31))) !== 0
+    }
+    return this.astral !== null && this.astral.has(codepoint)
+  }
+
+  overlapsRanges(ranges: readonly UnicodeRange[]): boolean {
+    if (!this.hasAny || ranges.length === 0) return false
+    const minCp = this.minCp
+    const maxCp = this.maxCp
+    const bmp = this.bmp
+    const astral = this.astral
+
+    for (let i = 0; i < ranges.length; i++) {
+      const range = ranges[i]
+      const start = range[0]
+      const end = range[1]
+      if (end < minCp || start > maxCp) continue
+
+      const bmpStart = start > minCp ? start : minCp
+      const bmpLimit = maxCp < 0xffff ? maxCp : 0xffff
+      const bmpEnd = end < bmpLimit ? end : bmpLimit
+
+      if (bmpStart <= bmpEnd) {
+        const startWord = bmpStart >>> 5
+        const endWord = bmpEnd >>> 5
+        const loMask = ~0 << (bmpStart & 31)
+        const hiMask = 0xffffffff >>> (31 - (bmpEnd & 31))
+        if (startWord === endWord) {
+          if ((bmp[startWord] & loMask & hiMask) !== 0) return true
+        } else {
+          if ((bmp[startWord] & loMask) !== 0) return true
+          for (let w = startWord + 1; w < endWord; w++) {
+            if (bmp[w] !== 0) return true
+          }
+          if ((bmp[endWord] & hiMask) !== 0) return true
+        }
+      }
+
+      if (astral !== null && end > 0xffff && maxCp > 0xffff) {
+        const astralStart = start > 0x10000 ? start : 0x10000
+        const astralEnd = end < maxCp ? end : maxCp
+        if (astralStart <= astralEnd) {
+          for (const cp of astral) {
+            if (cp >= astralStart && cp <= astralEnd) return true
+          }
+        }
+      }
+    }
+    return false
+  }
+
+  reset(): void {
+    this.bmp.fill(0)
+    this.astral?.clear()
+    this.minCp = 0x110000
+    this.maxCp = -1
+    this.hasAny = false
+  }
+}
+
 /** Resolve a user-facing script alias (`cjk`, `jp`, `latin`) to OpenType tags. */
 export const expandScriptAlias = (value: string): UnicodeScript[] => {
   const key = value.trim().toLowerCase()
@@ -210,45 +439,162 @@ export const expandScriptList = (values: readonly string[] | undefined): Set<Uni
   return scripts
 }
 
+/** Zero-allocation check whether any script alias in `offeredAliases` overlaps `needed`. */
+export const scriptAliasesOverlap = (
+  needed: ReadonlySet<string>,
+  offeredAliases: readonly string[] | undefined
+): boolean => {
+  if (!offeredAliases || offeredAliases.length === 0 || needed.size === 0) return false
+  for (let i = 0; i < offeredAliases.length; i++) {
+    const mapped = SCRIPT_ALIAS_TABLE[offeredAliases[i].trim().toLowerCase()]
+    if (!mapped) continue
+    for (let j = 0; j < mapped.length; j++) {
+      if (needed.has(mapped[j])) return true
+    }
+  }
+  return false
+}
+
 /** Drop ASS override blocks so `{\an8}` does not count as Latin text. */
 export const stripAssOverrides = (text: string): string => {
   return text.replace(/\{[^}]*\}/g, '')
 }
 
 export const forEachCodepoint = (text: string, visit: (codepoint: number) => void | boolean): void => {
-  for (const char of text) {
-    const codepoint = char.codePointAt(0)
-    if (codepoint == null) continue
-    if (visit(codepoint) === false) return
+  const len = text.length
+  for (let i = 0; i < len; ) {
+    const c = text.charCodeAt(i)
+    let cp = c
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = ((c - 0xd800) << 10) + (next - 0xdc00) + 0x10000
+        i += 2
+      } else {
+        i++
+      }
+    } else {
+      i++
+    }
+    if (visit(cp) === false) return
+  }
+}
+
+const scanUnicodeScripts = (
+  text: string,
+  skipOverrides: boolean,
+  into: Set<string>
+): void => {
+  const len = text.length
+  let hasLatn = into.has('latn')
+  let noMoreCloseBrace = false
+  let prevCp = -1
+
+  for (let i = 0; i < len; ) {
+    const c = text.charCodeAt(i)
+    if (c < 0x80) {
+      if (skipOverrides && c === 0x7b && !noMoreCloseBrace) {
+        const close = text.indexOf('}', i + 1)
+        if (close !== -1) {
+          i = close + 1
+          continue
+        }
+        noMoreCloseBrace = true
+      }
+      if (!hasLatn) {
+        hasLatn = true
+        into.add('latn')
+      }
+      i++
+      continue
+    }
+
+    if (c <= 0x024f) {
+      if (!hasLatn) {
+        hasLatn = true
+        into.add('latn')
+      }
+      i++
+      continue
+    }
+
+    let cp = c
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = ((c - 0xd800) << 10) + (next - 0xdc00) + 0x10000
+        i += 2
+      } else {
+        i++
+      }
+    } else {
+      i++
+    }
+
+    if (cp === prevCp) continue
+    prevCp = cp
+    const script = cp <= 0xffff ? fastScriptAtBmp(cp) : scriptAt(cp)
+    if (script) {
+      if (script === 'latn') hasLatn = true
+      into.add(script)
+    }
   }
 }
 
 /** Collect OpenType script tags present in `text`. */
 export const collectUnicodeScripts = (text: string): Set<UnicodeScript> => {
   const scripts = new Set<UnicodeScript>()
-  forEachCodepoint(text, (codepoint) => {
-    const script = scriptAt(codepoint)
-    if (script) scripts.add(script)
-  })
+  scanUnicodeScripts(text, false, scripts)
   return scripts
 }
 
-export const collectUnicodeScriptsFromAss = (text: string): Set<UnicodeScript> => {
-  return collectUnicodeScripts(stripAssOverrides(text))
+/** Collect OpenType script tags present in ASS `text`, skipping `{...}` override blocks inline. */
+export const collectUnicodeScriptsFromAss = (text: string, into?: Set<string>): Set<UnicodeScript> => {
+  const scripts = (into ?? new Set<UnicodeScript>()) as Set<UnicodeScript>
+  scanUnicodeScripts(text, true, scripts)
+  return scripts
 }
 
-export const codepointsOverlapRanges = (text: string, ranges: readonly UnicodeRange[]): boolean => {
-  if (ranges.length === 0) return false
-  let overlap = false
-  forEachCodepoint(text, (codepoint) => {
-    for (const [start, end] of ranges) {
-      if (codepoint >= start && codepoint <= end) {
-        overlap = true
-        return false
+export const codepointsOverlapRanges = (
+  text: string,
+  ranges: readonly UnicodeRange[],
+  skipAssOverrides: boolean = false
+): boolean => {
+  const rangeCount = ranges.length
+  if (rangeCount === 0 || text.length === 0) return false
+  const len = text.length
+  let noMoreCloseBrace = false
+
+  for (let i = 0; i < len; ) {
+    const c = text.charCodeAt(i)
+    if (skipAssOverrides && c === 0x7b && !noMoreCloseBrace) {
+      const close = text.indexOf('}', i + 1)
+      if (close !== -1) {
+        i = close + 1
+        continue
       }
+      noMoreCloseBrace = true
     }
-  })
-  return overlap
+
+    let cp = c
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = ((c - 0xd800) << 10) + (next - 0xdc00) + 0x10000
+        i += 2
+      } else {
+        i++
+      }
+    } else {
+      i++
+    }
+
+    for (let r = 0; r < rangeCount; r++) {
+      const range = ranges[r]
+      if (cp >= range[0] && cp <= range[1]) return true
+    }
+  }
+  return false
 }
 
 export const scriptsOverlap = (

@@ -1,6 +1,6 @@
 /// <reference types="@webgpu/types" />
 
-import { textureArrayLayerCap } from './gpu-budget'
+import { MAX_GPU_TEXTURE_ARRAY_BYTES, textureArrayLayerCap } from './gpu-budget'
 import { webgpuCanvasConfiguration, type CanvasColorSpace } from './color-space'
 import {
   GPUUploadSource,
@@ -110,12 +110,27 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4f {
 export const isWorkerWebGPUSupported = (): boolean =>
   typeof navigator !== 'undefined' && !!(navigator as Navigator & { gpu?: GPU }).gpu
 
-/** Adapter and device, or null when the browser has no usable adapter. */
+const SOFTWARE_WEBGPU_ADAPTER_RE = /swiftshader|llvmpipe|lavapipe|basic render/i
+
+const isSoftwareWebGPUAdapter = (adapter: GPUAdapter): boolean => {
+  const adapterWithFallback = adapter as GPUAdapter & {
+    isFallbackAdapter?: boolean
+    info?: GPUAdapterInfo & { isFallbackAdapter?: boolean }
+  }
+  const info = adapterWithFallback.info
+  if (adapterWithFallback.isFallbackAdapter === true || info?.isFallbackAdapter === true) {
+    return true
+  }
+  const summary = `${info?.architecture ?? ''} ${info?.description ?? ''} ${info?.device ?? ''}`
+  return SOFTWARE_WEBGPU_ADAPTER_RE.test(summary)
+}
+
+/** Adapter and device, or null when the browser has no usable hardware adapter. */
 const acquireDevice = async (): Promise<{ adapter: GPUAdapter; device: GPUDevice } | null> => {
   const gpu = (navigator as Navigator & { gpu?: GPU }).gpu
   if (!gpu) return null
   const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' })
-  if (!adapter) return null
+  if (!adapter || isSoftwareWebGPUAdapter(adapter)) return null
   return { adapter, device: await adapter.requestDevice() }
 }
 
@@ -193,6 +208,11 @@ export class RawASSImageWebGPURenderer {
   private _texWidth = 0
   private _texHeight = 0
   private _texLayers = 0
+  private _altTexture: GPUTexture | null = null
+  private _altBindGroup: GPUBindGroup | null = null
+  private _altTexWidth = 0
+  private _altTexHeight = 0
+  private _altTexLayers = 0
   private _maxTextureSize = 0
   private _maxArrayLayers = 0
   private _resolution = new Float32Array(2)
@@ -296,6 +316,11 @@ export class RawASSImageWebGPURenderer {
     this._texWidth = 0
     this._texHeight = 0
     this._texLayers = 0
+    this._altTexture = null
+    this._altBindGroup = null
+    this._altTexWidth = 0
+    this._altTexHeight = 0
+    this._altTexLayers = 0
     this._instanceBuffer = null
     this._instanceCapacity = 0
     this._resolutionWritten = false
@@ -498,6 +523,33 @@ export class RawASSImageWebGPURenderer {
   /** Grow-only R8 array texture holding at least width x height x layers. */
   private _ensureTexture(width: number, height: number, layers: number): void {
     const device = this._device!
+    if (this._texture && width <= this._texWidth && height <= this._texHeight && layers <= this._texLayers) {
+      return
+    }
+    if (
+      this._altTexture &&
+      width <= this._altTexWidth &&
+      height <= this._altTexHeight &&
+      layers <= this._altTexLayers
+    ) {
+      const prevTex = this._texture
+      const prevBg = this._bindGroup
+      const prevW = this._texWidth
+      const prevH = this._texHeight
+      const prevL = this._texLayers
+      this._texture = this._altTexture
+      this._bindGroup = this._altBindGroup
+      this._texWidth = this._altTexWidth
+      this._texHeight = this._altTexHeight
+      this._texLayers = this._altTexLayers
+      this._altTexture = prevTex
+      this._altBindGroup = prevBg
+      this._altTexWidth = prevW
+      this._altTexHeight = prevH
+      this._altTexLayers = prevL
+      this._pixelsDirty = true
+      return
+    }
     const current = this._texture ? { width: this._texWidth, height: this._texHeight, layers: this._texLayers } : null
     const next = growAtlasTexture(
       current,
@@ -506,7 +558,37 @@ export class RawASSImageWebGPURenderer {
       this._maxTextureSize
     )
     if (!next) return
-    this._texture?.destroy()
+
+    const nextBytes = next.width * next.height * next.layers
+    const currentBytes = current ? current.width * current.height * current.layers : 0
+    const shrunk =
+      current !== null &&
+      (next.width < current.width || next.height < current.height || next.layers < current.layers)
+    if (shrunk && this._texture && currentBytes + nextBytes <= MAX_GPU_TEXTURE_ARRAY_BYTES) {
+      // Retain the previous incompatible extent as an alternate slot so
+      // alternating large-page and multi-page frames swap in O(1) without
+      // per-frame GPU texture reallocation, while staying within budget.
+      this._altTexture?.destroy()
+      this._altTexture = this._texture
+      this._altBindGroup = this._bindGroup
+      this._altTexWidth = this._texWidth
+      this._altTexHeight = this._texHeight
+      this._altTexLayers = this._texLayers
+    } else {
+      this._texture?.destroy()
+      if (this._altTexture) {
+        const altBytes = this._altTexWidth * this._altTexHeight * this._altTexLayers
+        if (altBytes + nextBytes > MAX_GPU_TEXTURE_ARRAY_BYTES) {
+          this._altTexture.destroy()
+          this._altTexture = null
+          this._altBindGroup = null
+          this._altTexWidth = 0
+          this._altTexHeight = 0
+          this._altTexLayers = 0
+        }
+      }
+    }
+
     // dimension '2d' with depthOrArrayLayers > 1 is an array texture; the
     // binding views it as 2d-array even with a single layer.
     this._texture = device.createTexture({
@@ -779,11 +861,17 @@ export class RawASSImageWebGPURenderer {
       /* A lost device can reject cleanup. */
     }
     this._texture?.destroy()
+    this._altTexture?.destroy()
     this._instanceBuffer?.destroy()
     this._uniformBuffer?.destroy()
     device?.destroy()
     this._adapter = null
     this._texture = null
+    this._altTexture = null
+    this._altBindGroup = null
+    this._altTexWidth = 0
+    this._altTexHeight = 0
+    this._altTexLayers = 0
     this._instanceBuffer = null
     this._uniformBuffer = null
     this._pipeline = null
