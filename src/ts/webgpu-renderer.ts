@@ -1,7 +1,7 @@
 /// <reference types="@webgpu/types" />
 
 import type { RenderImage } from './types'
-import { textureArrayLayerCap } from './gpu-budget'
+import { planTextureArrayResize, roundTextureDim, textureArrayLayerCap } from './gpu-budget'
 import {
   IDENTITY_COLOR_MATRIX,
   webgpuCanvasConfiguration,
@@ -144,6 +144,7 @@ function toUint8View(data: ArrayBuffer | Uint8Array | Uint8ClampedArray): Uint8A
 
 /** Premultiplied-alpha WebGPU compositor for subtitle bitmaps. */
 export class WebGPURenderer {
+  private adapter: GPUAdapter | null = null
   private device: GPUDevice | null = null
   private context: GPUCanvasContext | null = null
   private stageContexts = new Map<HTMLCanvasElement, GPUCanvasContext>()
@@ -218,6 +219,7 @@ export class WebGPURenderer {
     }
 
     const device = await adapter.requestDevice()
+    this.adapter = adapter
     this.device = device
     void device.lost.then((info) => {
       if (this.device !== device) return
@@ -284,29 +286,21 @@ export class WebGPURenderer {
     this._initialized = true
   }
 
-  // Round up to a multiple of 64: gives headroom against size jitter without
-  // power-of-2 over-allocation (a 1920x1080 blend region would otherwise
-  // round to 2048x2048 and waste ~2x memory).
-  /** @internal */
-  private roundDim(n: number): number {
-    return (Math.max(n, 64) + 63) & ~63
-  }
-
-  /** @internal */
-  private roundLayers(n: number): number {
-    return Math.min((Math.max(n, 8) + 7) & ~7, MAX_TEXTURE_ARRAY_LAYERS)
-  }
-
   /** @internal */
   private createTextureArray(width: number, height: number, layers: number): void {
     if (this.textureArray) {
       this.pendingDestroyTextures.push(this.textureArray)
     }
 
-    const w = this.roundDim(width)
-    const h = this.roundDim(height)
-    const l = Math.min(this.roundLayers(layers), textureArrayLayerCap(w, h, 4, MAX_TEXTURE_ARRAY_LAYERS))
+    const w = roundTextureDim(width)
+    const h = roundTextureDim(height)
+    const cap = textureArrayLayerCap(w, h, 4, MAX_TEXTURE_ARRAY_LAYERS)
+    const l = Math.max(1, Math.min(layers, cap))
 
+    // WebGPU §12.2 guarantees newly created textures are zero-initialized on
+    // first use and FRAGMENT_SHADER discards texCoord >= texSizeI, so no
+    // upfront clear render passes are needed. RENDER_ATTACHMENT is still
+    // required by WebGPU copyExternalImageToTexture validation.
     this.textureArray = this.device!.createTexture({
       size: [w, h, l],
       format: 'rgba8unorm',
@@ -317,54 +311,30 @@ export class WebGPURenderer {
     this.textureArrayHeight = h
     this.textureArraySize = l
     this.bindGroupDirty = true
-
-    const commandEncoder = this.device!.createCommandEncoder()
-    for (let layer = 0; layer < l; layer++) {
-      const layerView = this.textureArray.createView({
-        dimension: '2d',
-        baseArrayLayer: layer,
-        arrayLayerCount: 1
-      })
-      const renderPass = commandEncoder.beginRenderPass({
-        colorAttachments: [
-          {
-            view: layerView,
-            clearValue: { r: 0, g: 0, b: 0, a: 0 },
-            loadOp: 'clear',
-            storeOp: 'store'
-          }
-        ]
-      })
-      renderPass.end()
-    }
-    this.device!.queue.submit([commandEncoder.finish()])
   }
 
   /**
-   * Grow the array to fit `count` layers of `maxWidth` x `maxHeight`. Returns
-   * how many layers one batch may use, or 0 when a single layer exceeds the
-   * GPU budget.
+   * Ensure the array fits `count` layers of `maxWidth` x `maxHeight` without
+   * over-allocating large textures or permanently collapsing `layerCap`.
+   * Returns how many layers one batch may use, or 0 when a single layer
+   * exceeds the GPU budget.
    * @internal
    */
   private ensureTextureArray(maxWidth: number, maxHeight: number, count: number): number {
-    const newWidth = Math.max(this.textureArrayWidth, maxWidth)
-    const newHeight = Math.max(this.textureArrayHeight, maxHeight)
-    const cap = textureArrayLayerCap(newWidth, newHeight, 4, MAX_TEXTURE_ARRAY_LAYERS)
-    if (cap === 0) return 0
-    const clampedCount = Math.min(count, cap)
-
-    if (
-      maxWidth <= this.textureArrayWidth &&
-      maxHeight <= this.textureArrayHeight &&
-      clampedCount <= this.textureArraySize
-    ) {
-      return Math.min(cap, this.textureArraySize)
+    const plan = planTextureArrayResize(
+      this.textureArrayWidth,
+      this.textureArrayHeight,
+      this.textureArraySize,
+      maxWidth,
+      maxHeight,
+      count,
+      MAX_TEXTURE_ARRAY_LAYERS
+    )
+    if (!plan) return 0
+    if (plan.reallocate) {
+      this.createTextureArray(plan.width, plan.height, plan.layers)
     }
-
-    const newLayers = Math.max(clampedCount, Math.min(this.textureArraySize, 16))
-
-    this.createTextureArray(newWidth, newHeight, newLayers)
-    return Math.min(cap, this.textureArraySize)
+    return plan.layerCap
   }
 
   /** @internal */
@@ -453,8 +423,8 @@ export class WebGPURenderer {
     if (width <= 0 || height <= 0) return
 
     this._canvas = canvas
-    canvas.width = width
-    canvas.height = height
+    if (canvas.width !== width) canvas.width = width
+    if (canvas.height !== height) canvas.height = height
 
     if (!this.context) {
       this.context = canvas.getContext('webgpu')
@@ -479,8 +449,8 @@ export class WebGPURenderer {
   renderBitmapToCanvas(canvas: HTMLCanvasElement, bitmap: ImageBitmap, width: number, height: number): boolean {
     if (!this.device || !this.pipeline || width <= 0 || height <= 0) return false
 
-    canvas.width = width
-    canvas.height = height
+    if (canvas.width !== width) canvas.width = width
+    if (canvas.height !== height) canvas.height = height
     let context: GPUCanvasContext | null | undefined = this.stageContexts.get(canvas)
     if (!context) {
       context = canvas.getContext('webgpu')
@@ -896,6 +866,7 @@ export class WebGPURenderer {
     this.bindGroup = null
 
     this.device?.destroy()
+    this.adapter = null
     this.device = null
     this.context = null
     this._canvas = null

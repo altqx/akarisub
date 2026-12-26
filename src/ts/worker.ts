@@ -2,7 +2,8 @@
 
 import { TrackLifecycle } from './track-lifecycle'
 import { decryptEncryptedContent } from './encrypted-payload'
-import { textureArrayLayerCap } from './gpu-budget'
+import { MAX_GPU_TEXTURE_ARRAY_BYTES, textureArrayLayerCap } from './gpu-budget'
+import { Canvas2DDirtyRectTracker } from './canvas2d-dirty-rects'
 import {
   RAW_ASS_ATLAS_HEADER_INTS,
   RAW_ASS_ATLAS_INSTANCE_BYTES,
@@ -40,14 +41,20 @@ import type {
   RawASSImage,
   StreamingTrackOptions,
   SubtitleColorSpace,
+  WebYCbCrColorSpace,
   WorkerInboundMessage
 } from './types'
-import { parseAss, dropBlur, fixPlayRes, libassYCbCrMap } from './utils'
+import { dropBlur, fixPlayRes, libassYCbCrMap } from './utils'
 import {
+  applyColorMatrixToRgba,
   applyWebGL2ColorSpace,
   canvas2dContextSettings,
   createSubtitleImageData,
-  type CanvasColorSpace
+  getColorMatrix3,
+  isIdentityColorMatrix,
+  normalizeVideoColorSpace,
+  type CanvasColorSpace,
+  type ColorMatrix3
 } from './color-space'
 import { glueUrlFromWasmUrl } from './wasm'
 import { compensatedMediaTime, isStalePresentation, updateTimingCompensation } from './timing'
@@ -60,7 +67,16 @@ import {
   hasRenderableAssPrefix
 } from './asset-loader'
 import { diffActiveCues, isCueActiveAt, resolveCueTracking, toLibassTimestampMs } from './cue-events'
-import { collectNeededScripts, matchFontSubsets, normalizeFontFamilySource } from './font-subsets'
+import {
+  availableFontsHaveAsciiUnicodeRange,
+  availableFontsHaveSubsets,
+  extractAssFontFamilies,
+  extractEventFontFamilies,
+  matchFontSubsets,
+  normalizeFontFamilySource,
+  subsetIdentity
+} from './font-subsets'
+import { CodepointIndex } from './unicode-scripts'
 import { parseStreamingTrackOptions } from './streaming'
 import { bitmapFailureAction, collectSettledBitmaps } from './bitmap-settlements'
 
@@ -117,6 +133,8 @@ let maxSubtitleBytes = MAX_SUBTITLE_BYTES
 let useFontconfigProvider = true
 let blendMode: 'js' | 'wasm' = 'wasm'
 let availableFonts: Record<string, FontFamilySource> = {}
+let hasSubsettedAvailableFonts = false
+let hasAsciiUnicodeRangeSubsets = false
 const fontMap_: Record<string, boolean> = {}
 const loadedFontSubsets = new Set<string>()
 const neededFontScripts = new Set<string>(['latn'])
@@ -215,8 +233,14 @@ let preparedCanvas: OffscreenCanvas | null = null
 let preparedCtx: OffscreenCanvasRenderingContext2D | null = null
 let preparedBufferCanvas: OffscreenCanvas | null = null
 let preparedBufferCtx: OffscreenCanvasRenderingContext2D | null = null
+let preparedPixelScratch: Uint8ClampedArray<ArrayBuffer> | null = null
+const offCanvasDirtyRects = new Canvas2DDirtyRectTracker()
+const preparedDirtyRects = new Canvas2DDirtyRectTracker()
 let akariSubHandle = 0
 let subtitleColorSpace: SubtitleColorSpace = null
+let videoColorSpace: WebYCbCrColorSpace | null = null
+let applyColorMatrixInWorker = true
+let activeColorMatrix: ColorMatrix3 | null = null
 let canvasColorSpace: CanvasColorSpace = 'srgb'
 let hdrCanvas = false
 let wasmSimd = false
@@ -231,11 +255,12 @@ let fullTrackWarmupGeneration = 0
 const TEXT_ENCODER = new TextEncoder()
 const TEXT_DECODER = new TextDecoder()
 
-const workerCanvas2dSettings = (): CanvasRenderingContext2DSettings =>
+const workerCanvas2dSettings = (willReadFrequently: boolean = false): CanvasRenderingContext2DSettings =>
   canvas2dContextSettings({
     colorSpace: canvasColorSpace,
     hdr: hdrCanvas,
-    alpha: true
+    alpha: true,
+    willReadFrequently
   })
 
 const resetSoftwareCanvasContexts = (): void => {
@@ -243,12 +268,14 @@ const resetSoftwareCanvasContexts = (): void => {
   preparedCtx = null
   preparedBufferCanvas = null
   preparedBufferCtx = null
+  preparedDirtyRects.invalidate()
+  offCanvasDirtyRects.invalidate()
   rawAssGpuRenderer?.setCanvasColorSpace(canvasColorSpace, hdrCanvas)
   if (bufferCanvas) {
     const width = Math.max(1, bufferCanvas.width || self.width || 1)
     const height = Math.max(1, bufferCanvas.height || self.height || 1)
     bufferCanvas = new OffscreenCanvas(width, height)
-    bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings())
+    bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings(true))
   }
   if (offscreenRender === 'hybrid' && offCanvas) {
     offCanvas = new OffscreenCanvas(Math.max(1, offCanvas.width || self.width || 1), Math.max(1, offCanvas.height || self.height || 1))
@@ -267,6 +294,36 @@ const applyCanvasColorSpace = (space?: CanvasColorSpace, hdr?: boolean): void =>
     changed = true
   }
   if (changed) resetSoftwareCanvasContexts()
+}
+
+const updateActiveColorMatrix = (): boolean => {
+  const candidate =
+    applyColorMatrixInWorker && subtitleColorSpace && videoColorSpace && subtitleColorSpace !== videoColorSpace
+      ? getColorMatrix3(subtitleColorSpace, videoColorSpace)
+      : null
+  const next = candidate && !isIdentityColorMatrix(candidate) ? candidate : null
+  const changed = activeColorMatrix !== next
+  activeColorMatrix = next
+  return changed
+}
+
+const applyVideoColorConversion = (
+  nextVideoColorSpace?: string | null,
+  nextApplyInWorker?: boolean,
+  triggerRender: boolean = false
+): void => {
+  if (nextVideoColorSpace !== undefined) {
+    videoColorSpace = normalizeVideoColorSpace(nextVideoColorSpace)
+  }
+  if (nextApplyInWorker !== undefined) {
+    applyColorMatrixInWorker = !!nextApplyInWorker
+  }
+  if (updateActiveColorMatrix()) {
+    markNextRenderForced()
+    if (triggerRender && akariSubHandle && !rawAssGpuRenderer && self.width > 0 && self.height > 0) {
+      render(getRenderClockTime(), 1)
+    }
+  }
 }
 
 interface AkariSubApi {
@@ -591,6 +648,10 @@ class RawASSImageWebGL2Renderer {
   private _atlasTexWidth = 0
   private _atlasTexHeight = 0
   private _atlasTexLayers = 0
+  private _altAtlasTexture: WebGLTexture | null = null
+  private _altAtlasTexWidth = 0
+  private _altAtlasTexHeight = 0
+  private _altAtlasTexLayers = 0
   private _atlasInstanceCapacity = 0
   // The GPU copy no longer matches the last pack libass reported (texture
   // reallocated, context restored, or a pack result that was not uploaded).
@@ -710,6 +771,10 @@ class RawASSImageWebGL2Renderer {
     this._atlasTexWidth = 0
     this._atlasTexHeight = 0
     this._atlasTexLayers = 0
+    this._altAtlasTexture = null
+    this._altAtlasTexWidth = 0
+    this._altAtlasTexHeight = 0
+    this._altAtlasTexLayers = 0
     this._atlasInstanceCapacity = 0
     this._markAtlasDirty()
     try {
@@ -785,17 +850,68 @@ class RawASSImageWebGL2Renderer {
   /** Grow-only R8 array texture holding at least width x height x layers. */
   private _ensureAtlasTexture(width: number, height: number, layers: number): void {
     const gl = this._gl!
+    if (
+      this._atlasTexture &&
+      width <= this._atlasTexWidth &&
+      height <= this._atlasTexHeight &&
+      layers <= this._atlasTexLayers
+    ) {
+      return
+    }
+    if (
+      this._altAtlasTexture &&
+      width <= this._altAtlasTexWidth &&
+      height <= this._altAtlasTexHeight &&
+      layers <= this._altAtlasTexLayers
+    ) {
+      const prevTex = this._atlasTexture
+      const prevW = this._atlasTexWidth
+      const prevH = this._atlasTexHeight
+      const prevL = this._atlasTexLayers
+      this._atlasTexture = this._altAtlasTexture
+      this._atlasTexWidth = this._altAtlasTexWidth
+      this._atlasTexHeight = this._altAtlasTexHeight
+      this._atlasTexLayers = this._altAtlasTexLayers
+      this._altAtlasTexture = prevTex
+      this._altAtlasTexWidth = prevW
+      this._altAtlasTexHeight = prevH
+      this._altAtlasTexLayers = prevL
+      this._atlasPixelsDirty = true
+      return
+    }
+    const current = this._atlasTexture
+      ? { width: this._atlasTexWidth, height: this._atlasTexHeight, layers: this._atlasTexLayers }
+      : null
     const next = growAtlasTexture(
-      this._atlasTexture
-        ? { width: this._atlasTexWidth, height: this._atlasTexHeight, layers: this._atlasTexLayers }
-        : null,
+      current,
       { width, height, layers },
       atlasLayerLimit(this._maxArrayLayers),
       this._maxTextureSize || Number.POSITIVE_INFINITY
     )
     if (!next) return
     const { width: w, height: h, layers: l } = next
-    if (this._atlasTexture) gl.deleteTexture(this._atlasTexture)
+    const nextBytes = w * h * l
+    const currentBytes = current ? current.width * current.height * current.layers : 0
+    const shrunk = current !== null && (w < current.width || h < current.height || l < current.layers)
+    if (shrunk && this._atlasTexture && currentBytes + nextBytes <= MAX_GPU_TEXTURE_ARRAY_BYTES) {
+      if (this._altAtlasTexture) gl.deleteTexture(this._altAtlasTexture)
+      this._altAtlasTexture = this._atlasTexture
+      this._altAtlasTexWidth = this._atlasTexWidth
+      this._altAtlasTexHeight = this._atlasTexHeight
+      this._altAtlasTexLayers = this._atlasTexLayers
+    } else {
+      if (this._atlasTexture) gl.deleteTexture(this._atlasTexture)
+      if (this._altAtlasTexture) {
+        const altBytes = this._altAtlasTexWidth * this._altAtlasTexHeight * this._altAtlasTexLayers
+        if (altBytes + nextBytes > MAX_GPU_TEXTURE_ARRAY_BYTES) {
+          gl.deleteTexture(this._altAtlasTexture)
+          this._altAtlasTexture = null
+          this._altAtlasTexWidth = 0
+          this._altAtlasTexHeight = 0
+          this._altAtlasTexLayers = 0
+        }
+      }
+    }
     this._atlasTexture = gl.createTexture()
     if (!this._atlasTexture) throw new Error('Failed to create WebGL2 atlas texture')
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._atlasTexture)
@@ -1109,6 +1225,7 @@ class RawASSImageWebGL2Renderer {
       gl.deleteVertexArray(this._atlasVao)
       gl.deleteBuffer(this._atlasInstanceBuffer)
       gl.deleteTexture(this._atlasTexture)
+      gl.deleteTexture(this._altAtlasTexture)
     }
     if (this._canvas && this._onContextLost && this._onContextRestored) {
       this._canvas.removeEventListener('webglcontextlost', this._onContextLost)
@@ -1128,6 +1245,10 @@ class RawASSImageWebGL2Renderer {
     this._atlasVao = null
     this._atlasInstanceBuffer = null
     this._atlasTexture = null
+    this._altAtlasTexture = null
+    this._altAtlasTexWidth = 0
+    this._altAtlasTexHeight = 0
+    this._altAtlasTexLayers = 0
   }
 }
 
@@ -1663,26 +1784,70 @@ const contentToText = (content: string | Uint8Array | ArrayBuffer): string => {
   return typeof content === 'string' ? content : new TextDecoder('utf-8').decode(toUint8Array(content))
 }
 
-const ingestSubtitleText = (content: string): void => {
-  const next = collectNeededScripts(content, neededFontScripts)
-  neededFontScripts.clear()
-  for (const script of next) neededFontScripts.add(script)
-  processAvailableFonts(content)
-  loadMatchingFontSubsets(content)
+const allAvailableFontsLoaded = (): boolean => {
+  if (!availableFonts) return true
+  for (const family in availableFonts) {
+    if (!Object.prototype.hasOwnProperty.call(availableFonts, family)) continue
+    const subsets = normalizeFontFamilySource(availableFonts[family])
+    for (let i = 0; i < subsets.length; i++) {
+      if (!loadedFontSubsets.has(subsetIdentity(family, i, subsets[i]))) return false
+    }
+  }
+  return true
 }
 
-const loadMatchingFontSubsets = (text?: string): void => {
+const ingestSubtitleText = (
+  content: string,
+  options?: { isFragment?: boolean; scanStyles?: boolean; scanFn?: boolean; scanCodepoints?: boolean }
+): void => {
+  if (!content) return
+  if (!useLocalFonts && allAvailableFontsLoaded()) return
+  let codepoints: CodepointIndex | undefined
+  if (hasSubsettedAvailableFonts && lazyFonts && options?.scanCodepoints !== false) {
+    const recordAscii = hasAsciiUnicodeRangeSubsets || !neededFontScripts.has('latn')
+    codepoints = CodepointIndex.fromAss(content, neededFontScripts, recordAscii)
+  }
+  processAvailableFonts(content, options, codepoints)
+  if (hasSubsettedAvailableFonts && lazyFonts && options?.scanCodepoints !== false) {
+    loadMatchingFontSubsets(codepoints)
+  }
+}
+
+const ingestEventTexts = (texts: readonly string[]): void => {
+  if (texts.length === 0) return
+  if (!useLocalFonts && allAvailableFontsLoaded()) return
+  let codepoints: CodepointIndex | undefined
+  if (hasSubsettedAvailableFonts && lazyFonts) {
+    const recordAscii = hasAsciiUnicodeRangeSubsets || !neededFontScripts.has('latn')
+    codepoints = new CodepointIndex()
+    for (let i = 0; i < texts.length; i++) {
+      const text = texts[i]
+      if (text) codepoints.addAssText(text, neededFontScripts, recordAscii)
+    }
+  }
+  const families = extractEventFontFamilies(texts)
+  for (const family of families) {
+    findAvailableFonts(family, codepoints)
+  }
+  if (hasSubsettedAvailableFonts && lazyFonts) {
+    loadMatchingFontSubsets(codepoints)
+  }
+}
+
+const loadMatchingFontSubsets = (codepoints?: CodepointIndex): void => {
   if (!availableFonts) return
   for (const [family, source] of Object.entries(availableFonts)) {
     if (!fontMap_[family]) continue
     const subsets = lazyFonts
-      ? matchFontSubsets(family, source, neededFontScripts, text)
-      : normalizeFontFamilySource(source).map((subset, index) => ({
-          family,
-          index,
-          subset,
-          identity: `${family}#${index}`
-        }))
+      ? matchFontSubsets(family, source, neededFontScripts, codepoints, loadedFontSubsets)
+      : normalizeFontFamilySource(source)
+          .map((subset, index) => ({
+            family,
+            index,
+            subset,
+            identity: subsetIdentity(family, index, subset)
+          }))
+          .filter((match) => !loadedFontSubsets.has(match.identity))
     for (const match of subsets) {
       loadFontSubset(match.family, match.identity, match.subset.src)
     }
@@ -1717,16 +1882,17 @@ const resetFontAcquisition = (): void => {
   for (const start of queuedFontFetches.splice(0)) start()
 }
 
-const findAvailableFonts = (font: string): void => {
+const findAvailableFonts = (font: string, codepoints?: CodepointIndex): void => {
   font = font.trim().toLowerCase()
   if (font.startsWith('@')) font = font.substring(1)
+  if (!font) return
 
   if (!requestedFontFamilies.has(font)) {
     if (requestedFontFamilies.size >= MAX_FONT_FAMILIES_PER_TRACK) return
     requestedFontFamilies.add(font)
   }
 
-  const source = availableFonts[font]
+  const source = availableFonts?.[font]
   if (!source) {
     if (fontMap_[font]) return
     if (
@@ -1747,19 +1913,19 @@ const findAvailableFonts = (font: string): void => {
   }
 
   const matches = lazyFonts
-    ? matchFontSubsets(font, source, neededFontScripts)
-    : normalizeFontFamilySource(source).map((subset, index) => ({
-        family: font,
-        index,
-        subset,
-        identity: `${font}#${index}`
-      }))
+    ? matchFontSubsets(font, source, neededFontScripts, codepoints, loadedFontSubsets)
+    : normalizeFontFamilySource(source)
+        .map((subset, index) => ({
+          family: font,
+          index,
+          subset,
+          identity: subsetIdentity(font, index, subset)
+        }))
+        .filter((match) => !loadedFontSubsets.has(match.identity))
 
   if (matches.length === 0) {
-    const unconstrained = normalizeFontFamilySource(source).filter(
-      (subset) => subset.unicodeRange == null && (subset.scripts == null || subset.scripts.length === 0)
-    )
-    if (unconstrained.length === 0) return
+    if (hasSubsettedAvailableFonts) fontMap_[font] = true
+    return
   }
 
   for (const match of matches) {
@@ -1905,50 +2071,15 @@ const writeFontToFSImmediate = (uint8: Uint8Array, isFallback: boolean = true): 
   return success
 }
 
-const processAvailableFonts = (content: string): void => {
-  if (!availableFonts) return
-  const isLargeFile = content.length > 500000
-
-  if (isLargeFile) {
-    const stylesMatch = content.match(/\[V4\+?\s*Styles?\][^\[]*(?=\[|$)/i)
-    if (stylesMatch) {
-      const stylesSection = stylesMatch[0]
-      const styleFontMatches = stylesSection.matchAll(/^Style:[^,]*,([^,]+)/gm)
-      for (const match of styleFontMatches) {
-        findAvailableFonts(match[1].trim())
-      }
-    }
-
-    const eventsMatch = content.match(/\[Events\][\s\S]*/i)
-    if (eventsMatch) {
-      const eventsContent = eventsMatch[0]
-      const fnMatches = eventsContent.matchAll(/\\fn([^\\}]*?)[\\}]/g)
-      let count = 0
-      for (const match of fnMatches) {
-        findAvailableFonts(match[1])
-        if (++count >= 1000) break
-      }
-    }
-  } else {
-    const sections = parseAss(content, true)
-
-    for (let i = 0; i < sections.length; i++) {
-      for (let j = 0; j < sections[i].body.length; j++) {
-        const entry = sections[i].body[j]
-        if (entry.key === 'Style' && typeof entry.value === 'object' && !Array.isArray(entry.value)) {
-          findAvailableFonts((entry.value as Record<string, string>).Fontname)
-        }
-      }
-    }
-
-    const eventsMatch = content.match(/\[Events\][\s\S]*/i)
-    if (eventsMatch) {
-      const eventsContent = eventsMatch[0]
-      const fnMatches = eventsContent.matchAll(/\\fn([^\\}]*?)[\\}]/g)
-      for (const match of fnMatches) {
-        findAvailableFonts(match[1])
-      }
-    }
+const processAvailableFonts = (
+  content: string,
+  options?: { isFragment?: boolean; scanStyles?: boolean; scanFn?: boolean },
+  codepoints?: CodepointIndex
+): void => {
+  if (!availableFonts && !useLocalFonts) return
+  const families = extractAssFontFamilies(content, options)
+  for (const family of families) {
+    findAvailableFonts(family, codepoints)
   }
 }
 
@@ -1972,14 +2103,18 @@ const publishPartialTrack = (text: string): boolean => {
   rebuildCueTimes()
   firstTrackEventStartTime = getFirstEventStartTime()
   subtitleColorSpace = libassYCbCrMap[requireApi().getTrackColorSpace(requireHandle())]
+  updateActiveColorMatrix()
   markNextRenderForced()
   postMessage({ target: 'verifyColorSpace', subtitleColorSpace })
   return true
 }
 
-const scanAssFonts = (fragment: string): void => {
+const scanAssFonts = (
+  fragment: string,
+  options?: { isFragment?: boolean; scanStyles?: boolean; scanFn?: boolean; scanCodepoints?: boolean }
+): void => {
   if (!fragment) return
-  ingestSubtitleText(fragment)
+  ingestSubtitleText(fragment, options)
 }
 
 const rebuildCueTimes = (): void => {
@@ -2100,7 +2235,7 @@ const loadSubtitleUrl = async (
   isCurrent: () => boolean,
   onPartialTrack?: (text: string) => void,
   announcePartial = true
-): Promise<{ content: string; emittedPartialReady: boolean }> => {
+): Promise<{ content: string; emittedPartialReady: boolean; fontsScanned: boolean }> => {
   const decoder = new AssStreamDecoder()
   let emittedPartialReady = false
   let seenBytes = 0
@@ -2112,21 +2247,29 @@ const loadSubtitleUrl = async (
     if (debug) console.log('[AkariSub] Emitting partial_ready while the subtitle asset is still loading')
   }
 
-  const bytes = await fetchBoundedAsset(url, {
+  await fetchBoundedAsset(url, {
     maxBytes: maxSubtitleBytes,
     timeoutMs: SUBTITLE_FETCH_TIMEOUT_MS,
     signal,
     label: 'Subtitle',
+    collectBytes: false,
     onChunk: (chunk, info) => {
       if (!isCurrent()) return
       seenBytes = Math.max(seenBytes, info.offset + chunk.byteLength)
-      const { completeText, newComplete } = decoder.push(chunk)
-      scanAssFonts(newComplete)
+      const { newComplete } = decoder.push(chunk)
+      if (newComplete) {
+        scanAssFonts(newComplete, {
+          isFragment: true,
+          scanStyles: true,
+          scanFn: decoder.seenEvents,
+          scanCodepoints: decoder.seenEvents
+        })
+      }
       const moreComing = info.total != null && seenBytes < info.total
       if (!moreComing || emittedPartialReady) return
       if (!announcePartial) return
-      if (onPartialTrack && hasRenderableAssPrefix(completeText)) {
-        onPartialTrack(completeText)
+      if (onPartialTrack && decoder.hasRenderablePrefix) {
+        onPartialTrack(decoder.getCompleteText())
         emitPartialReady()
       } else if ((info.total ?? 0) > LARGE_SUBTITLE_BYTES) {
         emitPartialReady()
@@ -2138,7 +2281,17 @@ const loadSubtitleUrl = async (
     throw new DOMException('The operation was aborted.', 'AbortError')
   }
 
-  return { content: new TextDecoder('utf-8').decode(bytes), emittedPartialReady }
+  const { content, tail } = decoder.finishWithTail()
+  if (tail) {
+    scanAssFonts(tail, {
+      isFragment: true,
+      scanStyles: true,
+      scanFn: decoder.seenEvents,
+      scanCodepoints: decoder.seenEvents
+    })
+  }
+
+  return { content, emittedPartialReady, fontsScanned: true }
 }
 
 const finishTrackLoad = (requestId?: number): void => {
@@ -2148,6 +2301,7 @@ const finishTrackLoad = (requestId?: number): void => {
   rebuildCueTimes()
   firstTrackEventStartTime = getFirstEventStartTime()
   subtitleColorSpace = libassYCbCrMap[api.getTrackColorSpace(handle)]
+  updateActiveColorMatrix()
   markNextRenderForced()
   postMessage({ target: 'verifyColorSpace', subtitleColorSpace })
   postMessage({ target: 'trackReady', requestId })
@@ -2158,7 +2312,11 @@ self.setTrack = ({ content }: { content: string | Uint8Array | ArrayBuffer }): v
 self.setEncryptedTrack = ({ content }: { content: EncryptedSubtitleContent }): Promise<void> =>
   trackLifecycle.setEncrypted(content)
 
-self.getColorSpace = (): void => {
+self.getColorSpace = (data?: {
+  videoColorSpace?: string | null
+  applyColorMatrixInWorker?: boolean
+}): void => {
+  applyVideoColorConversion(data?.videoColorSpace, data?.applyColorMatrixInWorker, true)
   postMessage({ target: 'verifyColorSpace', subtitleColorSpace })
 }
 
@@ -2167,6 +2325,8 @@ self.freeTrack = (): void => {
   trackLifecycle.invalidate()
   firstTrackEventStartTime = null
   protectedTrackContent = false
+  subtitleColorSpace = null
+  updateActiveColorMatrix()
   const api = requireApi()
   const handle = requireHandle()
   api.removeTrack(handle)
@@ -2229,7 +2389,7 @@ self.appendSubtitleData = ({ content }: { content: string | Uint8Array | ArrayBu
   const api = requireStreamingApi()
   assertStreamingPacket(content)
   assertStreamingCapacity()
-  ingestSubtitleText(contentToText(content))
+  ingestSubtitleText(contentToText(content), { isFragment: true })
   withProcessBytes(content, (ptr, size) => {
     api.processData(requireHandle(), ptr, size)
   })
@@ -2248,7 +2408,7 @@ self.appendSubtitleChunk = ({
   const api = requireStreamingApi()
   assertStreamingPacket(content)
   assertStreamingCapacity()
-  ingestSubtitleText(contentToText(content))
+  ingestSubtitleText(contentToText(content), { isFragment: true })
   const startMs = toLibassTimestampMs(start)
   const durationMs = toLibassTimestampMs(duration)
   withProcessBytes(content, (ptr, size) => {
@@ -2262,11 +2422,13 @@ self.appendEvents = ({ events }: { events: Partial<ASSEvent>[] }): void => {
   const handle = requireHandle()
   assertStreamingEventBatch(events)
   assertStreamingCapacity(events.length)
+  const texts: string[] = []
   for (const event of events) {
-    if (event.Text) ingestSubtitleText(event.Text)
+    if (event.Text) texts.push(event.Text)
     const index = api.allocEvent(handle)
     if (index >= 0) applyEventFields(index, event)
   }
+  if (texts.length > 0) ingestEventTexts(texts)
   afterStreamingMutation(true)
 }
 
@@ -2724,11 +2886,13 @@ const render = (
     }
 
     const useAsyncBitmapPath = asyncRender && prepareId == null
+    const colorMatrix = activeColorMatrix
 
     if (useAsyncBitmapPath) {
       const promises = frameBitmapPromises
       promises.length = written
       const bitmapOptionsEnabled = asyncRenderOptions
+      const colorConverted = colorMatrix != null
 
       for (let i = 0; i < written; ++i) {
         const metaOffset = i * RRC_IMG_STRIDE
@@ -2747,6 +2911,9 @@ const render = (
           // by a view into a larger buffer; give them a standalone copy.
           rawData = rawData.slice()
         }
+        if (colorMatrix) {
+          applyColorMatrixToRgba(rawData, colorMatrix)
+        }
 
         const imageData = createSubtitleImageData(rawData, item.w, item.h)
 
@@ -2763,7 +2930,17 @@ const render = (
             images[i].image = bitmaps[i]
           }
           if (debug) times.JSBitmapGenerationTime = Date.now() - (times.JSRenderTime || 0)
-          paintImages({ images, buffers: bitmaps, times, requestId, renderEpoch, prepareId, time, presentationId })
+          paintImages({
+            images,
+            buffers: bitmaps,
+            times,
+            requestId,
+            renderEpoch,
+            prepareId,
+            time,
+            presentationId,
+            colorConverted
+          })
           return
         }
 
@@ -2798,7 +2975,20 @@ const render = (
       // Both main-thread presentation and prepared snapshots need standalone
       // storage. In particular, Chromium cannot reliably snapshot a canvas
       // after ImageData uploads backed by the reusable WASM memory buffer.
-      if (!offCanvasCtx || prepareId != null) {
+      if (prepareId != null) {
+        let totalBytes = 0
+        for (let i = 0; i < written; ++i) {
+          const metaOffset = i * RRC_IMG_STRIDE
+          totalBytes += meta[metaOffset + 2] * meta[metaOffset + 3] * 4
+        }
+        // Reuse a worker-side scratch buffer for prepared frames (which paint
+        // synchronously inside the worker and transfer an ImageBitmap, never
+        // transferring `buffers`) to avoid 8-33 MiB per-frame allocations.
+        if (!preparedPixelScratch || preparedPixelScratch.byteLength < totalBytes) {
+          preparedPixelScratch = new Uint8ClampedArray(totalBytes)
+        }
+        copyTarget = preparedPixelScratch
+      } else if (!offCanvasCtx) {
         let totalBytes = 0
         for (let i = 0; i < written; ++i) {
           const metaOffset = i * RRC_IMG_STRIDE
@@ -2822,12 +3012,25 @@ const render = (
           const byteLength = item.w * item.h * 4
           const copiedData = copyTarget.subarray(copyOffset, copyOffset + byteLength)
           copiedData.set(self.HEAPU8C.subarray(imagePtr, imagePtr + byteLength))
+          if (colorMatrix) {
+            applyColorMatrixToRgba(copiedData, colorMatrix)
+          }
           item.image = copiedData
           copyOffset += byteLength
         }
         images[i] = item
       }
-      paintImages({ images, buffers, times, requestId, renderEpoch, prepareId, time, presentationId })
+      paintImages({
+        images,
+        buffers,
+        times,
+        requestId,
+        renderEpoch,
+        prepareId,
+        time,
+        presentationId,
+        colorConverted: copyTarget != null && colorMatrix != null
+      })
     }
   } else {
     // Not drawn, but the pack result is current: upload it with the next draw.
@@ -2987,11 +3190,15 @@ const paintRawAssAtlas = ({
 const ensurePreparedCanvas = (): OffscreenCanvasRenderingContext2D => {
   const width = self.width
   const height = self.height
-  if (!preparedCanvas) preparedCanvas = new OffscreenCanvas(width, height)
+  if (!preparedCanvas) {
+    preparedCanvas = new OffscreenCanvas(width, height)
+    preparedDirtyRects.invalidate()
+  }
   if (preparedCanvas.width !== width || preparedCanvas.height !== height) {
     preparedCanvas.width = width
     preparedCanvas.height = height
     preparedCtx = null
+    preparedDirtyRects.invalidate()
   }
   preparedCtx ??= preparedCanvas.getContext('2d', workerCanvas2dSettings())
   if (!preparedCtx) throw new Error('Prepared-frame canvas is unavailable')
@@ -3042,7 +3249,11 @@ const paintPreparedImages = (
   try {
     preparedCtx = ensurePreparedCanvas()
 
-    preparedCtx.clearRect(0, 0, width, height)
+    const firstPreparedImage = images.length > 0 ? images[0].image : null
+    const hasPreparedBitmapInputs = typeof ImageBitmap !== 'undefined' && firstPreparedImage instanceof ImageBitmap
+    const useDirtyRects = blendMode === 'wasm' && !hasPreparedBitmapInputs
+    preparedDirtyRects.clear(preparedCtx, width, height, useDirtyRects)
+
     for (const image of images) {
       if (!image.image) continue
 
@@ -3063,16 +3274,20 @@ const paintPreparedImages = (
         // rectangles. Writing them directly is output-equivalent and avoids a
         // second canvas upload plus draw for every prepared plane.
         preparedCtx.putImageData(createSubtitleImageData(pixels, image.w, image.h), image.x, image.y)
+        preparedDirtyRects.record(image.x, image.y, image.w, image.h)
         continue
       }
 
-      if (!preparedBufferCanvas) preparedBufferCanvas = new OffscreenCanvas(image.w, image.h)
-      if (preparedBufferCanvas.width !== image.w || preparedBufferCanvas.height !== image.h) {
-        preparedBufferCanvas.width = image.w
-        preparedBufferCanvas.height = image.h
-        preparedBufferCtx = null
+      if (!preparedBufferCanvas) {
+        preparedBufferCanvas = new OffscreenCanvas(image.w, image.h)
+        preparedBufferCtx = preparedBufferCanvas.getContext('2d', workerCanvas2dSettings(true))
+      } else {
+        if (preparedBufferCanvas.width !== image.w || preparedBufferCanvas.height !== image.h) {
+          preparedBufferCanvas.width = image.w
+          preparedBufferCanvas.height = image.h
+        }
+        preparedBufferCtx ??= preparedBufferCanvas.getContext('2d', workerCanvas2dSettings(true))
       }
-      preparedBufferCtx ??= preparedBufferCanvas.getContext('2d', workerCanvas2dSettings())
       if (!preparedBufferCtx) throw new Error('Prepared-frame buffer canvas is unavailable')
 
       preparedBufferCtx.putImageData(createSubtitleImageData(pixels, image.w, image.h), 0, 0)
@@ -3081,6 +3296,7 @@ const paintPreparedImages = (
 
     void postPreparedSnapshot(prepareId, renderEpoch, time).finally(() => completeRenderCycle())
   } catch (error) {
+    preparedDirtyRects.invalidate()
     for (const image of images) {
       if (image.image instanceof ImageBitmap) image.image.close()
     }
@@ -3098,7 +3314,8 @@ const paintImages = ({
   renderEpoch,
   prepareId,
   time,
-  presentationId
+  presentationId,
+  colorConverted = false
 }: {
   times: RenderTimes
   images: RenderResultItem[]
@@ -3108,6 +3325,7 @@ const paintImages = ({
   prepareId?: number
   time?: number
   presentationId?: number
+  colorConverted?: boolean
 }): void => {
   metrics.pendingRenders--
 
@@ -3133,6 +3351,7 @@ const paintImages = ({
     target: 'render',
     asyncRender,
     preblended: blendMode === 'wasm',
+    colorConverted,
     images,
     times,
     width,
@@ -3147,11 +3366,13 @@ const paintImages = ({
     if (offCanvas!.height !== height || offCanvas!.width !== width) {
       offCanvas!.width = width
       offCanvas!.height = height
+      offCanvasDirtyRects.invalidate()
     }
-    offCanvasCtx!.clearRect(0, 0, width, height)
 
     const firstImage = imageCount > 0 ? images[0].image : null
     const hasImageBitmapInputs = typeof ImageBitmap !== 'undefined' && firstImage instanceof ImageBitmap
+    const useDirtyRects = !hasImageBitmapInputs && !asyncRender && blendMode === 'wasm'
+    offCanvasDirtyRects.clear(offCanvasCtx!, width, height, useDirtyRects)
 
     if (hasImageBitmapInputs) {
       // Batch draw all ImageBitmaps. This is much faster than rebuilding ImageData
@@ -3165,6 +3386,7 @@ const paintImages = ({
         }
       }
     } else {
+      const colorMatrix = activeColorMatrix
       for (let i = 0; i < imageCount; i++) {
         const img = images[i]
         if (img.image) {
@@ -3174,21 +3396,31 @@ const paintImages = ({
           const pointer = img.image as number
           const byteLength = imgW * imgH * 4
           const rawData = self.HEAPU8C.subarray(pointer, pointer + byteLength)
+          if (colorMatrix) {
+            applyColorMatrixToRgba(rawData, colorMatrix)
+          }
 
           if (blendMode === 'wasm') {
             // WASM blend planes are flattened and disjoint, so direct writes
             // preserve their pixels without an intermediate upload/draw.
             offCanvasCtx!.putImageData(createSubtitleImageData(rawData, imgW, imgH), img.x, img.y)
+            offCanvasDirtyRects.record(img.x, img.y, imgW, imgH)
             continue
           }
 
-          if (bufferCanvas!.width !== imgW || bufferCanvas!.height !== imgH) {
-            bufferCanvas!.width = imgW
-            bufferCanvas!.height = imgH
+          if (!bufferCanvas) {
+            bufferCanvas = new OffscreenCanvas(imgW, imgH)
+            bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings(true))
+          } else {
+            if (bufferCanvas.width !== imgW || bufferCanvas.height !== imgH) {
+              bufferCanvas.width = imgW
+              bufferCanvas.height = imgH
+            }
+            bufferCtx ??= bufferCanvas.getContext('2d', workerCanvas2dSettings(true))
           }
 
           bufferCtx!.putImageData(createSubtitleImageData(rawData, imgW, imgH), 0, 0)
-          offCanvasCtx!.drawImage(bufferCanvas!, img.x, img.y)
+          offCanvasCtx!.drawImage(bufferCanvas, img.x, img.y)
         }
       }
     }
@@ -3253,6 +3485,12 @@ self.init = async (data: any): Promise<void> => {
   hasBitmapBug = data.hasBitmapBug
   cueTracking = resolveCueTracking(data.cueTracking)
   applyCanvasColorSpace(data.canvasColorSpace, data.hdr)
+  if (data.videoColorSpace !== undefined) {
+    videoColorSpace = normalizeVideoColorSpace(data.videoColorSpace)
+  }
+  if (data.applyColorMatrixInWorker !== undefined) {
+    applyColorMatrixInWorker = !!data.applyColorMatrixInWorker
+  }
   wasmSimd = !!data.wasmSimd
   wasmThreads = !!data.wasmThreads
   fullTrackWarmupEnabled = !!data.fullTrackWarmup
@@ -3466,6 +3704,8 @@ self.init = async (data: any): Promise<void> => {
     }
 
     availableFonts = data.availableFonts
+    hasSubsettedAvailableFonts = availableFontsHaveSubsets(availableFonts)
+    hasAsciiUnicodeRangeSubsets = hasSubsettedAvailableFonts && availableFontsHaveAsciiUnicodeRange(availableFonts)
     lazyFonts = data.lazyFonts !== false
     debug = data.debug
     targetFps = data.targetFps || targetFps
@@ -3486,13 +3726,15 @@ self.init = async (data: any): Promise<void> => {
         const source = availableFonts?.[fontKey]
         if (!source) continue
         const matches = lazyFonts
-          ? matchFontSubsets(fontKey, source, neededFontScripts)
-          : normalizeFontFamilySource(source).map((subset, index) => ({
-              family: fontKey,
-              index,
-              subset,
-              identity: `${fontKey}#${index}`
-            }))
+          ? matchFontSubsets(fontKey, source, neededFontScripts, undefined, loadedFontSubsets)
+          : normalizeFontFamilySource(source)
+              .map((subset, index) => ({
+                family: fontKey,
+                index,
+                subset,
+                identity: subsetIdentity(fontKey, index, subset)
+              }))
+              .filter((match) => !loadedFontSubsets.has(match.identity))
         for (const match of matches) {
           if (loadedFontSubsets.has(match.identity)) continue
           const src = match.subset.src
@@ -3560,6 +3802,7 @@ self.init = async (data: any): Promise<void> => {
     let subContent = data.subContent
     let decryptedSubContent: Uint8Array | null = null
     let emittedPartialReady = false
+    let fontsAlreadyScanned = false
 
     if (data.encryptedSubContent) {
       protectedTrackContent = true
@@ -3572,6 +3815,7 @@ self.init = async (data: any): Promise<void> => {
         const loaded = await trackLifecycle.initialUrl(data.subUrl)
         subContent = loaded.content
         emittedPartialReady = loaded.emittedPartialReady
+        fontsAlreadyScanned = !!loaded.fontsScanned
       }
     }
 
@@ -3585,7 +3829,7 @@ self.init = async (data: any): Promise<void> => {
     }
 
     if (typeof subContent === 'string') {
-      ingestSubtitleText(subContent)
+      if (!fontsAlreadyScanned) ingestSubtitleText(subContent)
       if (clampPos) subContent = fixPlayRes(subContent)
       if (dropAllBlur) subContent = dropBlur(subContent)
     } else if (debug && (clampPos || dropAllBlur)) {
@@ -3660,6 +3904,7 @@ self.init = async (data: any): Promise<void> => {
     rebuildCueTimes()
     firstTrackEventStartTime = getFirstEventStartTime()
     subtitleColorSpace = libassYCbCrMap[requireApi().getTrackColorSpace(requireHandle())]
+    updateActiveColorMatrix()
     requireApi().setDropAnimations(requireHandle(), data.dropAllAnimations || 0)
     requireApi().setAdaptiveBlendLayouts(requireHandle(), data.adaptiveBlendLayouts ? 1 : 0)
     blockingFullTrackWarmup = data.blockingFullTrackWarmup
@@ -3741,11 +3986,12 @@ const attachWebGL2OrCanvas2d = (canvas: OffscreenCanvas, useRawAssImageGpu: bool
   }
 
   offCanvasCtx = canvas.getContext('2d', workerCanvas2dSettings())
+  offCanvasDirtyRects.invalidate()
   // Plain offscreen rendering draws raw WASM image pointers through a reusable
   // buffer canvas. Create it regardless of asyncRender because the render path
   // deliberately disables per-image ImageBitmap creation for offscreenRender=true.
-  bufferCanvas = new OffscreenCanvas(self.width, self.height)
-  bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings())
+  bufferCanvas = new OffscreenCanvas(1, 1)
+  bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings(true))
   offscreenRender = true
 }
 
@@ -3861,6 +4107,7 @@ self.detachOffscreen = (): void => {
   releaseRawAssGpuRenderer()
   offCanvas = new OffscreenCanvas(self.width, self.height)
   offCanvasCtx = offCanvas.getContext('2d', workerCanvas2dSettings())
+  offCanvasDirtyRects.invalidate()
   offscreenRender = 'hybrid'
 }
 
@@ -3880,6 +4127,7 @@ self.presentFrame = ({
     if (isStalePresentation(presentationId, latestPresentationId)) return
     latestPresentationId = Math.max(latestPresentationId, presentationId)
     if (!offCanvasCtx || !offCanvas) return
+    offCanvasDirtyRects.invalidate()
     offCanvasCtx.clearRect(0, 0, offCanvas.width, offCanvas.height)
     offCanvasCtx.drawImage(bitmap, 0, 0)
     painted = true
@@ -3926,6 +4174,7 @@ self.video = ({
   isPaused,
   rate: newRate,
   renderAhead,
+  colorSpace,
   canvasColorSpace: nextColorSpace,
   hdr
 }: {
@@ -3933,10 +4182,14 @@ self.video = ({
   isPaused?: boolean
   rate?: number
   renderAhead?: number
+  colorSpace?: string | null
   canvasColorSpace?: CanvasColorSpace
   hdr?: boolean
 }): void => {
   applyCanvasColorSpace(nextColorSpace, hdr)
+  if (colorSpace !== undefined) {
+    applyVideoColorConversion(colorSpace, undefined, false)
+  }
   if (renderAhead != null && Number.isFinite(renderAhead)) configuredRenderAheadSeconds = renderAhead
   if (currentTime != null) setCurrentTime(currentTime)
   if (isPaused != null) setIsPaused(isPaused)
@@ -4092,6 +4345,9 @@ self.destroy = (): void => {
   preparedCtx = null
   preparedBufferCanvas = null
   preparedBufferCtx = null
+  preparedPixelScratch = null
+  offCanvasDirtyRects.invalidate()
+  preparedDirtyRects.invalidate()
 
   if (_Module) {
     if (rrcBufPtr) {
@@ -4212,7 +4468,7 @@ const readStyle = (index: number): ASSStyle => {
 }
 
 self.createEvent = ({ event }: { event: Partial<ASSEvent> }): void => {
-  if (event.Text) ingestSubtitleText(event.Text)
+  if (event.Text) ingestEventTexts([event.Text])
   const index = requireApi().allocEvent(requireHandle())
   if (index >= 0) applyEventFields(index, event)
   syncTotalEventsMetric()
@@ -4237,7 +4493,7 @@ self.getEvents = (): void => {
 }
 
 self.setEvent = ({ event, index }: { event: Partial<ASSEvent>; index: number }): void => {
-  if (event.Text) ingestSubtitleText(event.Text)
+  if (event.Text) ingestEventTexts([event.Text])
   applyEventFields(index, event)
   rebuildCueTimes()
   if (lastActiveCues.has(index)) lastActiveCues.set(index, readCueEvent(index))

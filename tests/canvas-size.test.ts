@@ -92,6 +92,10 @@ describe('subtitle canvas pixel dimensions', () => {
     // Explicit force=true still posts a canvas message without rewriting unchanged styles.
     renderer.resize(1569.287640094757, 883.0136204957962, 2.5, 3.25, true)
     expect(styleWrites).toBe(2)
+    expect(gpuSizes).toEqual([
+      [1569, 883],
+      [1569, 883]
+    ])
     expect(messages).toHaveLength(2)
     expect(messages[1].data.force).toBe(true)
 

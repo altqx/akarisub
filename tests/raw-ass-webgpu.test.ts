@@ -564,4 +564,22 @@ describe('worker WebGPU raw ASS renderer', () => {
     expect(named(device, 'writeTexture')).toHaveLength(1)
     renderer.destroy()
   })
+
+  test('avoids per-frame reallocation oscillation when alternating orthogonal large and multi-page extents', async () => {
+    const { renderer } = await initRenderer()
+    const device = devices[0]
+    device.calls.length = 0
+
+    // Two incompatible extents whose union (4096x4096x32 = 512 MiB) exceeds 256 MiB,
+    // while both textures together (128 MiB + 128 MiB = 256 MiB) fit the budget.
+    const r = renderer as any
+    for (let i = 0; i < 10; i++) {
+      r._ensureTexture(4096, 4096, 8)
+      r._ensureTexture(4096, 1024, 32)
+    }
+
+    expect(renderer.atlasStats.textureAllocations).toBe(2)
+    expect(named(device, 'createTexture')).toHaveLength(2)
+    renderer.destroy()
+  })
 })
