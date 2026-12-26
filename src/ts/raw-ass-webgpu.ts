@@ -110,12 +110,27 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4f {
 export const isWorkerWebGPUSupported = (): boolean =>
   typeof navigator !== 'undefined' && !!(navigator as Navigator & { gpu?: GPU }).gpu
 
-/** Adapter and device, or null when the browser has no usable adapter. */
+const SOFTWARE_WEBGPU_ADAPTER_RE = /swiftshader|llvmpipe|lavapipe|basic render/i
+
+const isSoftwareWebGPUAdapter = (adapter: GPUAdapter): boolean => {
+  const adapterWithFallback = adapter as GPUAdapter & {
+    isFallbackAdapter?: boolean
+    info?: GPUAdapterInfo & { isFallbackAdapter?: boolean }
+  }
+  const info = adapterWithFallback.info
+  if (adapterWithFallback.isFallbackAdapter === true || info?.isFallbackAdapter === true) {
+    return true
+  }
+  const summary = `${info?.architecture ?? ''} ${info?.description ?? ''} ${info?.device ?? ''}`
+  return SOFTWARE_WEBGPU_ADAPTER_RE.test(summary)
+}
+
+/** Adapter and device, or null when the browser has no usable hardware adapter. */
 const acquireDevice = async (): Promise<{ adapter: GPUAdapter; device: GPUDevice } | null> => {
   const gpu = (navigator as Navigator & { gpu?: GPU }).gpu
   if (!gpu) return null
   const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' })
-  if (!adapter) return null
+  if (!adapter || isSoftwareWebGPUAdapter(adapter)) return null
   return { adapter, device: await adapter.requestDevice() }
 }
 

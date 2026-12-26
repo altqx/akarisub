@@ -207,6 +207,35 @@ describe('worker WebGPU raw ASS renderer', () => {
     expect(canvas.contextRequests).toBe(0)
   })
 
+  test('rejects software/fallback WebGPU adapters without binding the canvas', async () => {
+    const softwareAdapters = [
+      { isFallbackAdapter: true, requestDevice: async () => fakeDevice().device },
+      { info: { isFallbackAdapter: true }, requestDevice: async () => fakeDevice().device },
+      { info: { architecture: 'swiftshader', description: '' }, requestDevice: async () => fakeDevice().device },
+      { info: { description: 'Google SwiftShader' }, requestDevice: async () => fakeDevice().device },
+      { info: { description: 'llvmpipe (LLVM 17.0.6, 256 bits)' }, requestDevice: async () => fakeDevice().device },
+      { info: { description: 'lavapipe' }, requestDevice: async () => fakeDevice().device },
+      { info: { description: 'Microsoft Basic Render Driver' }, requestDevice: async () => fakeDevice().device }
+    ]
+    for (const adapter of softwareAdapters) {
+      let requestedDevice = false
+      install(navigator, 'gpu', {
+        requestAdapter: async () => ({
+          ...adapter,
+          requestDevice: async () => {
+            requestedDevice = true
+            return fakeDevice().device
+          }
+        }),
+        getPreferredCanvasFormat: () => 'bgra8unorm'
+      })
+      const { ok, canvas } = await initRenderer()
+      expect(ok).toBe(false)
+      expect(requestedDevice).toBe(false)
+      expect(canvas.contextRequests).toBe(0)
+    }
+  })
+
   test('leaves the canvas free when a probe canvas loses the device', async () => {
     let probes = 0
     install(
