@@ -96,7 +96,7 @@ export const streamingPayloadBytes = (content: string | Uint8Array | ArrayBuffer
   typeof content === 'string' ? content.length * 2 : content.byteLength
 
 export const assertStreamingPacket = (content: string | Uint8Array | ArrayBuffer): void => {
-  if (encodedLength(content) > MAX_STREAM_PACKET_BYTES) {
+  if (encodedLength(content, MAX_STREAM_PACKET_BYTES) > MAX_STREAM_PACKET_BYTES) {
     throw new Error(`Streaming packet exceeds the ${MAX_STREAM_PACKET_BYTES} byte limit`)
   }
 }
