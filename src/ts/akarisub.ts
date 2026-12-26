@@ -100,11 +100,13 @@ interface DemandMetadata {
 interface DemandTiming {
   dispatchedAt: number
   renderEpoch: number
+  frameIndex?: number
 }
 
 interface PrepareRequest {
   index: number
   renderEpoch: number
+  dispatchedAt?: number
   presentation?: DemandMetadata
 }
 
@@ -203,6 +205,12 @@ const isLikelyWebKit = (): boolean => {
 export default class AkariSub extends EventTarget {
   private static readonly MAX_PENDING_DEMANDS = 3
   private static readonly MAX_FONT_BYTES = 32 * 1024 * 1024
+  private static readonly REFRESH_SAMPLE_TARGET = 48
+  private static readonly MAX_REFRESH_SAMPLING_TICKS = 96
+  private static readonly PREFETCH_SUSPEND_RATIO = 0.9
+  private static readonly PREFETCH_RESUME_RATIO = 0.65
+  private static readonly PREFETCH_SUSPEND_STREAK = 2
+  private static readonly PREFETCH_RESUME_STREAK = 6
   private static readonly RESIZE_DEBOUNCE_MS = 64
   private static readonly RESIZE_MAX_WAIT_MS = 200
 
@@ -285,13 +293,25 @@ export default class AkariSub extends EventTarget {
   private _lastPresentedFrameIndex?: number
   private _refreshSamples: number[] = []
   private _refreshRafHandle: number | null = null
+  private _refreshRafGeneration: number = 0
+  private _refreshListenersAttached: boolean = false
   private _lastRefreshRafTime?: number
   private _prepareQueue: number[] = []
   private _prepareRequests = new Map<number, PrepareRequest>()
   private _lastRvfcMediaTime: number | null = null
   private _nextPrepareId: number = 1
   private _prepareForce: boolean = true
+  private _prepareDirtiedBaseline: boolean = false
   private _prepareFailureEpoch: number = -1
+  private _prefetchSuspended: boolean = false
+  private _slowRenderStreak: number = 0
+  private _fastRenderStreak: number = 0
+  private _consecutiveObsoleteFallbacks: number = 0
+  private _lastPaintedEpoch: number = -1
+  private _lastPaintedFrameIndex?: number
+  private _lastSyncedPaused?: boolean
+  private _lastSyncedMediaTime?: number
+  private _lastSyncedPlaybackRate?: number
   private _timingCompensationSeconds: number = 0
   private _rvfcHandle: number | null = null
   private _rvfcGeneration: number = 0
@@ -307,6 +327,8 @@ export default class AkariSub extends EventTarget {
   private _boundSetRate: () => void
   private _boundUpdateColorSpace: () => void
   private _boundHandleRVFC: (now: number, metadata: VideoFrameCallbackMetadata) => void
+  private _boundVisibilityChange: () => void
+  private _boundWindowResize: () => void
 
   private _gpuRenderer: AnyGPURenderer | null = null
   private _gpuInitPromise: Promise<void> | null = null
@@ -535,6 +557,21 @@ export default class AkariSub extends EventTarget {
     this._boundSetRate = () => this._syncVideoClock(new Event('ratechange'))
     this._boundUpdateColorSpace = this._updateColorSpace.bind(this)
     this._boundHandleRVFC = this._handleRVFC.bind(this)
+    this._boundVisibilityChange = () => {
+      if (this._destroyed) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        this._stopRefreshSampling()
+      } else {
+        this._startRefreshSampling(true)
+      }
+    }
+    this._boundWindowResize = () => {
+      if (this._destroyed || !this._frameTimeline) return
+      this._startRefreshSampling(true)
+    }
+    if (this._frameTimeline) {
+      this._attachRefreshListeners()
+    }
 
     if (this._video) {
       this.setVideo(this._video)
@@ -1498,9 +1535,13 @@ export default class AkariSub extends EventTarget {
     const { width, height, storageWidth, storageHeight } = layout
 
     if (width > 0 && height > 0 && (this._canvasctrl.width !== width || this._canvasctrl.height !== height)) {
+      this._prefetchSuspended = false
       this._bumpRenderEpoch()
       this._canvasctrl.width = width
       this._canvasctrl.height = height
+      if (this._frameTimeline && this._canvasParent && !this._isVideoPausedForWorker()) {
+        this._startRefreshSampling(true)
+      }
     }
 
     if (this._gpuRenderer && width > 0 && height > 0) {
@@ -1670,7 +1711,6 @@ export default class AkariSub extends EventTarget {
       }
 
       video.addEventListener('timeupdate', this._boundTimeUpdate, false)
-      video.addEventListener('progress', this._boundTimeUpdate, false)
       video.addEventListener('play', this._boundTimeUpdate, false)
       video.addEventListener('playing', this._boundTimeUpdate, false)
       video.addEventListener('pause', this._boundTimeUpdate, false)
@@ -1757,6 +1797,7 @@ export default class AkariSub extends EventTarget {
   /** Fetch and load an ASS/SSA track from `url`. */
   setTrackByUrl(url: string): void {
     this._supersedePendingTrackActivation()
+    this._prefetchSuspended = false
     this._bumpRenderEpoch()
     this.sendMessage('setTrackByUrl', { url })
     this._reAttachOffscreen()
@@ -1767,6 +1808,7 @@ export default class AkariSub extends EventTarget {
   setTrack(content: string | Uint8Array | ArrayBuffer): void {
     assertSubtitleBudget(content, this._maxSubtitleBytes)
     this._supersedePendingTrackActivation()
+    this._prefetchSuspended = false
     this._bumpRenderEpoch()
     this.sendMessage('setTrack', { content }, AkariSub._getSubtitleTransfers(content))
     this._reAttachOffscreen()
@@ -1781,6 +1823,7 @@ export default class AkariSub extends EventTarget {
   setEncryptedTrack(content: EncryptedSubtitleContent): void {
     assertEncryptedBudget(content, this._maxSubtitleBytes)
     this._supersedePendingTrackActivation()
+    this._prefetchSuspended = false
     this._bumpRenderEpoch()
     this.sendMessage('setEncryptedTrack', { content }, AkariSub._getSubtitleTransfers(undefined, content))
     this._reAttachOffscreen()
@@ -1806,6 +1849,7 @@ export default class AkariSub extends EventTarget {
     this._pendingStreamingSizes = []
     this._pendingStreamingBytes = 0
     this._supersedePendingTrackActivation()
+    this._prefetchSuspended = false
     this._bumpRenderEpoch()
     this.sendMessage(
       'initStreamingTrack',
@@ -1921,6 +1965,7 @@ export default class AkariSub extends EventTarget {
     if (!ready || this._destroyed) throw new Error('Renderer was destroyed before the track could be activated')
     if (id < 0) throw new Error('No preloaded track is ready')
 
+    this._prefetchSuspended = false
     this._bumpRenderEpoch()
     const requestId = this._nextTrackRequestId++
     const readiness = this._waitForTrackReady(requestId)
@@ -2133,7 +2178,14 @@ export default class AkariSub extends EventTarget {
    */
   setFrameTimeline(frameTimes: FrameTimeline | null): void {
     this._frameTimeline = frameTimes ? normalizeFrameTimeline(frameTimes) : null
-    if (this._frameTimeline) this._startRefreshSampling()
+    this._prefetchSuspended = false
+    if (this._frameTimeline) {
+      this._attachRefreshListeners()
+      this._startRefreshSampling(true)
+    } else {
+      this._detachRefreshListeners()
+      this._stopRefreshSampling()
+    }
     this._bumpRenderEpoch()
     void this.sendMessage('frameTimelineMode', {
       enabled: this._frameTimeline != null && this.framePrefetch > 0
@@ -2326,9 +2378,43 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
-  private _startRefreshSampling(): void {
+  private _attachRefreshListeners(): void {
+    if (this._destroyed || this._refreshListenersAttached) return
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function' && this._boundVisibilityChange) {
+      document.addEventListener('visibilitychange', this._boundVisibilityChange, false)
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && this._boundWindowResize) {
+      window.addEventListener('resize', this._boundWindowResize, false)
+    }
+    this._refreshListenersAttached = true
+  }
+
+  /** @internal */
+  private _detachRefreshListeners(): void {
+    if (!this._refreshListenersAttached) return
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function' && this._boundVisibilityChange) {
+      document.removeEventListener('visibilitychange', this._boundVisibilityChange, false)
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function' && this._boundWindowResize) {
+      window.removeEventListener('resize', this._boundWindowResize, false)
+    }
+    this._refreshListenersAttached = false
+  }
+
+  /** @internal */
+  private _stopRefreshSampling(): void {
+    this._refreshRafGeneration = (this._refreshRafGeneration ?? 0) + 1
+    if (this._refreshRafHandle != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._refreshRafHandle)
+    }
+    this._refreshRafHandle = null
+    this._lastRefreshRafTime = undefined
+  }
+
+  /** @internal */
+  private _startRefreshSampling(reset: boolean = false): void {
     if (
-      this._refreshRafHandle != null ||
+      this._destroyed ||
       !this._frameTimeline ||
       !this._canvasParent ||
       typeof requestAnimationFrame !== 'function'
@@ -2336,17 +2422,57 @@ export default class AkariSub extends EventTarget {
       return
     }
 
-    const sample = (time: number): void => {
-      if (this._destroyed) return
+    const samples = (this._refreshSamples ??= [])
+    if (reset) {
+      // Always discard stale samples on display/timeline resets, even while
+      // paused or hidden, so resuming on a different-refresh monitor re-samples.
+      this._stopRefreshSampling()
+      samples.length = 0
+    }
 
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      this._stopRefreshSampling()
+      return
+    }
+
+    if ((this._video || this._videoFrameClock) && this._isVideoPausedForWorker()) {
+      this._stopRefreshSampling()
+      return
+    }
+
+    if (this._refreshRafHandle != null) return
+    if (!reset && samples.length >= AkariSub.REFRESH_SAMPLE_TARGET) return
+
+    const generation = ++this._refreshRafGeneration
+    let ticks = 0
+    const sample = (time: number): void => {
+      if (generation !== this._refreshRafGeneration) return
+      this._refreshRafHandle = null
+      if (
+        this._destroyed ||
+        !this._frameTimeline ||
+        (typeof document !== 'undefined' && document.visibilityState === 'hidden') ||
+        ((this._video || this._videoFrameClock) && this._isVideoPausedForWorker())
+      ) {
+        this._lastRefreshRafTime = undefined
+        return
+      }
+
+      ticks++
       if (Number.isFinite(this._lastRefreshRafTime)) {
         const interval = time - this._lastRefreshRafTime!
         if (interval >= 3 && interval <= 50) {
-          this._refreshSamples.push(interval)
-          if (this._refreshSamples.length > 48) this._refreshSamples.shift()
+          samples.push(interval)
+          if (samples.length > AkariSub.REFRESH_SAMPLE_TARGET) samples.shift()
         }
       }
       this._lastRefreshRafTime = time
+
+      if (samples.length >= AkariSub.REFRESH_SAMPLE_TARGET || ticks >= AkariSub.MAX_REFRESH_SAMPLING_TICKS) {
+        this._lastRefreshRafTime = undefined
+        return
+      }
+
       this._refreshRafHandle = requestAnimationFrame(sample)
     }
 
@@ -2507,6 +2633,8 @@ export default class AkariSub extends EventTarget {
 
   /** Make a freshly painted base canvas visible without discarding future prefetch. */
   private _activateBaseCanvas(presentedIndex?: number): void {
+    this._lastPaintedEpoch = this._renderEpoch
+    if (presentedIndex != null) this._lastPaintedFrameIndex = presentedIndex
     if (!this._presentationOwner) return
     this._presentationOwner.activateBase(presentedIndex)
   }
@@ -2771,15 +2899,83 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
+  private _isPrefetchActive(): boolean {
+    return (
+      this._frameTimeline != null &&
+      this.framePrefetch > 0 &&
+      !this._prefetchSuspended &&
+      !((this._prepareFailureEpoch ?? -1) >= 0 && this._prepareFailureEpoch === this._renderEpoch)
+    )
+  }
+
+  /** @internal */
+  private _framePeriodMsAt(frameIndex?: number): number | null {
+    const timeline = this._frameTimeline
+    if (!timeline || timeline.length < 2) return null
+    const rawRate = Math.abs(this._videoPlaybackRateForWorker())
+    if (!Number.isFinite(rawRate) || rawRate === 0) return null
+    const playbackRate = Math.max(0.1, rawRate)
+
+    // Use the local median of up to 5 adjacent intervals so single-frame VFR
+    // glitches or long still-frame gaps do not skew overload detection.
+    const center = frameIndex != null && frameIndex >= 0 ? Math.min(frameIndex, timeline.length - 2) : 0
+    const start = Math.max(0, center - 2)
+    const end = Math.min(timeline.length - 2, center + 2)
+    const intervals: number[] = []
+    for (let i = start; i <= end; i++) {
+      const dt = timeline[i + 1] - timeline[i]
+      if (Number.isFinite(dt) && dt > 0) intervals.push(dt)
+    }
+    if (intervals.length === 0) return null
+    intervals.sort((a, b) => a - b)
+    const medianSec = intervals[intervals.length >> 1]
+    const periodMs = (medianSec * 1000) / playbackRate
+    return periodMs >= 1 && periodMs <= 1000 ? periodMs : null
+  }
+
+  /** @internal */
+  private _suspendPrefetch(): void {
+    this._prefetchSuspended = true
+    this._fastRenderStreak = 0
+    if (this._prepareQueue) this._prepareQueue.length = 0
+  }
+
+  /** @internal */
+  private _observeRenderDuration(durationMs: number, frameIndex?: number): void {
+    if (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > 2000) return
+    const framePeriodMs = this._framePeriodMsAt(frameIndex)
+    if (framePeriodMs == null) return
+
+    if (!this._prefetchSuspended) {
+      if (durationMs > framePeriodMs * AkariSub.PREFETCH_SUSPEND_RATIO) {
+        this._slowRenderStreak = (this._slowRenderStreak ?? 0) + 1
+        this._fastRenderStreak = 0
+        if (this._slowRenderStreak >= AkariSub.PREFETCH_SUSPEND_STREAK) {
+          this._suspendPrefetch()
+        }
+      } else {
+        this._slowRenderStreak = 0
+      }
+      return
+    }
+
+    if (durationMs < framePeriodMs * AkariSub.PREFETCH_RESUME_RATIO) {
+      this._fastRenderStreak = (this._fastRenderStreak ?? 0) + 1
+      if (this._fastRenderStreak >= AkariSub.PREFETCH_RESUME_STREAK) {
+        this._prefetchSuspended = false
+        this._slowRenderStreak = 0
+        this._fastRenderStreak = 0
+        this._consecutiveObsoleteFallbacks = 0
+      }
+    } else {
+      this._fastRenderStreak = 0
+    }
+  }
+
+  /** @internal */
   private _primePreparedFrames(mediaTime: number): void {
     const timeline = this._frameTimeline
-    if (
-      !timeline ||
-      timeline.length === 0 ||
-      this.framePrefetch <= 0 ||
-      this._destroyed ||
-      (this._prepareFailureEpoch ?? -1) >= 0 && this._prepareFailureEpoch === this._renderEpoch
-    ) {
+    if (!this._isPrefetchActive() || !timeline || timeline.length === 0 || this._destroyed) {
       return
     }
 
@@ -2803,13 +2999,7 @@ export default class AkariSub extends EventTarget {
 
   /** @internal */
   private _dispatchNextPreparation(): void {
-    if (
-      this.busy ||
-      !this._workerReady ||
-      !this._frameTimeline ||
-      this.framePrefetch <= 0 ||
-      (this._prepareFailureEpoch ?? -1) >= 0 && this._prepareFailureEpoch === this._renderEpoch
-    ) {
+    if (this.busy || !this._workerReady || !this._isPrefetchActive() || !this._frameTimeline) {
       return
     }
 
@@ -2823,10 +3013,11 @@ export default class AkariSub extends EventTarget {
     if (!Number.isFinite(time)) return
 
     const prepareId = this._nextPrepareId++
-    this._prepareRequests.set(prepareId, { index, renderEpoch: this._renderEpoch })
+    this._prepareRequests.set(prepareId, { index, renderEpoch: this._renderEpoch, dispatchedAt: performance.now() })
     this.busy = true
     const force = this._prepareForce
     this._prepareForce = false
+    this._prepareDirtiedBaseline = true
     this._postWorkerMessage('prepare', {
       time: time + this.timeOffset,
       prepareId,
@@ -2855,14 +3046,32 @@ export default class AkariSub extends EventTarget {
       // Fall back to demand rendering for this epoch and let a later epoch retry.
       this._prepareFailureEpoch = this._renderEpoch
       this._prepareQueue.length = 0
+    } else if (validEpoch && request?.dispatchedAt != null) {
+      this._observeRenderDuration(performance.now() - request.dispatchedAt, request.index)
     }
 
     if (request?.presentation) {
       const presentation = request.presentation
       const currentIndex = this._currentExactFrameIndex()
       const obsolete = currentIndex != null && request.index < currentIndex
+      const paintedThisEpoch = this._lastPaintedEpoch === this._renderEpoch
+      const lastPaintedIndex = paintedThisEpoch ? (this._lastPaintedFrameIndex ?? -1) : -1
+      const priorObsoleteFallbacks = this._consecutiveObsoleteFallbacks ?? 0
+      const pendingCount = this._pendingDemandTimes?.length ?? 0
+      // Under sustained overload (renderTime > framePeriod), every fallback
+      // frame arrives behind the playhead. After one transient skip, present
+      // the completed frame instead of discarding forever and suspend prefetch
+      // so normal demand rendering can keep presenting frames.
+      const rescueObsolete =
+        obsolete && request.index > lastPaintedIndex && (priorObsoleteFallbacks >= 1 || pendingCount === 0)
 
-      if (data.bitmap && validEpoch && !obsolete) {
+      if (data.bitmap && validEpoch && (!obsolete || rescueObsolete)) {
+        if (rescueObsolete) {
+          this._suspendPrefetch()
+        }
+        this._consecutiveObsoleteFallbacks = 0
+        this._lastPaintedEpoch = this._renderEpoch
+        this._lastPaintedFrameIndex = request.index
         this._presentPreparedFrame(
           {
             width: data.width ?? this._canvasctrl.width,
@@ -2881,6 +3090,7 @@ export default class AkariSub extends EventTarget {
 
       data.bitmap?.close()
       if (validEpoch && obsolete) {
+        this._consecutiveObsoleteFallbacks = priorObsoleteFallbacks + 1
         this._prepareForce = true
         this._finishWorkerSlot()
         return
@@ -2929,6 +3139,13 @@ export default class AkariSub extends EventTarget {
     if (!this._activatePresentation(presentationId, frame.time)) {
       this._presentation.reject(frame)
       return
+    }
+
+    this._prepareDirtiedBaseline = true
+    this._consecutiveObsoleteFallbacks = 0
+    if (frame.index != null) {
+      this._lastPaintedEpoch = this._renderEpoch
+      this._lastPaintedFrameIndex = frame.index
     }
 
     const { bitmap, width, height, stage } = frame
@@ -3026,6 +3243,11 @@ export default class AkariSub extends EventTarget {
   private _bumpRenderEpoch(): void {
     this._renderEpoch++
     this._prepareFailureEpoch = -1
+    this._consecutiveObsoleteFallbacks = 0
+    this._lastPaintedEpoch = -1
+    this._lastPaintedFrameIndex = undefined
+    this._slowRenderStreak = 0
+    this._fastRenderStreak = 0
     this._pendingDemandTimes.length = 0
     this._demandTimings.clear()
     this._clearPendingGPURender()
@@ -3226,6 +3448,43 @@ export default class AkariSub extends EventTarget {
     const currentTime = this._currentVideoTimeWithOffset()
     const playbackRate = this._videoPlaybackRateForWorker()
     const isPaused = this._isVideoPausedForWorker()
+
+    const previousSyncedTime = this._lastSyncedMediaTime
+    const previousSyncedRate = this._lastSyncedPlaybackRate
+
+    const isPassiveNetworkEvent = event?.type === 'progress' || event?.type === 'stalled'
+    if (
+      isPassiveNetworkEvent &&
+      this._lastSyncedPaused === isPaused &&
+      previousSyncedTime === currentTime &&
+      previousSyncedRate === playbackRate
+    ) {
+      return
+    }
+    this._lastSyncedPaused = isPaused
+    this._lastSyncedMediaTime = currentTime
+    this._lastSyncedPlaybackRate = playbackRate
+
+    if (this._prefetchSuspended) {
+      const rateDecreased =
+        previousSyncedRate != null && Math.abs(playbackRate) < Math.abs(previousSyncedRate) - 0.05
+      const largeSeek =
+        (event?.type === 'seeking' || event?.type === 'seeked') &&
+        previousSyncedTime != null &&
+        Math.abs(currentTime - previousSyncedTime) > 5
+      if (rateDecreased || largeSeek) {
+        this._prefetchSuspended = false
+        this._slowRenderStreak = 0
+        this._fastRenderStreak = 0
+        this._consecutiveObsoleteFallbacks = 0
+      }
+    }
+
+    if (this._frameTimeline) {
+      if (isPaused) this._stopRefreshSampling()
+      else this._startRefreshSampling()
+    }
+
     this.setCurrentTime(isPaused, currentTime, playbackRate)
 
     if (!this._onDemandRender) return
@@ -3233,15 +3492,16 @@ export default class AkariSub extends EventTarget {
     // RVFC and presentVideoFrame render ahead while frames are advancing. When
     // playback pauses, stalls, or seeks, the last ahead render can be visibly
     // in the future. Force an exact render at the displayed media time.
-    // `stalled` only reports a quiet network fetch while playback continues
-    // from the buffer; a real stall also fires `waiting`.
+    // `progress` and `stalled` only reflect network fetch activity and must not
+    // invalidate prepared frames or force paused re-renders.
     const shouldRenderExactFrame =
-      isPaused ||
-      event?.type === 'pause' ||
-      event?.type === 'seeking' ||
-      event?.type === 'seeked' ||
-      event?.type === 'waiting' ||
-      event?.type === 'ended'
+      !isPassiveNetworkEvent &&
+      (isPaused ||
+        event?.type === 'pause' ||
+        event?.type === 'seeking' ||
+        event?.type === 'seeked' ||
+        event?.type === 'waiting' ||
+        event?.type === 'ended')
 
     if (shouldRenderExactFrame) {
       this._bumpRenderEpoch()
@@ -3356,11 +3616,16 @@ export default class AkariSub extends EventTarget {
 
     if (!painted) return
     if (renderEpoch != null && renderEpoch !== timing.renderEpoch) return
-    if (timing.renderEpoch !== this._renderEpoch || !this._adaptiveTiming) return
+    if (timing.renderEpoch !== this._renderEpoch) return
+
+    const completedAt = performance.now()
+    this._observeRenderDuration(completedAt - timing.dispatchedAt, timing.frameIndex)
+
+    if (!this._adaptiveTiming) return
 
     this._timingCompensationSeconds = updateTimingCompensation(
       this._timingCompensationSeconds,
-      performance.now(),
+      completedAt,
       timing.dispatchedAt
     )
   }
@@ -3377,15 +3642,17 @@ export default class AkariSub extends EventTarget {
     const presentationId = metadata.presentationId ?? this._nextPresentationId++
     metadata.presentationId = presentationId
 
-    if (!isPaused && this._frameTimeline && this.framePrefetch > 0 && !metadata.preparedPresentationAttempted) {
-      const frameIndex = presentedFrameIndex(this._frameTimeline, metadata.mediaTime)
-      const renderTime = frameIndex >= 0 ? subtitleTimeForFrame(this._frameTimeline, frameIndex) : metadata.mediaTime
+    if (!isPaused && this._isPrefetchActive() && !metadata.preparedPresentationAttempted) {
+      const frameIndex = presentedFrameIndex(this._frameTimeline!, metadata.mediaTime)
+      const renderTime = frameIndex >= 0 ? subtitleTimeForFrame(this._frameTimeline!, frameIndex) : metadata.mediaTime
       const prepareId = this._nextPrepareId++
       this._prepareRequests.set(prepareId, {
         index: frameIndex,
         renderEpoch: this._renderEpoch,
+        dispatchedAt: performance.now(),
         presentation: metadata
       })
+      this._prepareDirtiedBaseline = true
       this._postWorkerMessage('prepare', {
         time: renderTime + this.timeOffset,
         prepareId,
@@ -3415,17 +3682,19 @@ export default class AkariSub extends EventTarget {
     }
 
     const requestId = this._nextDemandId++
-    if (this._adaptiveTiming && !isPaused) {
+    if ((this._adaptiveTiming || this._prefetchSuspended) && !isPaused) {
       this._demandTimings.set(requestId, {
         dispatchedAt,
-        renderEpoch: this._renderEpoch
+        renderEpoch: this._renderEpoch,
+        frameIndex: this._frameTimeline ? presentedFrameIndex(this._frameTimeline, metadata.mediaTime) : undefined
       })
     }
 
+    const force = Boolean(metadata.force || this._prepareDirtiedBaseline)
+    this._prepareDirtiedBaseline = false
     this.sendMessage('demand', {
       time: renderTime + this.timeOffset,
-      // Exact-timeline preparation mutates libass' change baseline; force a full frame.
-      force: metadata.force || this._frameTimeline != null,
+      force,
       requestId,
       renderEpoch: this._renderEpoch,
       presentationId
@@ -4192,7 +4461,6 @@ export default class AkariSub extends EventTarget {
       if (this._ctx) this._ctx.filter = 'none'
 
       this._video.removeEventListener('timeupdate', this._boundTimeUpdate)
-      this._video.removeEventListener('progress', this._boundTimeUpdate)
       this._video.removeEventListener('play', this._boundTimeUpdate)
       this._video.removeEventListener('pause', this._boundTimeUpdate)
       this._video.removeEventListener('ended', this._boundTimeUpdate)
@@ -4220,11 +4488,8 @@ export default class AkariSub extends EventTarget {
 
     this._cancelPendingResize()
     this._ro?.disconnect?.()
-
-    if (this._refreshRafHandle != null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this._refreshRafHandle)
-      this._refreshRafHandle = null
-    }
+    this._stopRefreshSampling()
+    this._detachRefreshListeners()
     this._clearPendingGPURender()
     this._gpuRecovery.destroy()
     this._recoveryCanvas?.remove()
