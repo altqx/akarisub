@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { WebGPURenderer } from '../src/ts/webgpu-renderer'
+import { WebGPURenderer, isSoftwareWebGPUAdapter } from '../src/ts/webgpu-renderer'
 
 describe('WebGPU bitmap uploads', () => {
   test('reports device.lost and marks the renderer unavailable', async () => {
@@ -175,6 +175,55 @@ describe('WebGPU bitmap uploads', () => {
           value: originalOffscreenCanvas
         })
       }
+    }
+  })
+
+  test('rejects software and fallback WebGPU adapters during init()', async () => {
+    expect(isSoftwareWebGPUAdapter({ isFallbackAdapter: true } as unknown as GPUAdapter)).toBe(true)
+    expect(isSoftwareWebGPUAdapter({ info: { isFallbackAdapter: true } } as unknown as GPUAdapter)).toBe(true)
+    expect(
+      isSoftwareWebGPUAdapter({ info: { architecture: 'swiftshader', description: '' } } as unknown as GPUAdapter)
+    ).toBe(true)
+    expect(
+      isSoftwareWebGPUAdapter({ info: { description: 'llvmpipe (LLVM 17.0, 256 bits)' } } as unknown as GPUAdapter)
+    ).toBe(true)
+    expect(isSoftwareWebGPUAdapter({ info: { description: 'lavapipe' } } as unknown as GPUAdapter)).toBe(true)
+    expect(
+      isSoftwareWebGPUAdapter({ info: { description: 'Microsoft Basic Render Driver' } } as unknown as GPUAdapter)
+    ).toBe(true)
+    expect(
+      isSoftwareWebGPUAdapter({
+        isFallbackAdapter: false,
+        info: { isFallbackAdapter: false, architecture: 'rdna3', description: 'AMD Radeon RX 7900' }
+      } as unknown as GPUAdapter)
+    ).toBe(false)
+    expect(isSoftwareWebGPUAdapter({} as unknown as GPUAdapter)).toBe(false)
+
+    const gpuDescriptor = Object.getOwnPropertyDescriptor(navigator, 'gpu')
+    try {
+      let requestedDevice = false
+      Object.defineProperty(navigator, 'gpu', {
+        configurable: true,
+        value: {
+          requestAdapter: async () => ({
+            isFallbackAdapter: false,
+            info: { description: 'Google SwiftShader', architecture: '' },
+            requestDevice: async () => {
+              requestedDevice = true
+              return {}
+            }
+          }),
+          getPreferredCanvasFormat: () => 'bgra8unorm'
+        }
+      })
+
+      const renderer = new WebGPURenderer()
+      await expect(renderer.init()).rejects.toThrow(/software\/fallback/i)
+      expect(requestedDevice).toBe(false)
+      expect(renderer.initialized).toBe(false)
+    } finally {
+      if (gpuDescriptor) Object.defineProperty(navigator, 'gpu', gpuDescriptor)
+      else Reflect.deleteProperty(navigator, 'gpu')
     }
   })
 })

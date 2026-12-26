@@ -14,10 +14,11 @@ export function computeCanvasSize(
   height: number,
   prescaleFactor: number,
   prescaleHeightLimit: number,
-  maxRenderHeight: number
+  maxRenderHeight: number,
+  pixelRatio: number = globalThis.devicePixelRatio || 1
 ): { width: number; height: number } {
   const scalefactor = prescaleFactor <= 0 ? 1.0 : prescaleFactor
-  const ratio = globalThis.devicePixelRatio || 1
+  const ratio = pixelRatio > 0 && Number.isFinite(pixelRatio) ? pixelRatio : 1
 
   if (height <= 0 || width <= 0) {
     return { width: 0, height: 0 }

@@ -109,6 +109,30 @@ interface DeferredReadyEvent {
   requestId?: number
 }
 
+interface PendingGPURender {
+  images: RenderImage[]
+  asyncRender: boolean
+  preblended?: boolean
+  times: RenderTimes
+  width: number
+  height: number
+  colorSpace: SubtitleColorSpace
+  requestId?: number
+  renderEpoch?: number
+  presentationId?: number
+}
+
+interface ResizeState {
+  width: number
+  height: number
+  top: string
+  left: string
+  cssWidth?: string
+  cssHeight?: string
+  storageWidth: number
+  storageHeight: number
+}
+
 const DEFAULT_RENDER_AHEAD = 0
 
 /**
@@ -254,6 +278,10 @@ export default class AkariSub extends EventTarget {
   private _boundHandleRVFC: (now: number, metadata: VideoFrameCallbackMetadata) => void
 
   private _gpuRenderer: AnyGPURenderer | null = null
+  private _gpuInitPromise: Promise<void> | null = null
+  private _gpuInitPending: boolean = false
+  private _pendingGPURender: PendingGPURender | null = null
+  private _lastResizeState: ResizeState | null = null
   private _rendererType: RendererType = 'canvas2d'
   private _gpuRecoveryOwner?: GPURecovery
   private get _gpuRecovery(): GPURecovery {
@@ -432,7 +460,8 @@ export default class AkariSub extends EventTarget {
     this._bufferCtx = bufferCtx
 
     if (canUseGPURenderer) {
-      this._initGPURenderer()
+      this._gpuInitPending = true
+      this._gpuInitPromise = this._initGPURenderer()
     } else if (!this._offscreenRender && (this._video || this._canvasColorSpaceOverride !== 'auto')) {
       this._ensureMainThreadCanvas2d()
     }
@@ -661,73 +690,101 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
+  private _clearPendingGPURender(): void {
+    const pending = this._pendingGPURender
+    if (!pending) return
+    this._pendingGPURender = null
+    this._closeRenderImages(pending.images)
+  }
+
+  /** @internal */
+  private _flushPendingGPURender(): void {
+    const pending = this._pendingGPURender
+    if (!pending) return
+    this._pendingGPURender = null
+    if (this._destroyed) {
+      this._closeRenderImages(pending.images)
+      return
+    }
+    this._render(pending, true)
+  }
+
+  /** @internal */
   private async _initGPURenderer(): Promise<void> {
-    if (isWebGPUSupported()) {
-      const renderer = new WebGPURenderer()
-      this._bindGPURecovery(renderer)
-      try {
-        await renderer.init()
-        if (!this._canvas || this._destroyed) {
-          renderer.destroy()
+    this._gpuInitPending = true
+    try {
+      if (isWebGPUSupported()) {
+        const renderer = new WebGPURenderer()
+        this._bindGPURecovery(renderer)
+        try {
+          await renderer.init()
+          if (!this._canvas || this._destroyed) {
+            renderer.destroy()
+            return
+          }
+          await renderer.setCanvas(
+            this._canvas,
+            Math.max(1, this._canvas.width || 1),
+            Math.max(1, this._canvas.height || 1)
+          )
+          if (!renderer.initialized) throw new Error('WebGPU device was lost during initialization')
+          if (this._destroyed) {
+            renderer.destroy()
+            return
+          }
+          this._gpuRenderer = renderer
+          this._setRendererType('webgpu')
+          this._applyGpuColorManagement()
+          console.log('[AkariSub] Using WebGPU renderer')
           return
-        }
-        await renderer.setCanvas(
-          this._canvas,
-          Math.max(1, this._canvas.width || 1),
-          Math.max(1, this._canvas.height || 1)
-        )
-        if (!renderer.initialized) throw new Error('WebGPU device was lost during initialization')
-        if (this._destroyed) {
+        } catch (error) {
           renderer.destroy()
-          return
+          console.warn('[AkariSub] WebGPU init failed, trying WebGL2:', error)
         }
-        this._gpuRenderer = renderer
-        this._setRendererType('webgpu')
-        this._applyGpuColorManagement()
-        console.log('[AkariSub] Using WebGPU renderer')
-        return
-      } catch (error) {
-        renderer.destroy()
-        console.warn('[AkariSub] WebGPU init failed, trying WebGL2:', error)
       }
-    }
 
-    if (isWebGL2Supported()) {
-      const renderer = new WebGL2Renderer()
-      this._bindGPURecovery(renderer)
-      try {
-        await renderer.init()
-        if (!this._canvas || this._destroyed) {
-          renderer.destroy()
+      if (isWebGL2Supported()) {
+        const renderer = new WebGL2Renderer()
+        this._bindGPURecovery(renderer)
+        try {
+          await renderer.init()
+          if (!this._canvas || this._destroyed) {
+            renderer.destroy()
+            return
+          }
+          await renderer.setCanvas(
+            this._canvas,
+            Math.max(1, this._canvas.width || 1),
+            Math.max(1, this._canvas.height || 1)
+          )
+          if (!renderer.initialized) throw new Error('WebGL2 context was lost during initialization')
+          if (this._destroyed) {
+            renderer.destroy()
+            return
+          }
+          this._gpuRenderer = renderer
+          this._setRendererType('webgl2')
+          this._applyGpuColorManagement()
+          console.log('[AkariSub] Using WebGL2 renderer')
           return
-        }
-        await renderer.setCanvas(
-          this._canvas,
-          Math.max(1, this._canvas.width || 1),
-          Math.max(1, this._canvas.height || 1)
-        )
-        if (!renderer.initialized) throw new Error('WebGL2 context was lost during initialization')
-        if (this._destroyed) {
+        } catch (error) {
           renderer.destroy()
-          return
+          console.warn('[AkariSub] WebGL2 init failed, falling back to Canvas2D:', error)
         }
-        this._gpuRenderer = renderer
-        this._setRendererType('webgl2')
-        this._applyGpuColorManagement()
-        console.log('[AkariSub] Using WebGL2 renderer')
-        return
-      } catch (error) {
-        renderer.destroy()
-        console.warn('[AkariSub] WebGL2 init failed, falling back to Canvas2D:', error)
       }
-    }
 
-    this._setRendererType('canvas2d')
-    if (!this._offscreenRender && !this._ctx) {
-      this._ctx = this._canvas.getContext('2d', this._canvas2dSettings())
+      if (this._destroyed) return
+      this._setRendererType('canvas2d')
+      if (!this._offscreenRender && !this._ctx && this._canvas) {
+        this._ctx = this._canvas.getContext('2d', this._canvas2dSettings())
+      }
+      this.sendMessage('setAsyncRender', { value: false })
+      this._onCanvasFallback?.()
+    } finally {
+      this._gpuInitPending = false
+      this._gpuInitPromise = null
+      this._flushPendingGPURender()
     }
-    this.sendMessage('setAsyncRender', { value: false })
-    this._onCanvasFallback?.()
   }
 
   /** @internal */
@@ -982,6 +1039,7 @@ export default class AkariSub extends EventTarget {
     canvas.style.opacity = '1'
     this._canvas = canvas
     this._canvasctrl = canvas
+    this._lastResizeState = null
     this._ctx = context
     this._offscreenRender = false
     this._recoveryCanvas = null
@@ -1044,7 +1102,7 @@ export default class AkariSub extends EventTarget {
 
   /** @internal */
   private _ensureMainThreadCanvas2d(): void {
-    if (this._gpuRenderer || this._offscreenRender || this._ctx || !this._canvas) return
+    if (this._gpuRenderer || this._gpuInitPending || this._offscreenRender || this._ctx || !this._canvas) return
     // Caller-owned canvases cannot replace a 2D context later. Open the widest
     // supported surface when color space is still auto so a later HDR frame
     // does not stay locked to sRGB/uint8.
@@ -1073,7 +1131,7 @@ export default class AkariSub extends EventTarget {
       }
     }
 
-    if (this._gpuRenderer) return
+    if (this._gpuRenderer || this._gpuInitPending) return
 
     if (this._canvasParent) {
       this._replaceOwnedOverlayCanvas(this._offscreenRender && !this._ctx ? 'offscreen' : '2d')
@@ -1139,6 +1197,7 @@ export default class AkariSub extends EventTarget {
   /** @internal */
   private _createCanvas(): HTMLCanvasElement {
     this._canvas = document.createElement('canvas')
+    this._lastResizeState = null
     this._canvas.style.display = 'block'
     this._canvas.style.position = 'absolute'
     this._canvas.style.pointerEvents = 'none'
@@ -1160,6 +1219,8 @@ export default class AkariSub extends EventTarget {
     left: number = 0,
     force: boolean = this._video?.paused ?? false
   ): void {
+    let cssWidth: string | undefined
+    let cssHeight: string | undefined
     if ((!width || !height) && this._video) {
       const videoSize = getVideoPosition(this._video)
       let renderSize: { width: number; height: number }
@@ -1192,28 +1253,82 @@ export default class AkariSub extends EventTarget {
         left = videoSize.x
       }
 
-      this._canvas.style.width = videoSize.width + 'px'
-      this._canvas.style.height = videoSize.height + 'px'
+      cssWidth = videoSize.width + 'px'
+      cssHeight = videoSize.height + 'px'
     } else if ((!width || !height) && this._videoFrameClock) {
       const renderSize = computeCanvasSize(
         this._videoFrameClock.width,
         this._videoFrameClock.height,
         this.prescaleFactor,
         this.prescaleHeightLimit,
-        this.maxRenderHeight
+        this.maxRenderHeight,
+        1
       )
       width = renderSize.width
       height = renderSize.height
     }
 
-    this._canvas.style.top = top + 'px'
-    this._canvas.style.left = left + 'px'
-    this._presentation.layout(stage => this._syncStagedCanvasLayout(stage))
-
     // Explicit resize calls can also supply fractional CSS/DPR dimensions.
     // Keep canvas storage, GPU uploads and worker snapshots on the same size.
     width = Math.max(0, Math.floor(width))
     height = Math.max(0, Math.floor(height))
+
+    const topCss = top + 'px'
+    const leftCss = left + 'px'
+    const storageWidth = this._videoWidth || this._video?.videoWidth || width || this._canvasctrl.width || 0
+    const storageHeight = this._videoHeight || this._video?.videoHeight || height || this._canvasctrl.height || 0
+
+    const last = this._lastResizeState
+    const effectiveCssWidth = cssWidth ?? last?.cssWidth
+    const effectiveCssHeight = cssHeight ?? last?.cssHeight
+    const layoutChanged =
+      !last ||
+      last.top !== topCss ||
+      last.left !== leftCss ||
+      (cssWidth !== undefined && last.cssWidth !== cssWidth) ||
+      (cssHeight !== undefined && last.cssHeight !== cssHeight)
+    const sizeChanged =
+      !last ||
+      last.width !== width ||
+      last.height !== height ||
+      last.storageWidth !== storageWidth ||
+      last.storageHeight !== storageHeight ||
+      (width > 0 && height > 0 && (this._canvasctrl.width !== width || this._canvasctrl.height !== height))
+
+    if (!force && !layoutChanged && !sizeChanged) {
+      return
+    }
+
+    if (layoutChanged) {
+      if (cssWidth !== undefined && this._canvas.style.width !== cssWidth) {
+        this._canvas.style.width = cssWidth
+      }
+      if (cssHeight !== undefined && this._canvas.style.height !== cssHeight) {
+        this._canvas.style.height = cssHeight
+      }
+      if (this._canvas.style.top !== topCss) {
+        this._canvas.style.top = topCss
+      }
+      if (this._canvas.style.left !== leftCss) {
+        this._canvas.style.left = leftCss
+      }
+      this._presentationOwner?.layout((stage) => this._syncStagedCanvasLayout(stage))
+    }
+
+    this._lastResizeState = {
+      width,
+      height,
+      top: topCss,
+      left: leftCss,
+      cssWidth: effectiveCssWidth,
+      cssHeight: effectiveCssHeight,
+      storageWidth,
+      storageHeight
+    }
+
+    if (!force && !sizeChanged) {
+      return
+    }
 
     if (width > 0 && height > 0 && (this._canvasctrl.width !== width || this._canvasctrl.height !== height)) {
       this._bumpRenderEpoch()
@@ -1230,9 +1345,6 @@ export default class AkariSub extends EventTarget {
     } else {
       force = false
     }
-
-    const storageWidth = this._videoWidth || this._video?.videoWidth || width || this._canvasctrl.width || 0
-    const storageHeight = this._videoHeight || this._video?.videoHeight || height || this._canvasctrl.height || 0
 
     this.sendMessage('canvas', {
       width,
@@ -1385,6 +1497,7 @@ export default class AkariSub extends EventTarget {
 
   /** Unload the current track without destroying the renderer. */
   freeTrack(): void {
+    this._clearPendingGPURender()
     this._supersedePendingTrackActivation()
     this._sendMutatingMessage('freeTrack')
   }
@@ -1879,11 +1992,11 @@ export default class AkariSub extends EventTarget {
     if (frameIndex !== this._lastPresentedFrameIndex) return true
     if (metadata.width !== this._videoWidth || metadata.height !== this._videoHeight) return false
 
-    const prepared = this._presentation.take(frameIndex)
+    const prepared = this._presentationOwner?.take(frameIndex)
     if (!prepared) return false
 
     if (prepared.width !== this._canvasctrl.width || prepared.height !== this._canvasctrl.height) {
-      this._presentation.dispose(prepared)
+      this._presentationOwner!.dispose(prepared)
       this._prepareForce = true
       return false
     }
@@ -1978,7 +2091,8 @@ export default class AkariSub extends EventTarget {
 
   /** Make a freshly painted base canvas visible without discarding future prefetch. */
   private _activateBaseCanvas(presentedIndex?: number): void {
-    this._presentation.activateBase(presentedIndex)
+    if (!this._presentationOwner) return
+    this._presentationOwner.activateBase(presentedIndex)
   }
 
   /** @internal */
@@ -1986,7 +2100,11 @@ export default class AkariSub extends EventTarget {
     renderEpoch: number = this._renderEpoch,
     presentedIndex?: number
   ): Promise<boolean> | null {
-    if (this._rendererType !== 'webgpu' || !(this._gpuRenderer instanceof WebGPURenderer)) {
+    if (
+      this._rendererType !== 'webgpu' ||
+      !(this._gpuRenderer instanceof WebGPURenderer) ||
+      !this._presentationOwner?.hasActiveStages()
+    ) {
       this._activateBaseCanvas(presentedIndex)
       return null
     }
@@ -2136,14 +2254,16 @@ export default class AkariSub extends EventTarget {
     if (!Number.isFinite(targetDisplayTime)) return
 
     this._predictedDisplayTimes.set(frameIndex + 1, targetDisplayTime!)
-    const prepared = this._presentation.get(frameIndex + 1)
-    if (prepared) prepared.targetDisplayTime = targetDisplayTime
-    this._presentation.scheduleNext()
+    const prepared = this._presentationOwner?.get(frameIndex + 1)
+    if (prepared) {
+      prepared.targetDisplayTime = targetDisplayTime
+      this._presentationOwner!.scheduleNext()
+    }
   }
 
   /** @internal */
   private _clearPreparedFrames(preservePresentation: boolean = true): void {
-    this._presentation.clear(preservePresentation)
+    this._presentationOwner?.clear(preservePresentation)
     this._predictedDisplayTimes.clear()
     this._displayClockOffsets.length = 0
     this._displayGridAnchorMs = undefined
@@ -2170,7 +2290,7 @@ export default class AkariSub extends EventTarget {
     const currentIndex = presentedFrameIndex(timeline, mediaTime)
     const lastIndex = Math.min(timeline.length - 1, currentIndex + this.framePrefetch)
 
-    this._presentation.prune(currentIndex, lastIndex)
+    this._presentationOwner?.prune(currentIndex, lastIndex)
 
     const queued = this._prepareQueue.filter((index) => index > currentIndex && index <= lastIndex)
     this._prepareQueue.length = 0
@@ -2181,7 +2301,7 @@ export default class AkariSub extends EventTarget {
     for (const index of this._prepareQueue) requested.add(index)
 
     for (let index = currentIndex + 1; index <= lastIndex; index++) {
-      if (!this._presentation.has(index) && !requested.has(index)) this._prepareQueue.push(index)
+      if (!this._presentationOwner?.has(index) && !requested.has(index)) this._prepareQueue.push(index)
     }
   }
 
@@ -2199,7 +2319,7 @@ export default class AkariSub extends EventTarget {
 
     let index: number | undefined
     while ((index = this._prepareQueue.shift()) != null) {
-      if (!this._presentation.has(index)) break
+      if (!this._presentationOwner?.has(index)) break
     }
     if (index == null) return
 
@@ -2389,6 +2509,7 @@ export default class AkariSub extends EventTarget {
     this._prepareFailureEpoch = -1
     this._pendingDemandTimes.length = 0
     this._demandTimings.clear()
+    this._clearPendingGPURender()
     this._clearPreparedFrames()
     this._prepareForce = true
   }
@@ -2644,13 +2765,13 @@ export default class AkariSub extends EventTarget {
     if (!isPaused && this._frameTimeline && this.framePrefetch > 0) {
       const frameIndex = presentedFrameIndex(this._frameTimeline, mediaTime)
       if (frameIndex >= 0) this._lastPresentedFrameIndex = frameIndex
-      const prepared = this._presentation.take(frameIndex)
+      const prepared = this._presentationOwner?.take(frameIndex)
       if (prepared) {
         if (prepared.width === this._canvasctrl.width && prepared.height === this._canvasctrl.height) {
           this._presentPreparedFrame(prepared, presentationId, expectedDisplayTime)
           presented = true
         } else {
-          this._presentation.dispose(prepared)
+          this._presentationOwner!.dispose(prepared)
           this._prepareForce = true
         }
       }
@@ -2864,7 +2985,7 @@ export default class AkariSub extends EventTarget {
       return
     }
 
-    if (this._gpuRenderer) return
+    if (this._gpuRenderer || this._gpuInitPending) return
 
     this._detachOffscreen()
 
@@ -2873,19 +2994,9 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
-  private _render(data: {
-    images: RenderImage[]
-    asyncRender: boolean
-    preblended?: boolean
-    times: RenderTimes
-    width: number
-    height: number
-    colorSpace: SubtitleColorSpace
-    requestId?: number
-    renderEpoch?: number
-    presentationId?: number
-  }): void {
+  private _render(data: PendingGPURender, replayingPending: boolean = false): void {
     let gpuCompletion: boolean | Promise<boolean> | undefined
+    let heldForGpuInit = false
     try {
       if (
         (data.renderEpoch != null && data.renderEpoch !== this._renderEpoch) ||
@@ -2917,12 +3028,25 @@ export default class AkariSub extends EventTarget {
       }
 
       if (this._gpuRenderer) {
+        if (replayingPending) {
+          this._gpuRenderer.updateSize(dataWidth, dataHeight)
+        }
         gpuCompletion = this._renderGPU(data)
         return
       }
 
+      if (this._gpuInitPending) {
+        this._clearPendingGPURender()
+        this._pendingGPURender = data
+        heldForGpuInit = true
+        return
+      }
+
       this._ensureMainThreadCanvas2d()
-      if (!this._ctx) return
+      if (!this._ctx) {
+        this._closeRenderImages(data.images)
+        return
+      }
 
       const ctx = this._ctx
       const images = data.images
@@ -2994,7 +3118,20 @@ export default class AkariSub extends EventTarget {
         console.log('Bitmaps: ' + count + ' Total: ' + (total | 0) + 'ms', data.times)
       }
     } finally {
-      if (gpuCompletion === undefined) {
+      if (replayingPending) {
+        if (gpuCompletion !== undefined) {
+          if (typeof gpuCompletion === 'boolean') {
+            this._observeDemandCompletion(data.requestId, data.renderEpoch, gpuCompletion)
+          } else {
+            void gpuCompletion.then(
+              (painted) => this._observeDemandCompletion(data.requestId, data.renderEpoch, painted),
+              () => this._observeDemandCompletion(data.requestId, data.renderEpoch, false)
+            )
+          }
+        }
+      } else if (heldForGpuInit) {
+        this._unbusy(data, false)
+      } else if (gpuCompletion === undefined) {
         this._unbusy(data)
       } else {
         if (typeof gpuCompletion === 'boolean') {
@@ -3479,12 +3616,13 @@ export default class AkariSub extends EventTarget {
       cancelAnimationFrame(this._refreshRafHandle)
       this._refreshRafHandle = null
     }
+    this._clearPendingGPURender()
     this._gpuRecovery.destroy()
     this._recoveryCanvas?.remove()
     this._recoveryCanvas = null
     this._recoveryCtx = null
     this._clearPreparedFrames(false)
-    this._presentation.destroy()
+    this._presentationOwner?.destroy()
 
     if (this._video && this._canvasParent) {
       this._video.parentNode?.removeChild(this._canvasParent)

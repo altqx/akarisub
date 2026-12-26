@@ -113,9 +113,25 @@ fn fragmentMain(input: FragmentInput) -> @location(0) vec4f {
 }
 `
 
+const SOFTWARE_WEBGPU_ADAPTER_RE = /swiftshader|llvmpipe|lavapipe|basic render/i
+
 /** True when `navigator.gpu` is present. */
 export function isWebGPUSupported(): boolean {
   return typeof navigator !== 'undefined' && 'gpu' in navigator
+}
+
+/** True when a WebGPU adapter is a CPU/software fallback rather than a hardware GPU. */
+export function isSoftwareWebGPUAdapter(adapter: GPUAdapter): boolean {
+  const adapterWithFallback = adapter as GPUAdapter & {
+    isFallbackAdapter?: boolean
+    info?: GPUAdapterInfo & { isFallbackAdapter?: boolean }
+  }
+  const info = adapterWithFallback.info
+  if (adapterWithFallback.isFallbackAdapter === true || info?.isFallbackAdapter === true) {
+    return true
+  }
+  const summary = `${info?.architecture ?? ''} ${info?.description ?? ''} ${info?.device ?? ''}`
+  return SOFTWARE_WEBGPU_ADAPTER_RE.test(summary)
 }
 
 function toUint8View(data: ArrayBuffer | Uint8Array | Uint8ClampedArray): Uint8Array {
@@ -195,6 +211,10 @@ export class WebGPURenderer {
 
     if (!adapter) {
       throw new Error('No WebGPU adapter found')
+    }
+
+    if (isSoftwareWebGPUAdapter(adapter)) {
+      throw new Error('Rejecting software/fallback WebGPU adapter')
     }
 
     const device = await adapter.requestDevice()
