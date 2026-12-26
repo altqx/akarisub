@@ -4411,7 +4411,6 @@ self.destroy = (): void => {
   preparedCanvasClean = false
   preparedBufferCanvas = null
   preparedBufferCtx = null
-  preparedPixelScratch = null
   offCanvasDirtyRects.invalidate()
   preparedDirtyRects.invalidate()
 

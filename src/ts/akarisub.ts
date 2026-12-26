@@ -2596,10 +2596,7 @@ export default class AkariSub extends EventTarget {
       // Pooled Canvas2D fallback (also applies CSS SVG filter when YCbCr matrix
       // conversion is active without WebGPU).
       const pool = (this._2dStagePool ??= [])
-      const pooledStage = pool.pop()
-      const reused = pooledStage != null
-      stage = pooledStage ?? document.createElement('canvas')
-      const resized = stage.width !== frame.width || stage.height !== frame.height
+      stage = pool.pop() ?? document.createElement('canvas')
       if (stage.width !== frame.width) stage.width = frame.width
       if (stage.height !== frame.height) stage.height = frame.height
       this._syncStagedCanvasLayout(stage)
@@ -2623,9 +2620,7 @@ export default class AkariSub extends EventTarget {
         return
       }
       context.filter = needsColorMatrix && this._gpuRenderer ? this._currentCanvasFilter() : 'none'
-      if (reused && !resized) {
-        context.clearRect(0, 0, frame.width, frame.height)
-      }
+      context.clearRect(0, 0, frame.width, frame.height)
       context.drawImage(frame.bitmap, 0, 0)
       frame.ready = true
       frame.gpuStage = false
