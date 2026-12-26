@@ -28,19 +28,44 @@ AkariSub is a JS wrapper for <a href="https://github.com/libass/libass">libass</
 
 ### Fork Enhancements
 
-- **GPU Rendering** - Hardware-accelerated rendering with an automatic fallback chain: WebGPU [(on browsers which support it)](https://caniuse.com/webgpu) → WebGL2 → Canvas2D
-- **Hyper Optimizations** - Performance improvements and intelligent caching for smoother playback
-- **Proper Fontconfig Implementation** - add Fontconfig support with multiple fallback fonts supported
+- **GPU Rendering** - Hardware-accelerated rendering with an automatic fallback chain: WebGPU [(on browsers which support it)](https://caniuse.com/webgpu) → WebGL2 → Canvas2D (rejecting software/fallback WebGPU adapters so browsers fall through to hardware WebGL2)
+- **Hyper Optimizations** - End-to-end performance overhaul across TypeScript, Worker IPC, WebGPU/WebGL2/Canvas2D compositors, WASM SIMD128 kernels, and our [`altqx/libass`](https://github.com/altqx/libass) fork
+- **Proper Fontconfig Implementation** - Immutable per-font MEMFS subdirectories, batch-coalesced reloads, and multiple fallback fonts supported
 - **Encrypted Subtitles** - optionally load AES-GCM encrypted subtitle payloads that are decrypted inside the worker, so plaintext never touches the main thread
 - **Statistics Reporting** - Built-in statistics and performance metrics for debugging and monitoring
 - **Atomic Track Switching** - `preloadTrack()` / `activatePreloadedTrack()` load a second language track and its fonts before swapping, so the last frame stays visible
-- **Streaming / live tracks** - `initStreamingTrack()` plus `appendSubtitleData()` / `appendSubtitleChunk()` accept HLS fragments and Matroska packets without a full file
-- **Font subset lazy loading** - `availableFonts` can list unicode-range slices so CJK (and other) glyph files load only when the track needs them
+- **Streaming / live tracks** - `initStreamingTrack()` plus `appendSubtitleData()` / `appendSubtitleChunk()` accept HLS fragments and Matroska packets without a full file, backed by O(1) cue indexing and O(1) prefix pruning
+- **Font subset lazy loading** - `availableFonts` can list unicode-range slices so CJK (and other) glyph files load only when the track needs them, matched via a single-pass `CodepointIndex`
 - **Cue Callbacks** - `onCueEnter`, `onCueExit`, `onRender`, `onRendererChange`, and `onPerformanceWarning` for overlays and analytics without polling `getEvents()`
 - **TypeScript Support** - Full TypeScript definitions and type safety
-- **HDR / Wide Color Gamut** - Matches Display P3 / Rec.2020 canvases and PQ/HLG video, and converts BT.2020 YCbCr matrices
-- **WASM SIMD + pthreads** - SIMD libass kernels in the default binary; optional `akarisub-mt.wasm` blends independent regions on isolated pages
-- **Updated Dependencies** - All dependencies updated to their latest versions, including libass
+- **HDR / Wide Color Gamut** - Matches Display P3 / Rec.2020 canvases and PQ/HLG video, with GPU shader and worker dirty-rect YCbCr conversion
+- **WASM SIMD + persistent pthreads** - ~2.7 MB `akarisub.wasm` with SIMD128 kernels; optional ~2.8 MB `akarisub-mt.wasm` runs a persistent pthread pool wired to `ass_set_frame_dispatch` (parallelizing libass composites, rasterization, `\clip`/`\iclip`, and region blending on `crossOriginIsolated` pages)
+- **Updated Dependencies** - All dependencies updated, including our [`altqx/libass`](https://github.com/altqx/libass) fork rebased onto upstream `92538c3`
+
+## Performance Highlights (v2.0.0)
+
+Measured in real Chromium 159 (WebGPU/WebGL2 HW + `--disable-gpu` SW) and Emscripten WASM SIMD128 (`-O3 -flto -msimd128`), comparing v2.0.0 against v1.1.7 with verified pixel parity:
+
+| Area & Workload | Before (v1.1.7) | After (v2.0.0) | Improvement |
+| --- | ---: | ---: | ---: |
+| **WASM binary size (`akarisub.wasm` / `akarisub-mt.wasm`)** | `3.47 MB` / `3.52 MB` | **`2.65 MB` / `2.69 MB`** | **-23.7% / -23.4% (-821 KiB)**, 1.54× faster cold compile |
+| **Main-thread DOM:** `_activateBaseCanvas()` × 240 (15k-node DOM) | `7,306 ms` (`240` RecalcStyles) | **`0.30 ms` (`0` RecalcStyles)** | **24,354× faster** (eliminated per-frame `getAnimations()`) |
+| **Prepared frames (4K WebGPU):** `frameTimeline` + `framePrefetch: 2` | `477.1 ms` | **`0.041 ms`** (`bitmaprenderer`) | **11,781× faster** (10.7×–11.5× in SW Canvas2D) |
+| **Worker→Main IPC:** 1080p / 4K `ArrayBuffer` transfer (ping-pong pool) | `3.91 ms` / `16.31 ms` | **`0.30 ms` / `1.62 ms`** | **10.1×–14.0× faster** (5.3×–7.9× on `-mt` SAB) |
+| **Worker raw-ASS GPU on `<video>`:** 4K simple / fade / dense | `32.7` / `58.8` / `54.0 ms/f` | **`0.20` / `0.80` / `4.24 ms/f`** | **12.8×–161.7× faster** (`0.00 ms` main thread) |
+| **GPU startup & VRAM:** `createTextureArray(4K)` / `WebGL2 setCanvas` | `137.0 ms` / `213.1 ms` | **`0.105 ms` / `3.5 ms`** | **1,305× / 60.9× faster**, up to **58× less VRAM** |
+| **Canvas2D YCbCr mismatch (BT.601→BT.709):** 4K / 1080p offscreen | `84.1 ms` / `23.4 ms` (`hybrid`) | **`4.1 ms` / `1.5 ms`** (worker dirty-rect) | **15.6×–20.5× faster** (12.7×–12.8× SW) |
+| **Canvas2D direct `putImageData` (4K SW):** dirty-rect clear | `1.69 ms` | **`0.145 ms`** | **11.7× faster** (18.5× on `blendMode: 'js'`) |
+| **WASM render core:** 4K sparse signs (`adaptiveBlendLayouts` default) | `7.57–12.99 ms` (`16–28 MB`) | **`0.63–0.87 ms` (`0.63–0.75 MB`)** | **11×–15× faster**, **26×–38× less memory** |
+| **WASM static-frame skip:** 2,000 static events (`renderRaw`/`Atlas`) | `1.69 ms/f` | **`0.00008–0.00009 ms/f`** | **12,500×–25,000× faster** (bit-exact) |
+| **WASM MT 4-thread (`akarisub-mt.wasm`):** heavy blur+clip / 4K blend | `8.91 ms` / `4.67 ms` | **`3.54 ms` / `0.55 ms`** | **2.52× / 8.53× faster**, -16.7% peak WASM heap |
+| **Network & startup:** 20 MiB sub @ 200ms RTT / 5-asset cold waterfall | `8,460 ms` (80 req) / `4,011 ms` | **`251 ms` (1 req) / `503 ms`** | **33.8× / 8.0× faster** (+ RFC 9110 mid-stream resume) |
+| **Font loading:** 50–100 WOFF2 slices (immutable subdirs + coalescing) | `5,421–5,555 ms` | **`199.5–328.5 ms`** | **16.9×–27.2× total** (**78×–158×** reload) |
+| **Font-subset scan:** 10 MB CJK + 120 `unicodeRange` subsets / 4.5k `\fn` | `45,787 ms` / `1,703 ms` | **`17.7–26.5 ms` / `0.98 ms`** | **1,730×–2,587× faster** |
+| **Cue index & streaming:** 10k `createEvent` / 250k empty-gap frames | `755 ms` / `261 ms` | **`42.3 ms` / `22.0 ms`** | **17.8× / 11.9× E2E** (`717×–1,610×` index lookup) |
+| **Bulk `getEvents()` & `[Fonts]`:** 50k–200k events / 20 MiB `[Fonts]` | `179–439 ms` / `471 ms` | **`12–36 ms` / `42.9 ms`** | **12.2×–14.9× / 11.0× faster** (`181×` `fixPlayRes`) |
+| **Scheduling & resize:** 100 paused seeks / 60 Hz resize storm | `1,141 ms` / `96.8%` discarded | **`31 ms` / `0%` discarded** | **36.8× faster seeks / 9.8× fewer resize renders** |
+| **Bundled `altqx/libass` (merged `92538c3`):** caches, atlas, fonts, culling | pre-v2.0 fork | **13×–487× across workloads** | See [altqx/libass README](https://github.com/altqx/libass#about-this-fork) |
 
 ## Installation
 
@@ -95,7 +120,7 @@ const renderer = new AkariSub({
 renderer.setCurrentTime(true, 15)
 ```
 
-Custom canvases stay on the main thread by default. Set both `offscreenRender: true` and `rawAssImageGpu: true` to opt into worker WebGL2 raw-mask composition when dense overlays benefit from it. Add `rawAssImageWebGPU: true` to compose with worker WebGPU instead; it falls back to WebGL2 when the worker has no WebGPU. A lost worker WebGPU device is replaced automatically. If that keeps failing, an overlay canvas that AkariSub created is swapped for a new one drawn with WebGL2, but a caller-owned canvas cannot take another context and stays blank: listen for the `renderer-recovery` performance warning, or check `getStats().workerRendererLost`.
+Custom canvases stay on the main thread by default. Set both `offscreenRender: true` and `rawAssImageGpu: true` (or just `rawAssImageGpu: true` on `<video>` when `frameTimeline` is not active) to opt into worker WebGL2 raw-mask composition with zero main-thread frame work and vertex-shader YCbCr color conversion. Add `rawAssImageWebGPU: true` to compose with worker WebGPU instead; it falls back to WebGL2 when the worker has no hardware WebGPU adapter. A lost worker WebGPU device is replaced automatically. If that keeps failing, an overlay canvas that AkariSub created is swapped for a new one drawn with WebGL2, but a caller-owned canvas cannot take another context and stays blank: listen for the `renderer-recovery` performance warning, or check `getStats().workerRendererLost`.
 
 ### Timing semantics
 
@@ -313,7 +338,7 @@ console.log(`Events: ${eventCount}, Styles: ${styleCount}`)
 
 ## GPU Rendering
 
-AkariSub automatically picks the fastest available renderer: WebGPU → WebGL2 → Canvas2D. GPU renderers are used when no custom canvas is given and the browser supports them:
+AkariSub automatically picks the fastest available hardware renderer: WebGPU → WebGL2 → Canvas2D. Software/fallback WebGPU adapters (such as SwiftShader, llvmpipe, or Microsoft Basic Render) are rejected so browsers without hardware WebGPU fall through cleanly to WebGL2 or Canvas2D. Prepared frames use zero-copy `ImageBitmapRenderingContext` (`bitmaprenderer`) staging with pooled canvases and lazy recovery snapshots (avoiding per-frame GPU→2D readbacks).
 
 GPU failures are recovered automatically. AkariSub retains the last completed subtitle frame while rebuilding after WebGPU `device.lost` or WebGL2 `webglcontextlost`; it resumes the same backend after recovery, or switches to Canvas2D if rebuilding/restoration fails. Recovery notifications include `reason: 'device-lost' | 'context-lost'`.
 
@@ -344,9 +369,10 @@ The default options are best, and automatically fallback to the next fastest opt
 | `video`                | HTMLVideoElement                                      | -                                   | Video to use as target for rendering and event listeners. WebCodecs players pass `canvas` and call `presentVideoFrame` instead                             |
 | `canvas`               | HTMLCanvasElement                                     | -                                   | Canvas to use for manual handling (optional if video is provided)                                                                                          |
 | `blendMode`            | `'js'` \| `'wasm'`                                    | `'wasm'`                            | Image blending mode. WASM is better for low-end devices, JS for hardware acceleration                                                                      |
+| `adaptiveBlendLayouts` | boolean                                               | `true`                              | Choose sparse per-rect WASM preblend layouts instead of oversized full-frame planes; set `false` to disable                                                |
 | `asyncRender`          | boolean                                               | auto                                | Render via ImageBitmap. Defaults to `true` on Canvas2D paths and `false` when a GPU renderer is active (raw buffers upload with fewer copies) or on WebKit |
 | `offscreenRender`      | boolean                                               | automatic                           | Render fully on the worker; enabled for video-managed canvases and disabled for custom canvases                                                            |
-| `rawAssImageGpu`       | boolean                                               | `false`                             | Compose raw libass masks with worker WebGL2 when offscreen rendering is active                                                                             |
+| `rawAssImageGpu`       | boolean                                               | `false`                             | Compose raw libass masks with worker WebGL2/WebGPU on `<video>` (without `frameTimeline`) or custom canvases with `offscreenRender: true`                  |
 | `rawAssImageAtlas`     | boolean                                               | `true`                              | With `rawAssImageGpu`, upload each frame as one libass texture atlas and draw it with one call; `false` uploads every mask separately                      |
 | `rawAssImageWebGPU`    | boolean                                               | `false`                             | With `rawAssImageGpu`, compose the raw masks with worker WebGPU instead of WebGL2; falls back to WebGL2 when the worker has no WebGPU adapter              |
 | `onDemandRender`       | boolean                                               | `true`                              | Render subtitles as the video player or `presentVideoFrame` presents frames                                                                                |
@@ -355,7 +381,7 @@ The default options are best, and automatically fallback to the next fastest opt
 | `framePrefetch`        | number                                                | `2`                                 | Number of exact subtitle-frame bitmaps to prepare ahead (`0` disables preparation, maximum `24`)                                                           |
 | `targetFps`            | number                                                | `24`                                | Target FPS when not using onDemandRender                                                                                                                   |
 | `timeOffset`           | number                                                | `0`                                 | Subtitle time offset in seconds                                                                                                                            |
-| `debug`                | boolean                                               | `false`                             | Enable debug logging                                                                                                                                       |
+| `debug`                | boolean                                               | `false`                             | Enable debug logging (`false` sets libass log level to `MSGL_ERR`; `true` sets `MSGL_INFO`, toggleable live via `renderer.debug`)                          |
 | `prescaleFactor`       | number                                                | `1.0`                               | Scale factor for subtitles canvas                                                                                                                          |
 | `prescaleHeightLimit`  | number                                                | `1080`                              | Height limit for prescaling in pixels                                                                                                                      |
 | `maxRenderHeight`      | number                                                | `0`                                 | Maximum render height (0 = no limit)                                                                                                                       |
@@ -381,6 +407,7 @@ The default options are best, and automatically fallback to the next fastest opt
 | `libassMemoryLimit`    | number                                                | `128`                               | libass bitmap cache memory limit in MiB                                                                                                                    |
 | `libassGlyphLimit`     | number                                                | `2048`                              | libass glyph cache limit                                                                                                                                   |
 | `fullTrackWarmup`      | boolean                                               | `false`                             | Pre-render early track windows after load to warm libass caches                                                                                            |
+| `cueTracking`          | boolean                                               | `true`                              | Maintain `CueIntervalIndex` for O(1) active-cue callbacks (`onCueEnter`/`onCueExit`) and O(log N) empty-window skipping                                    |
 | `onCanvasFallback`     | function                                              | -                                   | Callback when no GPU renderer is available (Canvas2D fallback)                                                                                             |
 | `onCueEnter`           | `(cue) => void`                                       | -                                   | Dialogue event became active at the sampled media time                                                                                                     |
 | `onCueExit`            | `(cue) => void`                                       | -                                   | Dialogue event is no longer active                                                                                                                         |
