@@ -558,6 +558,7 @@ export type WorkerOutboundMessage =
       framesDropped: number
       pendingRenders: number
     }
+  | { target: 'workerRenderer'; renderer: RendererType }
   | RenderMessage
 
 export interface WorkerInitMessage {
@@ -687,6 +688,7 @@ export type WorkerInboundMessage =
       videoColorSpace?: WebYCbCrColorSpace | null
       applyColorMatrixInWorker?: boolean
     }
+  | { target: 'colorMatrix'; matrix: readonly [number, number, number, number, number, number, number, number, number] | null }
 
 /** Metadata passed to `HTMLVideoElement.requestVideoFrameCallback`. */
 export interface VideoFrameCallbackMetadata {

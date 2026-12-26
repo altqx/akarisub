@@ -54,6 +54,7 @@ import {
   supportsHdrCanvas,
   videoColorProfilesEqual,
   type CanvasColorSpace,
+  type ColorMatrix3,
   type VideoColorProfile
 } from './color-space'
 import { selectWasmBinary } from './wasm-capabilities'
@@ -312,6 +313,9 @@ export default class AkariSub extends EventTarget {
   private _gpuInitPending: boolean = false
   private _pendingGPURender: PendingGPURender | null = null
   private _rendererType: RendererType = 'canvas2d'
+  private _rawAssImageGpu: boolean = false
+  private _workerRawAssGpuActive: boolean | null = null
+  private _lastWorkerColorMatrix: ColorMatrix3 | null = null
   private _gpuRecoveryOwner?: GPURecovery
   private get _gpuRecovery(): GPURecovery {
     return this._gpuRecoveryOwner ??= new GPURecovery({
@@ -466,14 +470,20 @@ export default class AkariSub extends EventTarget {
     const rawAssImageGpu = options.rawAssImageGpu ?? false
     const wantsOffscreenRender = options.offscreenRender ?? !isCustomCanvas
     const canTransferOffscreen = 'transferControlToOffscreen' in HTMLCanvasElement.prototype
-    const canUseGPURenderer = !this._isLikelyWebKit && !isCustomCanvas && (isWebGPUSupported() || isWebGL2Supported())
+    const wantsVideoRawAssGpu =
+      !isCustomCanvas && rawAssImageGpu && canTransferOffscreen && wantsOffscreenRender && !this._frameTimeline
+    const canUseGPURenderer =
+      !this._isLikelyWebKit && !isCustomCanvas && !wantsVideoRawAssGpu && (isWebGPUSupported() || isWebGL2Supported())
     const shouldUseAsyncRender =
-      typeof createImageBitmap !== 'undefined' && (options.asyncRender ?? (!this._isLikelyWebKit && !canUseGPURenderer))
+      typeof createImageBitmap !== 'undefined' &&
+      (options.asyncRender ?? (!this._isLikelyWebKit && !canUseGPURenderer && !wantsVideoRawAssGpu))
 
     // Keep caller-owned canvases on the main thread by default. Worker-side raw
-    // ASS composition remains opt-in because it regresses several ordinary and
-    // animation-heavy custom-canvas workloads despite helping dense overlays.
+    // ASS composition remains opt-in; when requested on <video> (without
+    // frameTimeline), transfer the overlay OffscreenCanvas to the worker GPU
+    // instead of initializing a main-thread GPU renderer.
     this._offscreenRender = canTransferOffscreen && !canUseGPURenderer && wantsOffscreenRender
+    this._rawAssImageGpu = rawAssImageGpu && this._offscreenRender
 
     this._timeOffset = options.timeOffset || 0
     this._video = options.video
@@ -883,9 +893,30 @@ export default class AkariSub extends EventTarget {
     return this._rendererType === 'webgpu'
   }
 
-  /** True when WebGPU or WebGL2 is compositing bitmaps. */
+  /** True when WebGPU or WebGL2 is compositing bitmaps or raw ASS masks. */
   get isUsingGPURenderer(): boolean {
-    return this._gpuRenderer !== null
+    return this._gpuRenderer !== null || this._workerRawAssGpuActive === true
+  }
+
+  /** @internal */
+  private _usesWorkerRawAssGpu(): boolean {
+    if (this._workerRawAssGpuActive === true) return true
+    if (this._workerRawAssGpuActive === false) return false
+    return Boolean(this._rawAssImageGpu && this._offscreenRender && !this._ctx)
+  }
+
+  /** @internal */
+  private _workerRenderer(data: { renderer: RendererType }): void {
+    if (this._destroyed || this._gpuRenderer) return
+    const next = data.renderer
+    const isGpu = next === 'webgpu' || next === 'webgl2'
+    this._workerRawAssGpuActive = isGpu
+    this._setRendererType(next)
+    if (isGpu) {
+      this._applyGpuColorManagement()
+    } else if (this._requiresCanvasColorConversion()) {
+      this._verifyColorSpace({ subtitleColorSpace: this._lastSubtitleColorSpace })
+    }
   }
 
   /** @internal */
@@ -1061,6 +1092,18 @@ export default class AkariSub extends EventTarget {
     const target = this._videoColorProfile.matrix ?? this._videoColorSpace
     if (!this._lastSubtitleColorSpace || !target) return 'none'
     return getColorSpaceFilterUrl(this._lastSubtitleColorSpace, target) ?? 'none'
+  }
+
+  /** @internal */
+  private _requiresCanvasColorConversion(): boolean {
+    const target = this._videoColorProfile?.matrix ?? this._videoColorSpace
+    return (
+      !this._gpuRenderer &&
+      !this._usesWorkerRawAssGpu() &&
+      !!this._lastSubtitleColorSpace &&
+      !!target &&
+      this._lastSubtitleColorSpace !== target
+    )
   }
 
   /** @internal */
@@ -1298,12 +1341,28 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
-  private _applyGpuColorManagement(): void {
-    const matrix = getColorMatrix3(this._lastSubtitleColorSpace, this._videoColorProfile.matrix)
+  private _sendWorkerColorMatrix(matrix: ColorMatrix3 | null): void {
+    const prev = this._lastWorkerColorMatrix
+    if (prev === matrix) return
+    if (prev && matrix && prev.every((v, i) => v === matrix[i])) return
+    this._lastWorkerColorMatrix = matrix
+    if (this._worker) {
+      this._postWorkerMessage('colorMatrix', { matrix })
+    } else if (typeof this.sendMessage === 'function') {
+      void this.sendMessage('colorMatrix', { matrix })
+    }
+  }
+
+  /** @internal */
+  private _applyGpuColorManagement(videoColorSpace?: WebYCbCrColorSpace | null): void {
+    const targetMatrix = videoColorSpace !== undefined ? videoColorSpace : (this._videoColorProfile?.matrix ?? this._videoColorSpace)
+    const matrix = getColorMatrix3(this._lastSubtitleColorSpace, targetMatrix)
     if (this._gpuRenderer instanceof WebGPURenderer) {
       this._gpuRenderer.setColorManagement(matrix, this._videoColorProfile.canvasColorSpace, this._shouldUseHdr())
     } else if (this._gpuRenderer instanceof WebGL2Renderer) {
       this._gpuRenderer.setColorManagement(matrix, this._videoColorProfile.canvasColorSpace)
+    } else if (this._usesWorkerRawAssGpu()) {
+      this._sendWorkerColorMatrix(matrix === IDENTITY_COLOR_MATRIX ? null : matrix)
     }
   }
 
@@ -3376,6 +3435,7 @@ export default class AkariSub extends EventTarget {
   /** @internal */
   private _detachOffscreen(): void {
     if (!this._offscreenRender || this._ctx) return
+    if (!this._canvasParent) return
 
     this._canvas.remove()
     this._createCanvas()
@@ -3407,7 +3467,7 @@ export default class AkariSub extends EventTarget {
 
   /** @internal */
   private _reAttachOffscreen(): void {
-    if (!this._offscreenRender || !this._ctx) return
+    if (!this._offscreenRender || !this._ctx || !this._canvasParent) return
 
     this._canvas.remove()
     this._createCanvas()
@@ -3490,9 +3550,9 @@ export default class AkariSub extends EventTarget {
     subtitleColorSpace: SubtitleColorSpace
     videoColorSpace?: WebYCbCrColorSpace | null
   }): void {
-    const { subtitleColorSpace } = data
+    const { subtitleColorSpace, videoColorSpace = this._videoColorProfile?.matrix ?? this._videoColorSpace } = data
     this._lastSubtitleColorSpace = subtitleColorSpace
-    this._applyGpuColorManagement()
+    this._applyGpuColorManagement(videoColorSpace)
 
     // Canvas2D color conversion is applied directly to dirty subtitle rects in
     // the worker (and main-thread Canvas2D fallback) instead of detaching
@@ -4182,8 +4242,9 @@ export default class AkariSub extends EventTarget {
     if (this._gpuRenderer) {
       this._gpuRenderer.destroy()
       this._gpuRenderer = null
-      this._rendererType = 'canvas2d'
     }
+    this._workerRawAssGpuActive = null
+    this._rendererType = 'canvas2d'
 
     for (const snapshotCanvas of this._gpuSnapshotPool) {
       snapshotCanvas.width = 0

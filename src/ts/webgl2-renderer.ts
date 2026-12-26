@@ -14,8 +14,8 @@ const MAX_TEXTURE_ARRAY_LAYERS = 256
 const VERTEX_SHADER = /* glsl */ `#version 300 es
 precision highp float;
 
-in vec4 a_destRect;
-in vec4 a_texInfo;
+layout(location = 0) in vec4 a_destRect;
+layout(location = 1) in vec4 a_texInfo;
 
 uniform vec2 u_resolution;
 
@@ -93,16 +93,16 @@ function isArrayBufferView(value: unknown): value is Uint8Array | Uint8ClampedAr
   return value instanceof Uint8Array || value instanceof Uint8ClampedArray
 }
 
-function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
-  const shader = gl.createShader(type)!
+function kickCompileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
+  const shader = gl.createShader(type)
+  if (!shader) throw new Error('WebGL2 shader creation failed')
   gl.shaderSource(shader, source)
   gl.compileShader(shader)
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    const info = gl.getShaderInfoLog(shader)
-    gl.deleteShader(shader)
-    throw new Error(`WebGL2 shader compilation failed: ${info}`)
-  }
   return shader
+}
+
+interface KHRParallelShaderCompile {
+  readonly COMPLETION_STATUS_KHR: number
 }
 
 /** Premultiplied-alpha WebGL2 compositor for subtitle bitmaps. */
@@ -110,6 +110,12 @@ export class WebGL2Renderer {
   private _gl: WebGL2RenderingContext | null = null
   private _canvas: HTMLCanvasElement | null = null
   private _program: WebGLProgram | null = null
+  private _vertShader: WebGLShader | null = null
+  private _fragShader: WebGLShader | null = null
+  private _parallelCompileExt: KHRParallelShaderCompile | null = null
+  private _programLinked = false
+  private _programFailed = false
+  private _colorMatrixDirty = true
   private _vao: WebGLVertexArrayObject | null = null
   private _instanceBuffer: WebGLBuffer | null = null
   private _texArray: WebGLTexture | null = null
@@ -184,22 +190,32 @@ export class WebGL2Renderer {
     this._gl = gl
     applyWebGL2ColorSpace(gl, this._canvasColorSpace)
 
-    const vert = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER)
-    const frag = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER)
-    const program = gl.createProgram()!
+    this._parallelCompileExt =
+      (gl.getExtension?.('KHR_parallel_shader_compile') as KHRParallelShaderCompile | null) ?? null
+
+    // Kick compilation and linking asynchronously without querying COMPILE_STATUS,
+    // LINK_STATUS, or uniform/attribute locations during init so the driver can
+    // compile shaders in parallel with WASM startup instead of stalling main thread.
+    const vert = kickCompileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER)
+    const frag = kickCompileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER)
+    const program = gl.createProgram()
+    if (!program) {
+      gl.deleteShader(vert)
+      gl.deleteShader(frag)
+      throw new Error('Failed to create WebGL2 program')
+    }
     gl.attachShader(program, vert)
     gl.attachShader(program, frag)
     gl.linkProgram(program)
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      throw new Error(`WebGL2 program link failed: ${gl.getProgramInfoLog(program)}`)
-    }
-    gl.deleteShader(vert)
-    gl.deleteShader(frag)
+    this._vertShader = vert
+    this._fragShader = frag
     this._program = program
-
-    this._resolutionLoc = gl.getUniformLocation(program, 'u_resolution')
-    this._texArraySizeLoc = gl.getUniformLocation(program, 'u_texArraySize')
-    this._colorMatrixLoc = gl.getUniformLocation(program, 'u_colorMatrix')
+    this._programLinked = false
+    this._programFailed = false
+    this._colorMatrixDirty = true
+    this._resolutionLoc = null
+    this._texArraySizeLoc = null
+    this._colorMatrixLoc = null
 
     this._vao = gl.createVertexArray()!
     gl.bindVertexArray(this._vao)
@@ -208,16 +224,15 @@ export class WebGL2Renderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, this._instanceBuffer)
     gl.bufferData(gl.ARRAY_BUFFER, MAX_IMAGES_PER_BATCH * 32, gl.DYNAMIC_DRAW)
 
+    // Explicit layout locations in VERTEX_SHADER avoid blocking getAttribLocation calls.
     // stride = 32 bytes (8 × float)
-    const aDestRect = gl.getAttribLocation(program, 'a_destRect')
-    gl.enableVertexAttribArray(aDestRect)
-    gl.vertexAttribPointer(aDestRect, 4, gl.FLOAT, false, 32, 0)
-    gl.vertexAttribDivisor(aDestRect, 1)
+    gl.enableVertexAttribArray(0)
+    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0)
+    gl.vertexAttribDivisor(0, 1)
 
-    const aTexInfo = gl.getAttribLocation(program, 'a_texInfo')
-    gl.enableVertexAttribArray(aTexInfo)
-    gl.vertexAttribPointer(aTexInfo, 4, gl.FLOAT, false, 32, 16)
-    gl.vertexAttribDivisor(aTexInfo, 1)
+    gl.enableVertexAttribArray(1)
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16)
+    gl.vertexAttribDivisor(1, 1)
 
     gl.bindVertexArray(null)
 
@@ -228,12 +243,78 @@ export class WebGL2Renderer {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
 
     this._initialized = true
-    this._uploadColorMatrix()
+  }
+
+  /**
+   * Finalize deferred shader compilation and program linking. When `allowBlocking`
+   * is false, only checks status if `KHR_parallel_shader_compile` reports completion.
+   * @internal
+   */
+  private _tryFinalizeProgram(allowBlocking: boolean): boolean {
+    if (this._programLinked) return true
+    if (this._programFailed || !this._gl || !this._program) return false
+    const gl = this._gl
+    const program = this._program
+
+    if (!allowBlocking) {
+      if (!this._parallelCompileExt) return false
+      if (!gl.getProgramParameter(program, this._parallelCompileExt.COMPLETION_STATUS_KHR)) {
+        return false
+      }
+    }
+
+    const linked = Boolean(gl.getProgramParameter(program, gl.LINK_STATUS))
+    if (!linked) {
+      if (gl.isContextLost()) return false
+      const reasons: string[] = []
+      if (this._vertShader && !gl.getShaderParameter(this._vertShader, gl.COMPILE_STATUS)) {
+        reasons.push(`vertex: ${gl.getShaderInfoLog(this._vertShader)}`)
+      }
+      if (this._fragShader && !gl.getShaderParameter(this._fragShader, gl.COMPILE_STATUS)) {
+        reasons.push(`fragment: ${gl.getShaderInfoLog(this._fragShader)}`)
+      }
+      const programLog = gl.getProgramInfoLog(program)
+      if (programLog) reasons.push(`program: ${programLog}`)
+      console.error(`[AkariSub] WebGL2 program link failed: ${reasons.join('; ') || 'unknown error'}`)
+      if (this._vertShader) gl.deleteShader(this._vertShader)
+      if (this._fragShader) gl.deleteShader(this._fragShader)
+      gl.deleteProgram(program)
+      this._vertShader = null
+      this._fragShader = null
+      this._program = null
+      this._programFailed = true
+      this._initialized = false
+      return false
+    }
+
+    if (this._vertShader) {
+      gl.deleteShader(this._vertShader)
+      this._vertShader = null
+    }
+    if (this._fragShader) {
+      gl.deleteShader(this._fragShader)
+      this._fragShader = null
+    }
+
+    this._resolutionLoc = gl.getUniformLocation(program, 'u_resolution')
+    this._texArraySizeLoc = gl.getUniformLocation(program, 'u_texArraySize')
+    this._colorMatrixLoc = gl.getUniformLocation(program, 'u_colorMatrix')
+    this._programLinked = true
+    if (this._colorMatrixDirty) {
+      this._uploadColorMatrix()
+    }
+    return true
   }
 
   /** @internal */
   private _dropGLResourceReferences(): void {
     this._program = null
+    this._vertShader = null
+    this._fragShader = null
+    this._parallelCompileExt = null
+    this._programLinked = false
+    this._programFailed = false
+    this._colorMatrixDirty = true
     this._vao = null
     this._instanceBuffer = null
     this._texArray = null
@@ -250,15 +331,19 @@ export class WebGL2Renderer {
   setColorManagement(matrix: ColorMatrix3, colorSpace: CanvasColorSpace): void {
     this._colorMatrix = matrix
     this._canvasColorSpace = colorSpace
+    this._colorMatrixDirty = true
     if (this._gl) applyWebGL2ColorSpace(this._gl, colorSpace)
     this._uploadColorMatrix()
   }
 
   /** @internal */
   private _uploadColorMatrix(): void {
-    if (!this._gl || !this._colorMatrixLoc) return
+    if (!this._gl || !this._program) return
+    if (!this._programLinked && !this._tryFinalizeProgram(false)) return
+    if (!this._colorMatrixLoc) return
     this._gl.useProgram(this._program)
     this._gl.uniformMatrix3fv(this._colorMatrixLoc, false, colorMatrix3ColumnMajor(this._colorMatrix))
+    this._colorMatrixDirty = false
   }
 
   /** @internal */
@@ -349,6 +434,7 @@ export class WebGL2Renderer {
     if (len === 0) {
       return this.clear()
     }
+    if (!this._tryFinalizeProgram(true)) return false
 
     let maxW = 0,
       maxH = 0
@@ -411,6 +497,7 @@ export class WebGL2Renderer {
     if (len === 0) {
       return this.clear()
     }
+    if (!this._tryFinalizeProgram(true)) return false
 
     let maxW = 0,
       maxH = 0
@@ -444,7 +531,7 @@ export class WebGL2Renderer {
           h = img.h
         if (w <= 0 || h <= 0) continue
         const imgData = img.image
-        if (imgData instanceof ImageBitmap) {
+        if (typeof ImageBitmap !== 'undefined' && imgData instanceof ImageBitmap) {
           gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, count, w, h, 1, gl.RGBA, gl.UNSIGNED_BYTE, imgData)
         } else if (imgData instanceof ArrayBuffer || isArrayBufferView(imgData)) {
           const uploadData = imgData instanceof ArrayBuffer ? new Uint8Array(imgData) : imgData
@@ -490,6 +577,8 @@ export class WebGL2Renderer {
     this._canvas?.removeEventListener('webglcontextrestored', this._boundContextRestored)
     const gl = this._gl
     if (gl) {
+      if (this._vertShader) gl.deleteShader(this._vertShader)
+      if (this._fragShader) gl.deleteShader(this._fragShader)
       gl.deleteProgram(this._program)
       gl.deleteVertexArray(this._vao)
       gl.deleteBuffer(this._instanceBuffer)
