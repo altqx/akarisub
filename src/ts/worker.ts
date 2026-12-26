@@ -57,7 +57,7 @@ import {
   fetchBoundedAsset,
   hasRenderableAssPrefix
 } from './asset-loader'
-import { diffActiveCues, isCueActiveAt, resolveCueTracking, toLibassTimestampMs } from './cue-events'
+import { CueIntervalIndex, diffActiveCues, resolveCueTracking, toLibassTimestampMs } from './cue-events'
 import {
   availableFontsHaveAsciiUnicodeRange,
   availableFontsHaveSubsets,
@@ -155,6 +155,7 @@ const EMPTY_CUE_TIMES = new Int32Array(0)
 let cueTracking = true
 let cueTimes = EMPTY_CUE_TIMES
 let cueTimeCount = 0
+const cueIndex = new CueIntervalIndex()
 let lastActiveCues = new Map<number, CueEvent>()
 let lastReportedDroppedFrames = 0
 let demandRenderTime: number | undefined
@@ -420,7 +421,6 @@ let warmupTimer: ReturnType<typeof setTimeout> | null = null
 let warmupCursorTime = 0
 let warmupEndTime = 0
 let warmupEnabled = false
-let firstTrackEventStartTime: number | null = null
 let fullTrackWarmupPromise: Promise<void> | null = null
 let fullTrackWarmupStarted = false
 let blockingFullTrackWarmup = false
@@ -577,16 +577,16 @@ const getTrackEventTimeRange = (): { start: number; end: number } | null => {
   }
 }
 
-const getFirstEventStartTime = (): number | null => {
-  return getTrackEventTimeRange()?.start ?? null
-}
-
-let emptyWindowFrom = -1
-let emptyWindowUntil = -1
+let emptyWindowValid = false
+let emptyWindowFromMs = 0
+let emptyWindowUntilMs = 0
+let lastFrameWasEmpty = false
 
 const invalidateEmptyWindow = (): void => {
-  emptyWindowFrom = -1
-  emptyWindowUntil = -1
+  emptyWindowValid = false
+  emptyWindowFromMs = 0
+  emptyWindowUntilMs = 0
+  lastFrameWasEmpty = false
   lastRenderedRequestTime = Number.NaN
   lastRenderTarget = null
 }
@@ -602,18 +602,30 @@ const consumeNextRenderForce = (): 0 | 1 => {
   return 1
 }
 
-const computeEmptyWindow = (time: number): void => {
-  if (!akariSubHandle || !_Module) return
+const computeEmptyWindow = (time: number, nowMs: number): boolean => {
+  if (!akariSubHandle) return false
 
+  if (cueTracking) {
+    const window = cueIndex.findEmptyWindow(nowMs)
+    if (!window) return false
+    emptyWindowValid = true
+    emptyWindowFromMs = window.fromMs
+    emptyWindowUntilMs = window.untilMs
+    return false
+  }
+
+  if (!_Module) return false
   const outPtr = _Module._malloc(Int32Array.BYTES_PER_ELEMENT)
-  if (!outPtr) return
+  if (!outPtr) return false
 
   try {
-    if (!requireApi().getEmptyWindow(requireHandle(), time, outPtr)) return
+    if (!requireApi().getEmptyWindow(requireHandle(), time, outPtr)) return false
 
     const nextStart = new Int32Array(self.wasmMemory.buffer, outPtr, 1)[0]
-    emptyWindowFrom = time
-    emptyWindowUntil = nextStart < 0 ? Number.POSITIVE_INFINITY : nextStart / ASS_TIME_SCALE
+    emptyWindowValid = true
+    emptyWindowFromMs = nowMs
+    emptyWindowUntilMs = nextStart < 0 ? Number.POSITIVE_INFINITY : nextStart
+    return true
   } finally {
     _Module._free(outPtr)
   }
@@ -648,12 +660,6 @@ const prewarmEntireTrack = async (generation: number): Promise<void> => {
   }
 
   prewarmRenderer(cappedEnd, generation)
-}
-
-const getWarmupAnchorTime = (fallbackTime: number): number => {
-  if (firstTrackEventStartTime == null) return fallbackTime
-  if (fallbackTime < firstTrackEventStartTime) return firstTrackEventStartTime
-  return fallbackTime
 }
 
 const stopWarmup = (): void => {
@@ -967,7 +973,7 @@ const requireStreamingApi = (): AkariSubApi => {
 }
 
 const contentToText = (content: string | Uint8Array | ArrayBuffer): string => {
-  return typeof content === 'string' ? content : new TextDecoder('utf-8').decode(toUint8Array(content))
+  return typeof content === 'string' ? content : TEXT_DECODER.decode(toUint8Array(content))
 }
 
 const allAvailableFontsLoaded = (): boolean => {
@@ -1287,7 +1293,6 @@ const publishPartialTrack = (text: string): boolean => {
   createTrackFromString(content)
   syncTotalEventsMetric()
   rebuildCueTimes()
-  firstTrackEventStartTime = getFirstEventStartTime()
   subtitleColorSpace = libassYCbCrMap[requireApi().getTrackColorSpace(requireHandle())]
   updateActiveColorMatrix()
   markNextRenderForced()
@@ -1307,6 +1312,7 @@ const rebuildCueTimes = (): void => {
   if (!cueTracking || !akariSubHandle) {
     cueTimes = EMPTY_CUE_TIMES
     cueTimeCount = 0
+    cueIndex.clear()
     return
   }
 
@@ -1320,6 +1326,7 @@ const rebuildCueTimes = (): void => {
   }
   cueTimes = next
   cueTimeCount = count
+  cueIndex.setSource(cueTimes, count)
 }
 
 /**
@@ -1338,14 +1345,17 @@ const extendCueTimes = (): void => {
     const last = known - 1
     if (
       api.eventGetInt(handle, last, EVENT_INT_FIELDS.Start) !== cueTimes[last * 2] ||
-      api.eventGetInt(handle, last, EVENT_INT_FIELDS.Duration) !== cueTimes[last * 2 + 1]
+      api.eventGetInt(handle, last, EVENT_INT_FIELDS.Duration) !== cueTimes[last * 2 + 1] ||
+      (known > 1 &&
+        (api.eventGetInt(handle, 0, EVENT_INT_FIELDS.Start) !== cueTimes[0] ||
+          api.eventGetInt(handle, 0, EVENT_INT_FIELDS.Duration) !== cueTimes[1]))
     ) {
       return rebuildCueTimes()
     }
   }
   if (count === known) return
   if (count * 2 > cueTimes.length) {
-    const grown = new Int32Array(Math.max(count * 2, cueTimes.length * 2))
+    const grown = new Int32Array(Math.max(count * 2, cueTimes.length * 2, 32))
     grown.set(cueTimes.subarray(0, known * 2))
     cueTimes = grown
   }
@@ -1354,6 +1364,20 @@ const extendCueTimes = (): void => {
     cueTimes[i * 2 + 1] = api.eventGetInt(handle, i, EVENT_INT_FIELDS.Duration)
   }
   cueTimeCount = count
+  cueIndex.appendFromSource(cueTimes, count)
+}
+
+const updateCueTime = (index: number): void => {
+  if (!cueTracking || !akariSubHandle) return
+  if (index < 0 || index >= cueTimeCount) {
+    rebuildCueTimes()
+    return
+  }
+  const api = requireApi()
+  const handle = requireHandle()
+  cueTimes[index * 2] = api.eventGetInt(handle, index, EVENT_INT_FIELDS.Start)
+  cueTimes[index * 2 + 1] = api.eventGetInt(handle, index, EVENT_INT_FIELDS.Duration)
+  cueIndex.invalidate()
 }
 
 const readCueEvent = (index: number): CueEvent => {
@@ -1382,10 +1406,20 @@ const readCueEvent = (index: number): CueEvent => {
 const emitCueChanges = (time: number): void => {
   if (!cueTracking) return
   const nowMs = toLibassTimestampMs(time)
+  if (cueIndex.isActiveWindowHit(nowMs)) return
+
+  const activeIndices = cueIndex.queryActive(nowMs)
+  if (activeIndices.length === 0) {
+    if (lastActiveCues.size === 0) return
+    const exited = [...lastActiveCues.values()]
+    lastActiveCues.clear()
+    postMessage({ target: 'cues', time, entered: [], exited })
+    return
+  }
+
   const next = new Map<number, CueEvent>()
-  for (let i = 0; i < cueTimeCount * 2; i += 2) {
-    if (!isCueActiveAt(cueTimes[i], cueTimes[i + 1], nowMs)) continue
-    const index = i / 2
+  for (let i = 0; i < activeIndices.length; i++) {
+    const index = activeIndices[i]
     next.set(index, lastActiveCues.get(index) ?? readCueEvent(index))
   }
 
@@ -1400,6 +1434,7 @@ const resetCueState = (time: number): void => {
     lastActiveCues.clear()
     cueTimes = EMPTY_CUE_TIMES
     cueTimeCount = 0
+    cueIndex.clear()
     return
   }
   if (lastActiveCues.size > 0) {
@@ -1413,6 +1448,7 @@ const resetCueState = (time: number): void => {
   lastActiveCues = new Map()
   cueTimes = EMPTY_CUE_TIMES
   cueTimeCount = 0
+  cueIndex.clear()
 }
 
 const loadSubtitleUrl = async (
@@ -1485,7 +1521,6 @@ const finishTrackLoad = (requestId?: number): void => {
   const handle = requireHandle()
   syncTotalEventsMetric()
   rebuildCueTimes()
-  firstTrackEventStartTime = getFirstEventStartTime()
   subtitleColorSpace = libassYCbCrMap[api.getTrackColorSpace(handle)]
   updateActiveColorMatrix()
   markNextRenderForced()
@@ -1514,7 +1549,6 @@ self.freeTrack = (): void => {
   transferBufferPool.clear()
   preparedScratch.clear()
   sabScratch.clear()
-  firstTrackEventStartTime = null
   protectedTrackContent = false
   subtitleColorSpace = null
   updateActiveColorMatrix()
@@ -1547,7 +1581,6 @@ const afterStreamingMutation = (incremental = false): void => {
   syncTotalEventsMetric()
   if (incremental) extendCueTimes()
   else rebuildCueTimes()
-  firstTrackEventStartTime = getFirstEventStartTime()
   markNextRenderForced()
 }
 
@@ -1959,8 +1992,10 @@ const render = (
   lastRenderedRequestHeight = self.height
   lastRenderTarget = targetKind
 
+  const nowMs = toLibassTimestampMs(time)
+
   // Inside a known-empty window the output cannot change: skip the WASM call
-  if (!force && emptyWindowFrom >= 0 && time >= emptyWindowFrom && time < emptyWindowUntil) {
+  if (!force && emptyWindowValid && nowMs >= emptyWindowFromMs && nowMs < emptyWindowUntilMs) {
     metrics.cacheHits++
     if (prepareId == null) {
       demandRenderCached = true
@@ -2016,11 +2051,22 @@ const render = (
   const headerView = rrcHeaderView!
   const changed = headerView[0]
 
+  if (changed !== 0 || force) {
+    lastFrameWasEmpty = headerView[1] === 0
+  }
+
   // Frame produced no images: ask how long renders can be skipped.
-  if (headerView[1] === 0 && (emptyWindowFrom < 0 || time < emptyWindowFrom || time >= emptyWindowUntil)) {
-    computeEmptyWindow(time)
-    // computeEmptyWindow allocates, which can grow (and detach) the memory.
-    refreshRrcViews()
+  // When changed === 0 && !force, WASM render*Collect returns early with
+  // headerView[1] === 0 ("unchanged, skipped collect"), not "empty frame".
+  if (
+    (changed !== 0 || force || lastFrameWasEmpty) &&
+    headerView[1] === 0 &&
+    (!emptyWindowValid || nowMs < emptyWindowFromMs || nowMs >= emptyWindowUntilMs)
+  ) {
+    if (computeEmptyWindow(time, nowMs)) {
+      // The WASM fallback allocates, which can grow (and detach) the memory.
+      refreshRrcViews()
+    }
   }
 
   if (atlas && atlas.status !== 1) {
@@ -3144,7 +3190,6 @@ self.init = async (data: any): Promise<void> => {
     }
     syncTotalEventsMetric()
     rebuildCueTimes()
-    firstTrackEventStartTime = getFirstEventStartTime()
     subtitleColorSpace = libassYCbCrMap[requireApi().getTrackColorSpace(requireHandle())]
     updateActiveColorMatrix()
     requireApi().setDropAnimations(requireHandle(), data.dropAllAnimations || 0)
@@ -3627,7 +3672,6 @@ self.destroy = (): void => {
   renderScheduler.destroy()
   trackLifecycle.destroy()
   resetCueState(lastCurrentTime)
-  firstTrackEventStartTime = null
 
   releaseRawAssGpuRenderer()
   transferBufferPool.clear()
@@ -3764,7 +3808,7 @@ self.createEvent = ({ event }: { event: Partial<ASSEvent> }): void => {
   const index = requireApi().allocEvent(requireHandle())
   if (index >= 0) applyEventFields(index, event)
   syncTotalEventsMetric()
-  rebuildCueTimes()
+  extendCueTimes()
   markNextRenderForced()
 }
 
@@ -3787,7 +3831,9 @@ self.getEvents = (): void => {
 self.setEvent = ({ event, index }: { event: Partial<ASSEvent>; index: number }): void => {
   if (event.Text) ingestEventTexts([event.Text])
   applyEventFields(index, event)
-  rebuildCueTimes()
+  if (event.Start != null || event.Duration != null) {
+    updateCueTime(index)
+  }
   if (lastActiveCues.has(index)) lastActiveCues.set(index, readCueEvent(index))
   markNextRenderForced()
 }
