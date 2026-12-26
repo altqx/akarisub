@@ -213,8 +213,17 @@ export default class AkariSub extends EventTarget {
     return this._presentationOwner ??= new PreparedPresentation(
       {
         canvas: () => this._canvas,
-        release: stage => this._releaseGPUStage(stage),
-        committed: frame => this._gpuRecovery.commit(this._snapshotRenderedCanvas(frame.stage!, frame.gpuStage === true)),
+        release: stage => this._releaseStage(stage),
+        committed: frame => {
+          if (!this._gpuRenderer || !frame.stage) return
+          this._gpuRecovery.commit({
+            stage: frame.stage,
+            width: frame.width,
+            height: frame.height,
+            sequence: this._gpuRecovery.sequence(),
+            colorManaged: frame.gpuStage === true
+          })
+        },
         refreshInterval: () => estimateRefreshIntervalMs(this._refreshSamples ?? []),
         now: () => performance.now(),
         documentTime: () => Number(document.timeline?.currentTime)
@@ -265,7 +274,9 @@ export default class AkariSub extends EventTarget {
         this._renderEpoch++
         this._pendingDemandTimes.length = 0
         this._demandTimings.clear()
+        this._materializeGPUSnapshot(this._gpuRecovery.snapshot)
         this._clearPreparedFrames(false)
+        this._clearWebGPUStagePool()
         this._prepareForce = true
         this._showGPURecoveryFrame()
       },
@@ -295,6 +306,11 @@ export default class AkariSub extends EventTarget {
   private _recoveryCanvas: HTMLCanvasElement | null = null
   private _recoveryCtx: CanvasRenderingContext2D | null = null
   private _gpuSnapshotPool: HTMLCanvasElement[] = []
+  private _bitmapStagePool: Array<{ canvas: HTMLCanvasElement; ctx: ImageBitmapRenderingContext }> = []
+  private _webgpuStagePool: HTMLCanvasElement[] = []
+  private _2dStagePool: HTMLCanvasElement[] = []
+  private _stageKinds = new WeakMap<HTMLCanvasElement, 'bitmaprenderer' | 'webgpu' | '2d'>()
+  private _bitmapStageContexts = new WeakMap<HTMLCanvasElement, ImageBitmapRenderingContext>()
   private _onCanvasFallback?: () => void
   private _onCueEnter?: (cue: CueEvent) => void
   private _onCueExit?: (cue: CueEvent) => void
@@ -810,22 +826,30 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
-  private _snapshotRenderImages(images: RenderImage[], width: number, height: number): GPUFrameSnapshot | null {
+  private _snapshotRenderImages(
+    images: RenderImage[],
+    width: number,
+    height: number,
+    options: { sequence?: number; recyclableBuffer?: boolean; ownsBitmaps?: boolean } = {}
+  ): GPUFrameSnapshot | null {
     if (!this._gpuSnapshotPool) return null
-    const sequence = this._gpuRecovery.sequence()
-    const canRetainRaw = images.every(
+    const sequence = options.sequence ?? this._gpuRecovery.sequence()
+    const canRetainDirect = images.every(
       (image) =>
         image.image instanceof ArrayBuffer ||
         image.image instanceof Uint8Array ||
-        image.image instanceof Uint8ClampedArray
+        image.image instanceof Uint8ClampedArray ||
+        (typeof ImageBitmap !== 'undefined' && image.image instanceof ImageBitmap)
     )
-    if (canRetainRaw) {
+    if (canRetainDirect) {
       return {
         images: images.map((image) => ({ ...image })),
         width,
         height,
         sequence,
-        colorManaged: false
+        colorManaged: false,
+        recyclableBuffer: options.recyclableBuffer,
+        ownsBitmaps: options.ownsBitmaps
       }
     }
 
@@ -853,7 +877,11 @@ export default class AkariSub extends EventTarget {
     const hasAlphaBug = AkariSub._hasAlphaBug ?? false
     for (const image of images) {
       if (typeof ImageBitmap !== 'undefined' && image.image instanceof ImageBitmap) {
-        context.drawImage(image.image, image.x, image.y)
+        try {
+          context.drawImage(image.image, image.x, image.y)
+        } catch {
+          // A GPU-process crash can invalidate an ImageBitmap before recovery.
+        }
         continue
       }
       if (
@@ -883,7 +911,11 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
-  private _snapshotRenderedCanvas(source: HTMLCanvasElement, colorManaged: boolean): GPUCanvasFrameSnapshot | null {
+  private _snapshotRenderedCanvas(
+    source: HTMLCanvasElement,
+    colorManaged: boolean,
+    sequence: number = this._gpuRecovery.sequence()
+  ): GPUCanvasFrameSnapshot | null {
     const canvas = this._snapshotCanvas(source.width, source.height)
     if (!canvas) return null
     const context =
@@ -896,7 +928,7 @@ export default class AkariSub extends EventTarget {
       context.filter = 'none'
       context.clearRect(0, 0, canvas.width, canvas.height)
       context.drawImage(source, 0, 0)
-      return { canvas, sequence: this._gpuRecovery.sequence(), colorManaged }
+      return { canvas, sequence, colorManaged }
     } catch {
       this._gpuSnapshotPool.push(canvas)
       return null
@@ -905,13 +937,28 @@ export default class AkariSub extends EventTarget {
 
   /** @internal */
   private _discardGPUSnapshot(snapshot: GPUFrameSnapshot | null): void {
-    if (!this._destroyed && snapshot && 'canvas' in snapshot) this._gpuSnapshotPool.push(snapshot.canvas)
+    if (!snapshot) return
+    if ('canvas' in snapshot) {
+      if (!this._destroyed && this._gpuSnapshotPool) this._gpuSnapshotPool.push(snapshot.canvas)
+      return
+    }
+    if ('images' in snapshot) {
+      if (snapshot.ownsBitmaps) {
+        this._closeRenderImages(snapshot.images)
+      }
+      if (snapshot.recyclableBuffer) {
+        this._recycleRenderBuffers(snapshot.images)
+      }
+    }
   }
 
   /** @internal */
   private _materializeGPUSnapshot(snapshot: GPUFrameSnapshot | null): GPUCanvasFrameSnapshot | null {
     if (!snapshot || 'canvas' in snapshot) return snapshot
-    const materialized = this._rasterizeGPUFrame(snapshot.images, snapshot.width, snapshot.height, snapshot.sequence)
+    const materialized =
+      'stage' in snapshot
+        ? this._snapshotRenderedCanvas(snapshot.stage, snapshot.colorManaged, snapshot.sequence)
+        : this._rasterizeGPUFrame(snapshot.images, snapshot.width, snapshot.height, snapshot.sequence)
     if (materialized) this._gpuRecovery.materialize(snapshot, materialized)
     return materialized
   }
@@ -991,14 +1038,15 @@ export default class AkariSub extends EventTarget {
 
   /** @internal */
   private async _restoreRetainedGPUFrame(renderer: AnyGPURenderer): Promise<void> {
-    const snapshot = this._gpuRecovery.snapshot
-    let painted: boolean | void
+    const rawSnapshot = this._gpuRecovery.snapshot
+    const snapshot = rawSnapshot && 'stage' in rawSnapshot ? this._materializeGPUSnapshot(rawSnapshot) : rawSnapshot
+    let painted: boolean | void = undefined
     if (!snapshot) {
       painted = renderer.clear()
     } else if ('images' in snapshot) {
       renderer.updateSize(snapshot.width, snapshot.height)
       painted = renderer.render(snapshot.images, snapshot.width, snapshot.height)
-    } else {
+    } else if ('canvas' in snapshot) {
       const context =
         snapshot.canvas.getContext('2d', this._canvas2dSettings(false)) ?? snapshot.canvas.getContext('2d')
       if (!context) throw new Error('Could not read the retained subtitle frame')
@@ -1030,7 +1078,7 @@ export default class AkariSub extends EventTarget {
   private _shouldUseHdr(): boolean {
     if (this._hdrOverride === false) return false
     if (this._hdrOverride === true) return true
-    return this._videoColorProfile.hdr
+    return this._videoColorProfile?.hdr ?? false
   }
 
   /** @internal */
@@ -1062,6 +1110,7 @@ export default class AkariSub extends EventTarget {
 
   /** @internal */
   private _replaceCanvas2dContexts(): void {
+    this._clearBitmapAnd2dStagePools()
     if (this._bufferCanvas && this._bufferCtx) {
       const next = document.createElement('canvas')
       next.width = this._bufferCanvas.width
@@ -1953,9 +2002,121 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
-  private _releaseGPUStage(stage: HTMLCanvasElement): void {
-    if (this._rendererType !== 'webgpu') return
-    ;(this._gpuRenderer as WebGPURenderer | null)?.releaseCanvas(stage)
+  private _maxStagePoolSize(): number {
+    return Math.max(2, (this.framePrefetch || 0) + 2)
+  }
+
+  /** @internal */
+  private _hasActiveColorMatrix(): boolean {
+    const target = this._videoColorProfile?.matrix ?? this._videoColorSpace
+    if (!this._lastSubtitleColorSpace || !target) return false
+    return getColorMatrix3(this._lastSubtitleColorSpace, target) !== IDENTITY_COLOR_MATRIX
+  }
+
+  /** @internal */
+  private _supportsBitmapRenderer(): boolean {
+    return (
+      typeof ImageBitmapRenderingContext !== 'undefined' &&
+      typeof ImageBitmapRenderingContext.prototype?.transferFromImageBitmap === 'function'
+    )
+  }
+
+  /** @internal */
+  private _clearBitmapAnd2dStagePools(): void {
+    if (this._bitmapStagePool) {
+      for (const entry of this._bitmapStagePool) {
+        entry.canvas.width = 0
+        entry.canvas.height = 0
+        try {
+          entry.ctx.transferFromImageBitmap(null)
+        } catch {
+          // Ignore invalid/mock contexts on teardown.
+        }
+      }
+      this._bitmapStagePool.length = 0
+    }
+    if (this._2dStagePool) {
+      for (const canvas of this._2dStagePool) {
+        canvas.width = 0
+        canvas.height = 0
+      }
+      this._2dStagePool.length = 0
+    }
+  }
+
+  /** @internal */
+  private _clearWebGPUStagePool(): void {
+    if (!this._webgpuStagePool || this._webgpuStagePool.length === 0) return
+    const webgpuRenderer =
+      this._rendererType === 'webgpu' ? (this._gpuRenderer as WebGPURenderer | null) : null
+    for (const stage of this._webgpuStagePool) {
+      webgpuRenderer?.releaseCanvas(stage)
+    }
+    this._webgpuStagePool.length = 0
+  }
+
+  /** @internal */
+  private _clearStagePools(): void {
+    this._clearBitmapAnd2dStagePools()
+    this._clearWebGPUStagePool()
+  }
+
+  /** @internal */
+  private _releaseStage(stage: HTMLCanvasElement): void {
+    if (!this._destroyed) {
+      const retained = this._gpuRecoveryOwner?.snapshot
+      if (retained && 'stage' in retained && retained.stage === stage) {
+        this._materializeGPUSnapshot(retained)
+      }
+    }
+
+    const kind = this._stageKinds?.get(stage)
+    if (kind === 'bitmaprenderer') {
+      const ctx = this._bitmapStageContexts?.get(stage)
+      if (!this._destroyed && ctx && (this._bitmapStagePool ??= []).length < this._maxStagePoolSize()) {
+        // Do not call transferFromImageBitmap(null) on a full-size pooled
+        // canvas: Chromium allocates and zero-fills a fresh WxH transparent
+        // bitmap (~37 ms at 4K). The detached stage is overwritten directly on
+        // the next transferFromImageBitmap(nextBitmap) and zeroed on eviction/destroy.
+        this._bitmapStagePool.push({ canvas: stage, ctx })
+        return
+      }
+      stage.width = 0
+      stage.height = 0
+      try {
+        ctx?.transferFromImageBitmap(null)
+      } catch {
+        // Ignore invalid/mock contexts.
+      }
+      return
+    }
+
+    if (kind === 'webgpu') {
+      if (
+        !this._destroyed &&
+        this._rendererType === 'webgpu' &&
+        this._gpuRenderer instanceof WebGPURenderer &&
+        (this._webgpuStagePool ??= []).length < this._maxStagePoolSize()
+      ) {
+        this._webgpuStagePool.push(stage)
+        return
+      }
+      if (this._rendererType === 'webgpu') {
+        ;(this._gpuRenderer as WebGPURenderer | null)?.releaseCanvas(stage)
+      }
+      return
+    }
+
+    if (kind === '2d') {
+      if (!this._destroyed && (this._2dStagePool ??= []).length < this._maxStagePoolSize()) {
+        this._2dStagePool.push(stage)
+      }
+      return
+    }
+
+    if (this._rendererType === 'webgpu') {
+      ;(this._gpuRenderer as WebGPURenderer | null)?.releaseCanvas(stage)
+    }
   }
 
   /** @internal */
@@ -2016,58 +2177,137 @@ export default class AkariSub extends EventTarget {
   private _stagePreparedFrame(index: number, frame: PreparedFrame, allowWebGPU: boolean = true): void {
     if (!this._canvasParent || !frame.bitmap || this._destroyed) return
 
-    let stage = document.createElement('canvas')
-    stage.width = frame.width
-    stage.height = frame.height
-    this._syncStagedCanvasLayout(stage)
-    stage.style.opacity = '0'
-
-    frame.index = index
-    frame.stage = stage
-    frame.ready = false
-    this._presentation.register(stage, index)
-
-    let rendered = false
+    const needsColorMatrix = this._hasActiveColorMatrix()
     const webgpuRenderer =
       allowWebGPU && this._rendererType === 'webgpu' && this._gpuRenderer instanceof WebGPURenderer
         ? this._gpuRenderer
         : null
+    const needsWebGPUColorTransform = webgpuRenderer !== null && (needsColorMatrix || this._shouldUseHdr())
+
+    // Fast path: zero-copy ImageBitmapRenderingContext.transferFromImageBitmap
+    // when no YCbCr color matrix or WebGPU HDR extended tone mapping is active.
+    if (!needsColorMatrix && !needsWebGPUColorTransform && this._supportsBitmapRenderer()) {
+      const pool = (this._bitmapStagePool ??= [])
+      const pooled = pool.pop()
+      let stage: HTMLCanvasElement
+      let bitmapCtx: ImageBitmapRenderingContext | null = null
+
+      if (pooled) {
+        stage = pooled.canvas
+        bitmapCtx = pooled.ctx
+      } else {
+        stage = document.createElement('canvas')
+        try {
+          const candidate = stage.getContext('bitmaprenderer')
+          if (candidate && typeof candidate.transferFromImageBitmap === 'function') {
+            bitmapCtx = candidate
+          }
+        } catch {
+          bitmapCtx = null
+        }
+      }
+
+      if (bitmapCtx) {
+        if (stage.width !== frame.width) stage.width = frame.width
+        if (stage.height !== frame.height) stage.height = frame.height
+        this._syncStagedCanvasLayout(stage)
+        stage.style.opacity = '0'
+
+        let transferred = false
+        try {
+          bitmapCtx.transferFromImageBitmap(frame.bitmap)
+          transferred = true
+        } catch {
+          transferred = false
+        }
+
+        if (transferred) {
+          ;(this._stageKinds ??= new WeakMap()).set(stage, 'bitmaprenderer')
+          ;(this._bitmapStageContexts ??= new WeakMap()).set(stage, bitmapCtx)
+          frame.index = index
+          frame.stage = stage
+          frame.ready = true
+          frame.gpuStage = false
+          // transferFromImageBitmap consumes and transfers ownership of bitmap.
+          frame.bitmap = undefined
+          this._presentation.register(stage, index)
+          if (!stage.isConnected) this._canvasParent.appendChild(stage)
+
+          const targetDisplayTime = this._predictedDisplayTimes.get(index)
+          if (Number.isFinite(targetDisplayTime)) {
+            frame.targetDisplayTime = targetDisplayTime
+          }
+          this._presentation.scheduleNext()
+          return
+        }
+      }
+    }
+
+    // WebGPU path: pooled swap-chain canvases when a GPU color/HDR transform is
+    // active or when bitmaprenderer is unavailable.
+    let stage: HTMLCanvasElement | undefined
+    let rendered = false
     if (webgpuRenderer) {
+      const pool = (this._webgpuStagePool ??= [])
+      stage = pool.pop() ?? document.createElement('canvas')
+      if (stage.width !== frame.width) stage.width = frame.width
+      if (stage.height !== frame.height) stage.height = frame.height
+      this._syncStagedCanvasLayout(stage)
+      stage.style.opacity = '0'
+
+      frame.index = index
+      frame.stage = stage
+      frame.ready = false
+      ;(this._stageKinds ??= new WeakMap()).set(stage, 'webgpu')
+      this._presentation.register(stage, index)
+
       // A WebGPU canvas is a presentation surface, not retained bitmap storage.
       // Connect it before submitting work so Chromium cannot discard a frame
       // rendered into a detached/never-composited swap chain.
-      this._canvasParent.appendChild(stage)
+      if (!stage.isConnected) this._canvasParent.appendChild(stage)
       try {
         rendered = webgpuRenderer.renderBitmapToCanvas(stage, frame.bitmap, frame.width, frame.height)
       } catch {
         rendered = false
       }
+      if (!rendered) {
+        this._presentation.remove(stage)
+        stage = undefined
+        frame.stage = undefined
+      }
     }
+
     frame.gpuStage = rendered
     if (!rendered) {
+      // Pooled Canvas2D fallback (also applies CSS SVG filter when YCbCr matrix
+      // conversion is active without WebGPU).
+      const pool = (this._2dStagePool ??= [])
+      stage = pool.pop() ?? document.createElement('canvas')
+      if (stage.width !== frame.width) stage.width = frame.width
+      if (stage.height !== frame.height) stage.height = frame.height
+      this._syncStagedCanvasLayout(stage)
+      stage.style.opacity = '0'
+
+      frame.index = index
+      frame.stage = stage
+      frame.ready = false
+      ;(this._stageKinds ??= new WeakMap()).set(stage, '2d')
+      this._presentation.register(stage, index)
+
       // A synchronized context guarantees drawImage has entered the canvas
       // presentation pipeline before this hidden stage is compositor-scheduled.
       // desynchronized:true can expose a newly appended but not-yet-painted layer.
       const context = stage.getContext('2d', this._canvas2dSettings())
       if (!context) {
         this._presentation.remove(stage)
-        stage = document.createElement('canvas')
-        stage.width = frame.width
-        stage.height = frame.height
-        this._syncStagedCanvasLayout(stage)
-        stage.style.opacity = '0'
-        frame.stage = stage
-        this._presentation.register(stage, index)
-        const fallbackContext = stage.getContext('2d', this._canvas2dSettings())
-        if (!fallbackContext) {
-          this._presentation.remove(stage)
-          frame.stage = undefined
-          return
-        }
-        fallbackContext.drawImage(frame.bitmap, 0, 0)
-      } else {
-        context.drawImage(frame.bitmap, 0, 0)
+        frame.stage = undefined
+        frame.bitmap.close()
+        frame.bitmap = undefined
+        return
       }
+      context.filter = needsColorMatrix ? this._currentCanvasFilter() : 'none'
+      context.clearRect(0, 0, frame.width, frame.height)
+      context.drawImage(frame.bitmap, 0, 0)
       frame.ready = true
       frame.gpuStage = false
       if (!stage.isConnected) this._canvasParent.appendChild(stage)
@@ -2323,9 +2563,24 @@ export default class AkariSub extends EventTarget {
 
     if (!bitmap) return
 
+    if (
+      this._canvasParent &&
+      !this._hasActiveColorMatrix() &&
+      !(this._gpuRenderer instanceof WebGPURenderer && this._shouldUseHdr()) &&
+      this._supportsBitmapRenderer()
+    ) {
+      this._stagePreparedFrame(frame.index ?? -1, frame, false)
+      if (frame.stage) {
+        this._presentation.present(frame, expectedDisplayTime)
+        return
+      }
+      if (!frame.bitmap) return
+    }
+
+    let retainedBitmap = false
     try {
       if (this._gpuRenderer) {
-        const snapshot = this._snapshotRenderImages([{ image: bitmap, x: 0, y: 0, w: width, h: height }], width, height)
+        const sequence = this._gpuSnapshotPool ? this._gpuRecovery.sequence() : 0
         let painted: boolean | void = false
         try {
           painted = this._gpuRenderer.renderBitmaps([{ image: bitmap, x: 0, y: 0 }], width, height)
@@ -2333,13 +2588,20 @@ export default class AkariSub extends EventTarget {
           console.warn('[AkariSub] GPU prepared-frame presentation failed; using Canvas2D fallback.', error)
         }
         if (painted === false) {
-          this._discardGPUSnapshot(snapshot)
           frame.bitmap = bitmap
           frame.replaceAll = true
           this._stagePreparedFrame(-1, frame, false)
           if (frame.stage) this._presentation.commit(frame)
+          retainedBitmap = !frame.bitmap
           return
         }
+        const snapshot = this._snapshotRenderImages(
+          [{ image: bitmap, x: 0, y: 0, w: width, h: height }],
+          width,
+          height,
+          { sequence, ownsBitmaps: true }
+        )
+        retainedBitmap = !!(snapshot && 'images' in snapshot && snapshot.ownsBitmaps)
         const completion = this._activateBaseCanvasAfterGPUWork(this._renderEpoch, frame.index) ?? true
         void this._gpuRecovery.retainAfter(completion, snapshot)
         return
@@ -2358,7 +2620,7 @@ export default class AkariSub extends EventTarget {
         [bitmap]
       )
     } finally {
-      if (this._ctx || this._gpuRenderer) bitmap.close()
+      if (!retainedBitmap && (this._ctx || this._gpuRenderer)) bitmap.close()
     }
   }
 
@@ -2479,8 +2741,51 @@ export default class AkariSub extends EventTarget {
   /** @internal */
   private _closeRenderImages(images: RenderImage[]): void {
     for (const image of images) {
-      if (image.image instanceof ImageBitmap) {
+      if (typeof ImageBitmap !== 'undefined' && image.image instanceof ImageBitmap) {
         image.image.close()
+      }
+    }
+  }
+
+  /** @internal */
+  private _recycleRenderBuffers(images: RenderImage[]): void {
+    if (this._destroyed || !this._workerReady || !this._worker || images.length === 0) return
+
+    let first: ArrayBuffer | null = null
+    let extra: Set<ArrayBuffer> | null = null
+
+    for (let i = 0; i < images.length; i++) {
+      const img = images[i].image
+      const buf =
+        img instanceof ArrayBuffer
+          ? img
+          : img instanceof Uint8ClampedArray || img instanceof Uint8Array
+            ? img.buffer
+            : null
+      if (!(buf instanceof ArrayBuffer) || buf.byteLength === 0) continue
+      if (first === null) {
+        first = buf
+      } else if (buf !== first) {
+        if (!extra) {
+          extra = new Set<ArrayBuffer>()
+          extra.add(first)
+        }
+        extra.add(buf)
+      }
+    }
+
+    if (extra) {
+      const buffers = [...extra]
+      try {
+        this._worker.postMessage({ target: 'recycleBuffer', buffers }, buffers)
+      } catch {
+        // Buffer may already be detached or worker terminated.
+      }
+    } else if (first) {
+      try {
+        this._worker.postMessage({ target: 'recycleBuffer', buffer: first }, [first])
+      } catch {
+        // Buffer may already be detached or worker terminated.
       }
     }
   }
@@ -2877,6 +3182,7 @@ export default class AkariSub extends EventTarget {
     images: RenderImage[]
     asyncRender: boolean
     preblended?: boolean
+    recyclableBuffer?: boolean
     times: RenderTimes
     width: number
     height: number
@@ -2892,6 +3198,7 @@ export default class AkariSub extends EventTarget {
         isStalePresentation(data.presentationId, this._latestPresentationId)
       ) {
         this._closeRenderImages(data.images)
+        if (data.recyclableBuffer) this._recycleRenderBuffers(data.images)
         return
       }
 
@@ -2922,7 +3229,11 @@ export default class AkariSub extends EventTarget {
       }
 
       this._ensureMainThreadCanvas2d()
-      if (!this._ctx) return
+      if (!this._ctx) {
+        this._closeRenderImages(data.images)
+        if (data.recyclableBuffer) this._recycleRenderBuffers(data.images)
+        return
+      }
 
       const ctx = this._ctx
       const images = data.images
@@ -2944,38 +3255,42 @@ export default class AkariSub extends EventTarget {
         const bufferCtx = this._bufferCtx
         const canWritePreblendedDirectly = data.preblended === true && ctx.filter === 'none'
 
-        for (let i = 0; i < imageCount; i++) {
-          const image = images[i]
-          if (image.image) {
-            const imgW = image.w
-            const imgH = image.h
+        try {
+          for (let i = 0; i < imageCount; i++) {
+            const image = images[i]
+            if (image.image) {
+              const imgW = image.w
+              const imgH = image.h
 
-            const rawImage = image.image
-            const rawData =
-              rawImage instanceof Uint8ClampedArray
-                ? rawImage
-                : rawImage instanceof Uint8Array
-                  ? new Uint8ClampedArray(rawImage.buffer, rawImage.byteOffset, rawImage.byteLength)
-                  : new Uint8ClampedArray(rawImage as ArrayBuffer)
-            const fixedData = fixAlpha(rawData, hasAlphaBug)
-            const imageData = createSubtitleImageData(fixedData as Uint8ClampedArray, imgW, imgH)
+              const rawImage = image.image
+              const rawData =
+                rawImage instanceof Uint8ClampedArray
+                  ? rawImage
+                  : rawImage instanceof Uint8Array
+                    ? new Uint8ClampedArray(rawImage.buffer, rawImage.byteOffset, rawImage.byteLength)
+                    : new Uint8ClampedArray(rawImage as ArrayBuffer)
+              const fixedData = fixAlpha(rawData, hasAlphaBug)
+              const imageData = createSubtitleImageData(fixedData as Uint8ClampedArray, imgW, imgH)
 
-            if (canWritePreblendedDirectly) {
-              // renderBlendCollect guarantees these rectangles are already
-              // source-over flattened and mutually disjoint. The render target
-              // is cleared above, so a direct write preserves the same frame
-              // while avoiding one upload and draw per plane.
-              ctx.putImageData(imageData, image.x, image.y)
-              continue
+              if (canWritePreblendedDirectly) {
+                // renderBlendCollect guarantees these rectangles are already
+                // source-over flattened and mutually disjoint. The render target
+                // is cleared above, so a direct write preserves the same frame
+                // while avoiding one upload and draw per plane.
+                ctx.putImageData(imageData, image.x, image.y)
+                continue
+              }
+
+              if (bufferCanvas.width !== imgW || bufferCanvas.height !== imgH) {
+                bufferCanvas.width = imgW
+                bufferCanvas.height = imgH
+              }
+              bufferCtx.putImageData(imageData, 0, 0)
+              ctx.drawImage(bufferCanvas, image.x, image.y)
             }
-
-            if (bufferCanvas.width !== imgW || bufferCanvas.height !== imgH) {
-              bufferCanvas.width = imgW
-              bufferCanvas.height = imgH
-            }
-            bufferCtx.putImageData(imageData, 0, 0)
-            ctx.drawImage(bufferCanvas, image.x, image.y)
           }
+        } finally {
+          if (data.recyclableBuffer) this._recycleRenderBuffers(images)
         }
       }
 
@@ -3016,6 +3331,7 @@ export default class AkariSub extends EventTarget {
   private _renderGPU(data: {
     images: RenderImage[]
     asyncRender: boolean
+    recyclableBuffer?: boolean
     times: RenderTimes
     presentationId?: number
     renderEpoch?: number
@@ -3023,7 +3339,7 @@ export default class AkariSub extends EventTarget {
     const renderer = this._gpuRenderer
     if (!renderer) return false
     const presentedIndex = this._currentExactFrameIndex()
-    const snapshot = this._snapshotRenderImages(data.images, this._canvasctrl.width, this._canvasctrl.height)
+    const sequence = this._gpuSnapshotPool ? this._gpuRecovery.sequence() : 0
 
     if (data.images.length === 0) {
       let painted: boolean | void = false
@@ -3033,14 +3349,17 @@ export default class AkariSub extends EventTarget {
         console.warn('[AkariSub] GPU clear failed; preserving the last subtitle frame.', error)
       }
       if (painted !== false) {
+        const snapshot = this._snapshotRenderImages(data.images, this._canvasctrl.width, this._canvasctrl.height, {
+          sequence
+        })
         const completion = this._activateBaseCanvasAfterGPUWork(data.renderEpoch, presentedIndex) ?? true
         return this._gpuRecovery.retainAfter(completion, snapshot)
       }
-      this._discardGPUSnapshot(snapshot)
       return false
     }
 
     let painted: boolean | void
+    let snapshot: GPUFrameSnapshot | null = null
     if (data.asyncRender) {
       const bitmapImages = this._gpuBitmapImages
       let bitmapCount = 0
@@ -3063,12 +3382,16 @@ export default class AkariSub extends EventTarget {
       } catch (error) {
         painted = false
         console.warn('[AkariSub] GPU bitmap render failed; preserving the last subtitle frame.', error)
-      } finally {
-        for (const img of data.images) {
-          if (img.image instanceof ImageBitmap) {
-            img.image.close()
-          }
-        }
+      }
+
+      if (painted !== false && this._gpuSnapshotPool) {
+        snapshot = this._snapshotRenderImages(data.images, this._canvasctrl.width, this._canvasctrl.height, {
+          sequence,
+          ownsBitmaps: true
+        })
+      }
+      if (!snapshot || !('images' in snapshot) || !snapshot.ownsBitmaps) {
+        this._closeRenderImages(data.images)
       }
     } else {
       try {
@@ -3076,6 +3399,16 @@ export default class AkariSub extends EventTarget {
       } catch (error) {
         painted = false
         console.warn('[AkariSub] GPU render failed; preserving the last subtitle frame.', error)
+      }
+
+      if (painted !== false && this._gpuSnapshotPool) {
+        snapshot = this._snapshotRenderImages(data.images, this._canvasctrl.width, this._canvasctrl.height, {
+          sequence,
+          recyclableBuffer: data.recyclableBuffer === true
+        })
+      }
+      if (data.recyclableBuffer && (!snapshot || !('images' in snapshot) || !snapshot.recyclableBuffer)) {
+        this._recycleRenderBuffers(data.images)
       }
     }
 
@@ -3485,6 +3818,7 @@ export default class AkariSub extends EventTarget {
     this._recoveryCtx = null
     this._clearPreparedFrames(false)
     this._presentation.destroy()
+    this._clearStagePools()
 
     if (this._video && this._canvasParent) {
       this._video.parentNode?.removeChild(this._canvasParent)

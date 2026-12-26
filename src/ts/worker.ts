@@ -63,6 +63,7 @@ import { diffActiveCues, isCueActiveAt, resolveCueTracking, toLibassTimestampMs 
 import { collectNeededScripts, matchFontSubsets, normalizeFontFamilySource } from './font-subsets'
 import { parseStreamingTrackOptions } from './streaming'
 import { bitmapFailureAction, collectSettledBitmaps } from './bitmap-settlements'
+import { ScratchBuffer, TransferBufferPool } from './buffer-pool'
 
 interface WorkerMetrics {
   framesRendered: number
@@ -213,8 +214,12 @@ let bufferCanvas: OffscreenCanvas | null = null
 let bufferCtx: OffscreenCanvasRenderingContext2D | null = null
 let preparedCanvas: OffscreenCanvas | null = null
 let preparedCtx: OffscreenCanvasRenderingContext2D | null = null
+let preparedCanvasClean = false
 let preparedBufferCanvas: OffscreenCanvas | null = null
 let preparedBufferCtx: OffscreenCanvasRenderingContext2D | null = null
+const transferBufferPool = new TransferBufferPool()
+const preparedScratch = new ScratchBuffer()
+const sabScratch = new ScratchBuffer()
 let akariSubHandle = 0
 let subtitleColorSpace: SubtitleColorSpace = null
 let canvasColorSpace: CanvasColorSpace = 'srgb'
@@ -241,6 +246,7 @@ const workerCanvas2dSettings = (): CanvasRenderingContext2DSettings =>
 const resetSoftwareCanvasContexts = (): void => {
   preparedCanvas = null
   preparedCtx = null
+  preparedCanvasClean = false
   preparedBufferCanvas = null
   preparedBufferCtx = null
   rawAssGpuRenderer?.setCanvasColorSpace(canvasColorSpace, hdrCanvas)
@@ -2165,6 +2171,9 @@ self.getColorSpace = (): void => {
 self.freeTrack = (): void => {
   stopWarmup()
   trackLifecycle.invalidate()
+  transferBufferPool.clear()
+  preparedScratch.clear()
+  sabScratch.clear()
   firstTrackEventStartTime = null
   protectedTrackContent = false
   const api = requireApi()
@@ -2729,6 +2738,18 @@ const render = (
       const promises = frameBitmapPromises
       promises.length = written
       const bitmapOptionsEnabled = asyncRenderOptions
+      const isSharedMemory =
+        typeof SharedArrayBuffer !== 'undefined' && self.wasmMemory.buffer instanceof SharedArrayBuffer
+      let frameSabScratch: Uint8ClampedArray<ArrayBuffer> | null = null
+      let sabOffset = 0
+      if (isSharedMemory && !hasBitmapBug) {
+        let totalBytes = 0
+        for (let i = 0; i < written; ++i) {
+          const metaOffset = i * RRC_IMG_STRIDE
+          totalBytes += meta[metaOffset + 2] * meta[metaOffset + 3] * 4
+        }
+        frameSabScratch = sabScratch.acquire(totalBytes)
+      }
 
       for (let i = 0; i < written; ++i) {
         const metaOffset = i * RRC_IMG_STRIDE
@@ -2742,13 +2763,17 @@ const render = (
         const pointer = meta[metaOffset + 4]
         const byteLength = item.w * item.h * 4
         let rawData = new Uint8ClampedArray(self.wasmMemory.buffer, pointer, byteLength)
+        let scratchSlice: Uint8ClampedArray<ArrayBuffer> | undefined
         if (hasBitmapBug) {
           // Browsers with the partial-bitmap bug mis-render ImageData backed
           // by a view into a larger buffer; give them a standalone copy.
           rawData = rawData.slice()
+        } else if (frameSabScratch) {
+          scratchSlice = frameSabScratch.subarray(sabOffset, sabOffset + byteLength)
+          sabOffset += byteLength
         }
 
-        const imageData = createSubtitleImageData(rawData, item.w, item.h)
+        const imageData = createSubtitleImageData(rawData, item.w, item.h, scratchSlice)
 
         promises[i] = bitmapOptionsEnabled
           ? createImageBitmap(imageData, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' })
@@ -2795,17 +2820,28 @@ const render = (
       // transferable buffer instead of allocating/transferring one per image.
       let copyTarget: Uint8ClampedArray<ArrayBuffer> | null = null
       let copyOffset = 0
+      let recyclableBuffer = false
       // Both main-thread presentation and prepared snapshots need standalone
       // storage. In particular, Chromium cannot reliably snapshot a canvas
       // after ImageData uploads backed by the reusable WASM memory buffer.
-      if (!offCanvasCtx || prepareId != null) {
+      if (prepareId != null) {
         let totalBytes = 0
         for (let i = 0; i < written; ++i) {
           const metaOffset = i * RRC_IMG_STRIDE
           totalBytes += meta[metaOffset + 2] * meta[metaOffset + 3] * 4
         }
-        copyTarget = new Uint8ClampedArray(totalBytes)
-        buffers.push(copyTarget.buffer)
+        copyTarget = preparedScratch.acquire(totalBytes)
+      } else if (!offCanvasCtx) {
+        let totalBytes = 0
+        for (let i = 0; i < written; ++i) {
+          const metaOffset = i * RRC_IMG_STRIDE
+          totalBytes += meta[metaOffset + 2] * meta[metaOffset + 3] * 4
+        }
+        copyTarget = transferBufferPool.acquire(totalBytes)
+        if (totalBytes > 0) {
+          buffers.push(copyTarget.buffer)
+          recyclableBuffer = true
+        }
       }
 
       for (let i = 0; i < written; ++i) {
@@ -2827,7 +2863,7 @@ const render = (
         }
         images[i] = item
       }
-      paintImages({ images, buffers, times, requestId, renderEpoch, prepareId, time, presentationId })
+      paintImages({ images, buffers, times, requestId, renderEpoch, prepareId, time, presentationId, recyclableBuffer })
     }
   } else {
     // Not drawn, but the pack result is current: upload it with the next draw.
@@ -2987,11 +3023,15 @@ const paintRawAssAtlas = ({
 const ensurePreparedCanvas = (): OffscreenCanvasRenderingContext2D => {
   const width = self.width
   const height = self.height
-  if (!preparedCanvas) preparedCanvas = new OffscreenCanvas(width, height)
+  if (!preparedCanvas) {
+    preparedCanvas = new OffscreenCanvas(width, height)
+    preparedCanvasClean = true
+  }
   if (preparedCanvas.width !== width || preparedCanvas.height !== height) {
     preparedCanvas.width = width
     preparedCanvas.height = height
     preparedCtx = null
+    preparedCanvasClean = true
   }
   preparedCtx ??= preparedCanvas.getContext('2d', workerCanvas2dSettings())
   if (!preparedCtx) throw new Error('Prepared-frame canvas is unavailable')
@@ -3011,6 +3051,9 @@ const postPreparedSnapshot = async (
   try {
     const context = ensurePreparedCanvas()
     const bitmap = context.canvas.transferToImageBitmap()
+    // transferToImageBitmap() resets the OffscreenCanvas backing store to
+    // transparent black per the HTML spec, so the next paint can skip clearRect.
+    preparedCanvasClean = true
     postMessage(
       { target: 'preparedFrame', prepareId, renderEpoch, time, width: self.width, height: self.height, bitmap },
       [bitmap]
@@ -3042,9 +3085,13 @@ const paintPreparedImages = (
   try {
     preparedCtx = ensurePreparedCanvas()
 
-    preparedCtx.clearRect(0, 0, width, height)
+    if (!preparedCanvasClean) {
+      preparedCtx.clearRect(0, 0, width, height)
+      preparedCanvasClean = true
+    }
     for (const image of images) {
       if (!image.image) continue
+      preparedCanvasClean = false
 
       if (image.image instanceof ImageBitmap) {
         preparedCtx.drawImage(image.image, image.x, image.y)
@@ -3057,12 +3104,16 @@ const paintPreparedImages = (
         image.image instanceof Uint8ClampedArray
           ? image.image
           : self.HEAPU8C.subarray(image.image as number, (image.image as number) + byteLength)
+      const scratch =
+        typeof SharedArrayBuffer !== 'undefined' && pixels.buffer instanceof SharedArrayBuffer
+          ? sabScratch.acquire(byteLength)
+          : undefined
 
       if (blendMode === 'wasm') {
         // renderBlendCollect returns fully composited, mutually disjoint
         // rectangles. Writing them directly is output-equivalent and avoids a
         // second canvas upload plus draw for every prepared plane.
-        preparedCtx.putImageData(createSubtitleImageData(pixels, image.w, image.h), image.x, image.y)
+        preparedCtx.putImageData(createSubtitleImageData(pixels, image.w, image.h, scratch), image.x, image.y)
         continue
       }
 
@@ -3075,12 +3126,13 @@ const paintPreparedImages = (
       preparedBufferCtx ??= preparedBufferCanvas.getContext('2d', workerCanvas2dSettings())
       if (!preparedBufferCtx) throw new Error('Prepared-frame buffer canvas is unavailable')
 
-      preparedBufferCtx.putImageData(createSubtitleImageData(pixels, image.w, image.h), 0, 0)
+      preparedBufferCtx.putImageData(createSubtitleImageData(pixels, image.w, image.h, scratch), 0, 0)
       preparedCtx.drawImage(preparedBufferCanvas, image.x, image.y)
     }
 
     void postPreparedSnapshot(prepareId, renderEpoch, time).finally(() => completeRenderCycle())
   } catch (error) {
+    preparedCanvasClean = false
     for (const image of images) {
       if (image.image instanceof ImageBitmap) image.image.close()
     }
@@ -3098,7 +3150,8 @@ const paintImages = ({
   renderEpoch,
   prepareId,
   time,
-  presentationId
+  presentationId,
+  recyclableBuffer
 }: {
   times: RenderTimes
   images: RenderResultItem[]
@@ -3108,6 +3161,7 @@ const paintImages = ({
   prepareId?: number
   time?: number
   presentationId?: number
+  recyclableBuffer?: boolean
 }): void => {
   metrics.pendingRenders--
 
@@ -3119,6 +3173,11 @@ const paintImages = ({
   if (isStalePresentation(presentationId, latestPresentationId)) {
     for (const image of images) {
       if (image.image instanceof ImageBitmap) image.image.close()
+    }
+    if (recyclableBuffer) {
+      for (const buffer of buffers) {
+        if (buffer instanceof ArrayBuffer) transferBufferPool.release(buffer)
+      }
     }
     postMessage({ target: 'unbusy', requestId, renderEpoch, presentationId, painted: false })
     completeRenderCycle()
@@ -3133,6 +3192,7 @@ const paintImages = ({
     target: 'render',
     asyncRender,
     preblended: blendMode === 'wasm',
+    recyclableBuffer: recyclableBuffer === true && !offscreenRender,
     images,
     times,
     width,
@@ -3165,6 +3225,7 @@ const paintImages = ({
         }
       }
     } else {
+      const isSharedHeap = typeof SharedArrayBuffer !== 'undefined' && self.HEAPU8C.buffer instanceof SharedArrayBuffer
       for (let i = 0; i < imageCount; i++) {
         const img = images[i]
         if (img.image) {
@@ -3174,11 +3235,12 @@ const paintImages = ({
           const pointer = img.image as number
           const byteLength = imgW * imgH * 4
           const rawData = self.HEAPU8C.subarray(pointer, pointer + byteLength)
+          const scratch = isSharedHeap ? sabScratch.acquire(byteLength) : undefined
 
           if (blendMode === 'wasm') {
             // WASM blend planes are flattened and disjoint, so direct writes
             // preserve their pixels without an intermediate upload/draw.
-            offCanvasCtx!.putImageData(createSubtitleImageData(rawData, imgW, imgH), img.x, img.y)
+            offCanvasCtx!.putImageData(createSubtitleImageData(rawData, imgW, imgH, scratch), img.x, img.y)
             continue
           }
 
@@ -3187,7 +3249,7 @@ const paintImages = ({
             bufferCanvas!.height = imgH
           }
 
-          bufferCtx!.putImageData(createSubtitleImageData(rawData, imgW, imgH), 0, 0)
+          bufferCtx!.putImageData(createSubtitleImageData(rawData, imgW, imgH, scratch), 0, 0)
           offCanvasCtx!.drawImage(bufferCanvas!, img.x, img.y)
         }
       }
@@ -3901,6 +3963,15 @@ self.frameTimelineMode = ({ enabled }: { enabled: boolean }): void => {
   if (enabled) stopWarmup()
 }
 
+self.recycleBuffer = ({ buffer, buffers }: { buffer?: ArrayBuffer; buffers?: ArrayBuffer[] }): void => {
+  if (buffer) transferBufferPool.release(buffer)
+  if (buffers) {
+    for (let i = 0; i < buffers.length; i++) {
+      transferBufferPool.release(buffers[i])
+    }
+  }
+}
+
 self.canvas = ({
   width,
   height,
@@ -3915,6 +3986,11 @@ self.canvas = ({
   force?: boolean
 }): void => {
   if (width == null) throw new Error('Invalid canvas size specified')
+  if (self.width !== width || self.height !== height) {
+    transferBufferPool.clear()
+    preparedScratch.clear()
+    sabScratch.clear()
+  }
   self.width = width
   self.height = height
   if (akariSubHandle) requireApi().resizeCanvas(akariSubHandle, width, height, videoWidth, videoHeight)
@@ -4088,8 +4164,12 @@ self.destroy = (): void => {
   firstTrackEventStartTime = null
 
   releaseRawAssGpuRenderer()
+  transferBufferPool.clear()
+  preparedScratch.clear()
+  sabScratch.clear()
   preparedCanvas = null
   preparedCtx = null
+  preparedCanvasClean = false
   preparedBufferCanvas = null
   preparedBufferCtx = null
 
@@ -4362,6 +4442,7 @@ const RENDER_SAFE_TARGETS = new Set([
   'presentation',
   'presentFrame',
   'frameTimelineMode',
+  'recycleBuffer',
   'video',
   'getEvents',
   'getStyles',

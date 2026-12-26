@@ -459,8 +459,8 @@ export class WebGPURenderer {
   renderBitmapToCanvas(canvas: HTMLCanvasElement, bitmap: ImageBitmap, width: number, height: number): boolean {
     if (!this.device || !this.pipeline || width <= 0 || height <= 0) return false
 
-    canvas.width = width
-    canvas.height = height
+    if (canvas.width !== width) canvas.width = width
+    if (canvas.height !== height) canvas.height = height
     let context: GPUCanvasContext | null | undefined = this.stageContexts.get(canvas)
     if (!context) {
       context = canvas.getContext('webgpu')

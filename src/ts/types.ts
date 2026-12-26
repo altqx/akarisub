@@ -660,6 +660,7 @@ export type WorkerInboundMessage =
   | { target: 'presentation'; presentationId: number; time?: number }
   | { target: 'presentFrame'; bitmap: ImageBitmap; presentationId: number }
   | { target: 'frameTimelineMode'; enabled: boolean }
+  | { target: 'recycleBuffer'; buffer?: ArrayBuffer; buffers?: ArrayBuffer[] }
   | { target: 'destroy' }
   | { target: 'addFont'; font: string | Uint8Array }
   | { target: 'defaultFont'; font: string }
