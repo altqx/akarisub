@@ -2,7 +2,8 @@
 
 import { TrackLifecycle } from './track-lifecycle'
 import { decryptEncryptedContent } from './encrypted-payload'
-import { textureArrayLayerCap } from './gpu-budget'
+import { MAX_GPU_TEXTURE_ARRAY_BYTES, textureArrayLayerCap } from './gpu-budget'
+import { Canvas2DDirtyRectTracker } from './canvas2d-dirty-rects'
 import {
   RAW_ASS_ATLAS_HEADER_INTS,
   RAW_ASS_ATLAS_INSTANCE_BYTES,
@@ -232,6 +233,9 @@ let preparedCanvas: OffscreenCanvas | null = null
 let preparedCtx: OffscreenCanvasRenderingContext2D | null = null
 let preparedBufferCanvas: OffscreenCanvas | null = null
 let preparedBufferCtx: OffscreenCanvasRenderingContext2D | null = null
+let preparedPixelScratch: Uint8ClampedArray<ArrayBuffer> | null = null
+const offCanvasDirtyRects = new Canvas2DDirtyRectTracker()
+const preparedDirtyRects = new Canvas2DDirtyRectTracker()
 let akariSubHandle = 0
 let subtitleColorSpace: SubtitleColorSpace = null
 let videoColorSpace: WebYCbCrColorSpace | null = null
@@ -251,11 +255,12 @@ let fullTrackWarmupGeneration = 0
 const TEXT_ENCODER = new TextEncoder()
 const TEXT_DECODER = new TextDecoder()
 
-const workerCanvas2dSettings = (): CanvasRenderingContext2DSettings =>
+const workerCanvas2dSettings = (willReadFrequently: boolean = false): CanvasRenderingContext2DSettings =>
   canvas2dContextSettings({
     colorSpace: canvasColorSpace,
     hdr: hdrCanvas,
-    alpha: true
+    alpha: true,
+    willReadFrequently
   })
 
 const resetSoftwareCanvasContexts = (): void => {
@@ -263,12 +268,14 @@ const resetSoftwareCanvasContexts = (): void => {
   preparedCtx = null
   preparedBufferCanvas = null
   preparedBufferCtx = null
+  preparedDirtyRects.invalidate()
+  offCanvasDirtyRects.invalidate()
   rawAssGpuRenderer?.setCanvasColorSpace(canvasColorSpace, hdrCanvas)
   if (bufferCanvas) {
     const width = Math.max(1, bufferCanvas.width || self.width || 1)
     const height = Math.max(1, bufferCanvas.height || self.height || 1)
     bufferCanvas = new OffscreenCanvas(width, height)
-    bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings())
+    bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings(true))
   }
   if (offscreenRender === 'hybrid' && offCanvas) {
     offCanvas = new OffscreenCanvas(Math.max(1, offCanvas.width || self.width || 1), Math.max(1, offCanvas.height || self.height || 1))
@@ -641,6 +648,10 @@ class RawASSImageWebGL2Renderer {
   private _atlasTexWidth = 0
   private _atlasTexHeight = 0
   private _atlasTexLayers = 0
+  private _altAtlasTexture: WebGLTexture | null = null
+  private _altAtlasTexWidth = 0
+  private _altAtlasTexHeight = 0
+  private _altAtlasTexLayers = 0
   private _atlasInstanceCapacity = 0
   // The GPU copy no longer matches the last pack libass reported (texture
   // reallocated, context restored, or a pack result that was not uploaded).
@@ -760,6 +771,10 @@ class RawASSImageWebGL2Renderer {
     this._atlasTexWidth = 0
     this._atlasTexHeight = 0
     this._atlasTexLayers = 0
+    this._altAtlasTexture = null
+    this._altAtlasTexWidth = 0
+    this._altAtlasTexHeight = 0
+    this._altAtlasTexLayers = 0
     this._atlasInstanceCapacity = 0
     this._markAtlasDirty()
     try {
@@ -835,17 +850,68 @@ class RawASSImageWebGL2Renderer {
   /** Grow-only R8 array texture holding at least width x height x layers. */
   private _ensureAtlasTexture(width: number, height: number, layers: number): void {
     const gl = this._gl!
+    if (
+      this._atlasTexture &&
+      width <= this._atlasTexWidth &&
+      height <= this._atlasTexHeight &&
+      layers <= this._atlasTexLayers
+    ) {
+      return
+    }
+    if (
+      this._altAtlasTexture &&
+      width <= this._altAtlasTexWidth &&
+      height <= this._altAtlasTexHeight &&
+      layers <= this._altAtlasTexLayers
+    ) {
+      const prevTex = this._atlasTexture
+      const prevW = this._atlasTexWidth
+      const prevH = this._atlasTexHeight
+      const prevL = this._atlasTexLayers
+      this._atlasTexture = this._altAtlasTexture
+      this._atlasTexWidth = this._altAtlasTexWidth
+      this._atlasTexHeight = this._altAtlasTexHeight
+      this._atlasTexLayers = this._altAtlasTexLayers
+      this._altAtlasTexture = prevTex
+      this._altAtlasTexWidth = prevW
+      this._altAtlasTexHeight = prevH
+      this._altAtlasTexLayers = prevL
+      this._atlasPixelsDirty = true
+      return
+    }
+    const current = this._atlasTexture
+      ? { width: this._atlasTexWidth, height: this._atlasTexHeight, layers: this._atlasTexLayers }
+      : null
     const next = growAtlasTexture(
-      this._atlasTexture
-        ? { width: this._atlasTexWidth, height: this._atlasTexHeight, layers: this._atlasTexLayers }
-        : null,
+      current,
       { width, height, layers },
       atlasLayerLimit(this._maxArrayLayers),
       this._maxTextureSize || Number.POSITIVE_INFINITY
     )
     if (!next) return
     const { width: w, height: h, layers: l } = next
-    if (this._atlasTexture) gl.deleteTexture(this._atlasTexture)
+    const nextBytes = w * h * l
+    const currentBytes = current ? current.width * current.height * current.layers : 0
+    const shrunk = current !== null && (w < current.width || h < current.height || l < current.layers)
+    if (shrunk && this._atlasTexture && currentBytes + nextBytes <= MAX_GPU_TEXTURE_ARRAY_BYTES) {
+      if (this._altAtlasTexture) gl.deleteTexture(this._altAtlasTexture)
+      this._altAtlasTexture = this._atlasTexture
+      this._altAtlasTexWidth = this._atlasTexWidth
+      this._altAtlasTexHeight = this._atlasTexHeight
+      this._altAtlasTexLayers = this._atlasTexLayers
+    } else {
+      if (this._atlasTexture) gl.deleteTexture(this._atlasTexture)
+      if (this._altAtlasTexture) {
+        const altBytes = this._altAtlasTexWidth * this._altAtlasTexHeight * this._altAtlasTexLayers
+        if (altBytes + nextBytes > MAX_GPU_TEXTURE_ARRAY_BYTES) {
+          gl.deleteTexture(this._altAtlasTexture)
+          this._altAtlasTexture = null
+          this._altAtlasTexWidth = 0
+          this._altAtlasTexHeight = 0
+          this._altAtlasTexLayers = 0
+        }
+      }
+    }
     this._atlasTexture = gl.createTexture()
     if (!this._atlasTexture) throw new Error('Failed to create WebGL2 atlas texture')
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._atlasTexture)
@@ -1159,6 +1225,7 @@ class RawASSImageWebGL2Renderer {
       gl.deleteVertexArray(this._atlasVao)
       gl.deleteBuffer(this._atlasInstanceBuffer)
       gl.deleteTexture(this._atlasTexture)
+      gl.deleteTexture(this._altAtlasTexture)
     }
     if (this._canvas && this._onContextLost && this._onContextRestored) {
       this._canvas.removeEventListener('webglcontextlost', this._onContextLost)
@@ -1178,6 +1245,10 @@ class RawASSImageWebGL2Renderer {
     this._atlasVao = null
     this._atlasInstanceBuffer = null
     this._atlasTexture = null
+    this._altAtlasTexture = null
+    this._altAtlasTexWidth = 0
+    this._altAtlasTexHeight = 0
+    this._altAtlasTexLayers = 0
   }
 }
 
@@ -2904,7 +2975,20 @@ const render = (
       // Both main-thread presentation and prepared snapshots need standalone
       // storage. In particular, Chromium cannot reliably snapshot a canvas
       // after ImageData uploads backed by the reusable WASM memory buffer.
-      if (!offCanvasCtx || prepareId != null) {
+      if (prepareId != null) {
+        let totalBytes = 0
+        for (let i = 0; i < written; ++i) {
+          const metaOffset = i * RRC_IMG_STRIDE
+          totalBytes += meta[metaOffset + 2] * meta[metaOffset + 3] * 4
+        }
+        // Reuse a worker-side scratch buffer for prepared frames (which paint
+        // synchronously inside the worker and transfer an ImageBitmap, never
+        // transferring `buffers`) to avoid 8-33 MiB per-frame allocations.
+        if (!preparedPixelScratch || preparedPixelScratch.byteLength < totalBytes) {
+          preparedPixelScratch = new Uint8ClampedArray(totalBytes)
+        }
+        copyTarget = preparedPixelScratch
+      } else if (!offCanvasCtx) {
         let totalBytes = 0
         for (let i = 0; i < written; ++i) {
           const metaOffset = i * RRC_IMG_STRIDE
@@ -3106,11 +3190,15 @@ const paintRawAssAtlas = ({
 const ensurePreparedCanvas = (): OffscreenCanvasRenderingContext2D => {
   const width = self.width
   const height = self.height
-  if (!preparedCanvas) preparedCanvas = new OffscreenCanvas(width, height)
+  if (!preparedCanvas) {
+    preparedCanvas = new OffscreenCanvas(width, height)
+    preparedDirtyRects.invalidate()
+  }
   if (preparedCanvas.width !== width || preparedCanvas.height !== height) {
     preparedCanvas.width = width
     preparedCanvas.height = height
     preparedCtx = null
+    preparedDirtyRects.invalidate()
   }
   preparedCtx ??= preparedCanvas.getContext('2d', workerCanvas2dSettings())
   if (!preparedCtx) throw new Error('Prepared-frame canvas is unavailable')
@@ -3161,7 +3249,11 @@ const paintPreparedImages = (
   try {
     preparedCtx = ensurePreparedCanvas()
 
-    preparedCtx.clearRect(0, 0, width, height)
+    const firstPreparedImage = images.length > 0 ? images[0].image : null
+    const hasPreparedBitmapInputs = typeof ImageBitmap !== 'undefined' && firstPreparedImage instanceof ImageBitmap
+    const useDirtyRects = blendMode === 'wasm' && !hasPreparedBitmapInputs
+    preparedDirtyRects.clear(preparedCtx, width, height, useDirtyRects)
+
     for (const image of images) {
       if (!image.image) continue
 
@@ -3182,16 +3274,20 @@ const paintPreparedImages = (
         // rectangles. Writing them directly is output-equivalent and avoids a
         // second canvas upload plus draw for every prepared plane.
         preparedCtx.putImageData(createSubtitleImageData(pixels, image.w, image.h), image.x, image.y)
+        preparedDirtyRects.record(image.x, image.y, image.w, image.h)
         continue
       }
 
-      if (!preparedBufferCanvas) preparedBufferCanvas = new OffscreenCanvas(image.w, image.h)
-      if (preparedBufferCanvas.width !== image.w || preparedBufferCanvas.height !== image.h) {
-        preparedBufferCanvas.width = image.w
-        preparedBufferCanvas.height = image.h
-        preparedBufferCtx = null
+      if (!preparedBufferCanvas) {
+        preparedBufferCanvas = new OffscreenCanvas(image.w, image.h)
+        preparedBufferCtx = preparedBufferCanvas.getContext('2d', workerCanvas2dSettings(true))
+      } else {
+        if (preparedBufferCanvas.width !== image.w || preparedBufferCanvas.height !== image.h) {
+          preparedBufferCanvas.width = image.w
+          preparedBufferCanvas.height = image.h
+        }
+        preparedBufferCtx ??= preparedBufferCanvas.getContext('2d', workerCanvas2dSettings(true))
       }
-      preparedBufferCtx ??= preparedBufferCanvas.getContext('2d', workerCanvas2dSettings())
       if (!preparedBufferCtx) throw new Error('Prepared-frame buffer canvas is unavailable')
 
       preparedBufferCtx.putImageData(createSubtitleImageData(pixels, image.w, image.h), 0, 0)
@@ -3200,6 +3296,7 @@ const paintPreparedImages = (
 
     void postPreparedSnapshot(prepareId, renderEpoch, time).finally(() => completeRenderCycle())
   } catch (error) {
+    preparedDirtyRects.invalidate()
     for (const image of images) {
       if (image.image instanceof ImageBitmap) image.image.close()
     }
@@ -3269,11 +3366,13 @@ const paintImages = ({
     if (offCanvas!.height !== height || offCanvas!.width !== width) {
       offCanvas!.width = width
       offCanvas!.height = height
+      offCanvasDirtyRects.invalidate()
     }
-    offCanvasCtx!.clearRect(0, 0, width, height)
 
     const firstImage = imageCount > 0 ? images[0].image : null
     const hasImageBitmapInputs = typeof ImageBitmap !== 'undefined' && firstImage instanceof ImageBitmap
+    const useDirtyRects = !hasImageBitmapInputs && !asyncRender && blendMode === 'wasm'
+    offCanvasDirtyRects.clear(offCanvasCtx!, width, height, useDirtyRects)
 
     if (hasImageBitmapInputs) {
       // Batch draw all ImageBitmaps. This is much faster than rebuilding ImageData
@@ -3305,16 +3404,23 @@ const paintImages = ({
             // WASM blend planes are flattened and disjoint, so direct writes
             // preserve their pixels without an intermediate upload/draw.
             offCanvasCtx!.putImageData(createSubtitleImageData(rawData, imgW, imgH), img.x, img.y)
+            offCanvasDirtyRects.record(img.x, img.y, imgW, imgH)
             continue
           }
 
-          if (bufferCanvas!.width !== imgW || bufferCanvas!.height !== imgH) {
-            bufferCanvas!.width = imgW
-            bufferCanvas!.height = imgH
+          if (!bufferCanvas) {
+            bufferCanvas = new OffscreenCanvas(imgW, imgH)
+            bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings(true))
+          } else {
+            if (bufferCanvas.width !== imgW || bufferCanvas.height !== imgH) {
+              bufferCanvas.width = imgW
+              bufferCanvas.height = imgH
+            }
+            bufferCtx ??= bufferCanvas.getContext('2d', workerCanvas2dSettings(true))
           }
 
           bufferCtx!.putImageData(createSubtitleImageData(rawData, imgW, imgH), 0, 0)
-          offCanvasCtx!.drawImage(bufferCanvas!, img.x, img.y)
+          offCanvasCtx!.drawImage(bufferCanvas, img.x, img.y)
         }
       }
     }
@@ -3880,11 +3986,12 @@ const attachWebGL2OrCanvas2d = (canvas: OffscreenCanvas, useRawAssImageGpu: bool
   }
 
   offCanvasCtx = canvas.getContext('2d', workerCanvas2dSettings())
+  offCanvasDirtyRects.invalidate()
   // Plain offscreen rendering draws raw WASM image pointers through a reusable
   // buffer canvas. Create it regardless of asyncRender because the render path
   // deliberately disables per-image ImageBitmap creation for offscreenRender=true.
-  bufferCanvas = new OffscreenCanvas(self.width, self.height)
-  bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings())
+  bufferCanvas = new OffscreenCanvas(1, 1)
+  bufferCtx = bufferCanvas.getContext('2d', workerCanvas2dSettings(true))
   offscreenRender = true
 }
 
@@ -4000,6 +4107,7 @@ self.detachOffscreen = (): void => {
   releaseRawAssGpuRenderer()
   offCanvas = new OffscreenCanvas(self.width, self.height)
   offCanvasCtx = offCanvas.getContext('2d', workerCanvas2dSettings())
+  offCanvasDirtyRects.invalidate()
   offscreenRender = 'hybrid'
 }
 
@@ -4019,6 +4127,7 @@ self.presentFrame = ({
     if (isStalePresentation(presentationId, latestPresentationId)) return
     latestPresentationId = Math.max(latestPresentationId, presentationId)
     if (!offCanvasCtx || !offCanvas) return
+    offCanvasDirtyRects.invalidate()
     offCanvasCtx.clearRect(0, 0, offCanvas.width, offCanvas.height)
     offCanvasCtx.drawImage(bitmap, 0, 0)
     painted = true
@@ -4236,6 +4345,9 @@ self.destroy = (): void => {
   preparedCtx = null
   preparedBufferCanvas = null
   preparedBufferCtx = null
+  preparedPixelScratch = null
+  offCanvasDirtyRects.invalidate()
+  preparedDirtyRects.invalidate()
 
   if (_Module) {
     if (rrcBufPtr) {
