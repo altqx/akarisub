@@ -73,6 +73,7 @@ const __akarisub_expose = () => {
   Module['_akarisub_set_check_readorder'] = _akarisub_set_check_readorder
   Module['_akarisub_resize_canvas'] = _akarisub_resize_canvas
   Module['_akarisub_add_font'] = _akarisub_add_font
+  Module['_akarisub_add_font_file'] = _akarisub_add_font_file
   Module['_akarisub_reload_fonts'] = _akarisub_reload_fonts
   Module['_akarisub_set_default_font'] = _akarisub_set_default_font
   Module['_akarisub_set_fallback_fonts'] = _akarisub_set_fallback_fonts

@@ -6,6 +6,8 @@ export const DEFAULT_MAX_RUNTIME_FONT_BYTES = 256 * 1024 * 1024
 export interface FontAcquisitionDeps {
   fetchFont: (url: string, signal: AbortSignal) => Promise<Uint8Array>
   admitFont: (bytes: Uint8Array, isFallback: boolean) => boolean
+  admitFontBytes?: (bytes: Uint8Array, isFallback: boolean, remainingBudget: number) => number
+  onBatchIdle?: () => void
   maxConcurrent?: number
   maxRuntimeBytes?: number
   onError?: (error: unknown, url: string) => void
@@ -20,7 +22,10 @@ interface InFlightEntry {
 export interface FontAcquisitionController {
   readonly generation: number
   readonly activeFetches: number
+  readonly queuedFetches: number
   readonly runtimeBytes: number
+  readonly remainingBytes: number
+  chargeBytes: (bytes: number) => void
   hasLoadedUrl: (url: string, isFallback?: boolean) => boolean
   markLoadedUrl: (url: string, isAttached: boolean) => void
   fetch: (url: string, isFallback: boolean, settled?: (success: boolean) => void) => void
@@ -116,7 +121,9 @@ export const createFontAcquisition = (deps: FontAcquisitionDeps): FontAcquisitio
         activeReleases.delete(releaseSlot)
         if (generation === currentGeneration) {
           activeCount = Math.max(0, activeCount - 1)
-          queuedFetches.shift()?.()
+          const next = queuedFetches.shift()
+          if (next) next()
+          else if (activeCount === 0) deps.onBatchIdle?.()
         }
       }
       activeReleases.add(releaseSlot)
@@ -130,26 +137,31 @@ export const createFontAcquisition = (deps: FontAcquisitionDeps): FontAcquisitio
           if (activeEntry !== entry) return
           inFlightFontUrls.delete(url)
 
-          if (runtimeFontBytes + fontData.byteLength > maxRuntimeBytes) {
+          const remainingBudget = maxRuntimeBytes - runtimeFontBytes
+          if (remainingBudget <= 0 || fontData.byteLength > remainingBudget) {
             onError(new Error('Font budget exceeded'), url)
             settleWaiters(entry.waiters, false)
             return
           }
 
-          runtimeFontBytes += fontData.byteLength
           let success = false
+          let charged = 0
           try {
-            success = deps.admitFont(fontData, entry.isFallback)
+            if (deps.admitFontBytes) {
+              charged = deps.admitFontBytes(fontData, entry.isFallback, remainingBudget)
+              success = charged > 0
+            } else {
+              charged = fontData.byteLength
+              success = deps.admitFont(fontData, entry.isFallback)
+            }
           } catch (error) {
-            runtimeFontBytes -= fontData.byteLength
             onError(error, url)
             settleWaiters(entry.waiters, false)
             return
           }
 
-          if (!success) {
-            runtimeFontBytes -= fontData.byteLength
-          } else {
+          if (success) {
+            runtimeFontBytes += charged
             const prevAttached = loadedFontUrls.get(url) ?? false
             loadedFontUrls.set(url, prevAttached || !entry.isFallback)
           }
@@ -180,8 +192,17 @@ export const createFontAcquisition = (deps: FontAcquisitionDeps): FontAcquisitio
     get activeFetches() {
       return activeCount
     },
+    get queuedFetches() {
+      return queuedFetches.length
+    },
     get runtimeBytes() {
       return runtimeFontBytes
+    },
+    get remainingBytes() {
+      return Math.max(0, maxRuntimeBytes - runtimeFontBytes)
+    },
+    chargeBytes: (bytes: number) => {
+      if (bytes > 0) runtimeFontBytes += bytes
     },
     hasLoadedUrl: (url: string, isFallback = true) => isAlreadyLoaded(url, isFallback),
     markLoadedUrl: (url: string, isAttached: boolean) => {

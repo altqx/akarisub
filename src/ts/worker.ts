@@ -19,6 +19,7 @@ import {
   assertSubtitleBudget
 } from './subtitle-budget'
 import { createFontReloadScheduler } from './font-reload'
+import { admitAndPersistFontBytes, runPrewarmRender } from './font-admission'
 import {
   DEFAULT_MAX_RUNTIME_FONT_BYTES,
   MAX_CONCURRENT_FONT_FETCHES,
@@ -345,6 +346,14 @@ interface AkariSubApi {
   setCheckReadOrder: (handle: number, check: number) => void
   resizeCanvas: (handle: number, width: number, height: number, videoWidth: number, videoHeight: number) => void
   addFont: (handle: number, namePtr: number, dataPtr: number, dataSize: number) => number
+  addFontFile?: (
+    handle: number,
+    namePtr: number,
+    dirPathPtr: number,
+    dataPtr: number,
+    dataSize: number,
+    maxRetainedBytes: number
+  ) => number
   reloadFonts: (handle: number) => void
   setDefaultFont: (handle: number, fontPtr: number) => void
   setFallbackFonts: (handle: number, fontsPtr: number) => void
@@ -545,11 +554,7 @@ const prewarmRenderer = (time: number, generation: number = trackLifecycle.gener
   const handle = requireHandle()
   ensureRenderCollectBuffer(PREWARM_MAX_IMAGES)
 
-  if (blendMode === 'wasm') {
-    api.renderBlendCollect(handle, time, 0, rrcBufPtr, rrcBufCapacity)
-  } else {
-    api.renderImageCollect(handle, time, 0, rrcBufPtr, rrcBufCapacity)
-  }
+  runPrewarmRender(api, handle, time, blendMode, rrcBufPtr, rrcBufCapacity, RRC_HEADER_INTS)
 
   // Prewarming uses the visible libass renderer and can advance libass'
   // internal changed-frame baseline without painting the result. Force the next
@@ -927,8 +932,17 @@ self.addFont = async ({ font, requestId }: { font: string | Uint8Array; requestI
       postMessage({ target: 'addFont', requestId, success: false, error: 'Font files are limited to 32 MiB' })
       return
     }
-    const success = writeFontToFS(bytes, false)
-    if (success && typeof font === 'string') fontAcquisition.markLoadedUrl(font, true)
+    const remainingBudget = fontAcquisition.remainingBytes
+    if (remainingBudget <= 0 || bytes.byteLength > remainingBudget) {
+      postMessage({ target: 'addFont', requestId, success: false, error: 'Font budget exceeded' })
+      return
+    }
+    const retainedBytes = writeFontToFS(bytes, false, remainingBudget)
+    const success = retainedBytes > 0
+    if (success) {
+      fontAcquisition.chargeBytes(retainedBytes)
+      if (typeof font === 'string') fontAcquisition.markLoadedUrl(font, true)
+    }
     postMessage({
       target: 'addFont',
       requestId,
@@ -946,6 +960,7 @@ self.addFont = async ({ font, requestId }: { font: string | Uint8Array; requestI
 
 const notifyFontsSettled = (): void => {
   if (pendingFontFamilies.size > 0) return
+  fontReload.onBatchIdle()
   const waiters = fontWaiters
   fontWaiters = []
   for (const resolve of waiters) resolve()
@@ -1075,7 +1090,9 @@ self.localFontResult = ({ font, success }: { font: string; success: boolean }): 
 
 const fontAcquisition = createFontAcquisition({
   fetchFont: readBoundedFontUrl,
-  admitFont: (bytes, isFallback) => writeFontToFS(bytes, isFallback),
+  admitFont: (bytes, isFallback) => writeFontToFS(bytes, isFallback) > 0,
+  admitFontBytes: (bytes, isFallback, remainingBudget) => writeFontToFS(bytes, isFallback, remainingBudget),
+  onBatchIdle: () => fontReload.onBatchIdle(),
   maxConcurrent: MAX_CONCURRENT_FONT_FETCHES,
   maxRuntimeBytes: MAX_RUNTIME_FONT_BYTES
 })
@@ -1146,106 +1163,126 @@ const asyncWrite = (
   if (typeof font === 'string') {
     fontAcquisition.fetch(font, isFallback, settled)
   } else {
-    const success = writeFontToFS(font, isFallback)
-    settled?.(success)
+    const remainingBudget = fontAcquisition.remainingBytes
+    const retainedBytes =
+      remainingBudget > 0 && font.byteLength <= remainingBudget ? writeFontToFS(font, isFallback, remainingBudget) : 0
+    if (retainedBytes > 0) fontAcquisition.chargeBytes(retainedBytes)
+    settled?.(retainedBytes > 0)
   }
 }
 
-const fontReload = createFontReloadScheduler(() => {
-  if (akariSubHandle) {
-    requireApi().reloadFonts(akariSubHandle)
-    markNextRenderForced()
+const isFontBatchActive = (): boolean =>
+  fontAcquisition.activeFetches > 0 || fontAcquisition.queuedFetches > 0 || pendingFontFamilies.size > 0
+
+const fontReload = createFontReloadScheduler(
+  () => {
+    if (akariSubHandle) {
+      requireApi().reloadFonts(akariSubHandle)
+      markNextRenderForced()
+    }
+  },
+  {
+    delayMs: 16,
+    batchDelayMs: 250,
+    isBatchActive: isFontBatchActive
   }
-})
+)
 const scheduleReloadFonts = fontReload.schedule
 // Every runtime font write schedules a reload, so flushing only reloads when one is pending.
 const flushFontReload = fontReload.flush
 
-/**
- * Add a font as an embedded font via ass_add_font.
- * Embedded fonts have higher priority than fontconfig fonts in libass.
- */
-const addFontAsEmbedded = (uint8: Uint8Array, name: string): boolean => {
-  if (!_Module || !akariSubHandle) {
-    if (debug) console.warn('[AkariSub] Cannot add embedded font, module or AkariSub not ready:', name)
-    return false
+const allocateFontSlot = (isFallback: boolean): { parentDir: string; subDir: string; fontName: string } => {
+  if (isFallback) {
+    const id = fallbackFontId++
+    return { parentDir: '/fonts/fallback', subDir: `f-${id}`, fontName: `fallback-${id}` }
   }
-  if (uint8.byteLength > MAX_FONT_BYTES) {
-    if (debug) console.warn('[AkariSub] Rejected oversized embedded font:', name)
-    return false
-  }
-
-  try {
-    const api = requireApi()
-    const ptr = _Module._malloc(uint8.length)
-    if (!ptr) {
-      console.warn('[AkariSub] Failed to allocate memory for embedded font:', name)
-      return false
-    }
-
-    self.HEAPU8.set(uint8, ptr)
-
-    let handedToNative = false
-    let accepted = false
-    try {
-      accepted = withCString(name, (namePtr) => {
-        handedToNative = true
-        return api.addFont(akariSubHandle!, namePtr, ptr, uint8.length) === 1
-      })
-    } finally {
-      if (!handedToNative) _Module._free(ptr)
-    }
-    if (!accepted) {
-      if (debug) console.warn('[AkariSub] Rejected embedded font:', name)
-      return false
-    }
-    if (debug) console.log('[AkariSub] Added embedded font:', name, 'size:', uint8.length)
-    return true
-  } catch (e) {
-    console.warn('[AkariSub] Failed to add embedded font:', name, e)
-    return false
-  }
+  const id = attachedFontId++
+  return { parentDir: '/fonts/attached', subDir: `a-${id}`, fontName: `attached-${id}` }
 }
 
 /**
  * Admit a font through FreeType/libass before retaining a MEMFS copy.
+ * Returns the exact retained byte count (> 0 on success, 0 on rejection) so
+ * callers charge `runtimeFontBytes` accurately even when WOFF2 fonts are
+ * retained as decompressed SFNT.
  */
-const admitAndPersistFont = (uint8: Uint8Array, fontDir: string, fontFileName: string): boolean => {
-  if (!_Module || !akariSubHandle || !addFontAsEmbedded(uint8, fontFileName)) return false
-  try {
-    _Module.FS_createDataFile(fontDir, fontFileName, uint8, true, true, true)
-  } catch (e) {
-    console.warn('Failed to write font to filesystem:', fontDir + '/' + fontFileName, e)
+const admitAndPersistFont = (
+  uint8: Uint8Array,
+  parentDir: string,
+  subDir: string,
+  fontName: string,
+  maxRetainedBytes: number = 0
+): number => {
+  if (!_Module || !akariSubHandle) {
+    if (debug) console.warn('[AkariSub] Cannot add embedded font, module or AkariSub not ready:', fontName)
+    return 0
   }
-  return true
+  const result = admitAndPersistFontBytes(
+    {
+      api: requireApi(),
+      handle: akariSubHandle,
+      malloc: _Module._malloc,
+      free: _Module._free,
+      writeBytes: (bytes, ptr) => self.HEAPU8.set(bytes, ptr),
+      withCString,
+      createPath: _Module.FS_createPath,
+      createDataFile: _Module.FS_createDataFile
+    },
+    uint8,
+    parentDir,
+    subDir,
+    fontName,
+    MAX_FONT_BYTES,
+    maxRetainedBytes,
+    (message, cause) => {
+      if (cause !== undefined) console.warn(`[AkariSub] ${message}`, cause)
+      else console.warn(`[AkariSub] ${message}`)
+    }
+  )
+  if (!result.accepted) {
+    if (debug) console.warn('[AkariSub] Rejected embedded font:', fontName)
+    return 0
+  }
+  if (debug) console.log('[AkariSub] Added embedded font:', fontName, 'retained:', result.retainedBytes)
+  return result.retainedBytes
 }
 
 /**
  * Write an admitted font to the virtual filesystem so fontconfig can index it.
  * Fonts are written to separate directories based on priority:
- * - /fonts/attached: For attached/preloaded fonts (highest priority)
- * - /fonts/fallback: For fallback fonts
+ * - /fonts/attached/a-<id>/font: For attached/preloaded fonts (highest priority)
+ * - /fonts/fallback/f-<id>/font: For fallback fonts
+ * Returns the exact retained byte count (0 if rejected).
  */
-const writeFontToFS = (uint8: Uint8Array, isFallback: boolean = true): boolean => {
-  const fontDir = isFallback ? '/fonts/fallback' : '/fonts/attached'
-  const fontFileName = isFallback ? 'fallback-' + fallbackFontId++ : 'attached-' + attachedFontId++
+const writeFontToFS = (uint8: Uint8Array, isFallback: boolean = true, maxRetainedBytes: number = 0): number => {
+  const { parentDir, subDir, fontName } = allocateFontSlot(isFallback)
 
-  if (!admitAndPersistFont(uint8, fontDir, fontFileName)) return false
+  const retainedBytes = admitAndPersistFont(uint8, parentDir, subDir, fontName, maxRetainedBytes)
+  if (retainedBytes <= 0) return 0
   scheduleReloadFonts()
-  return true
+  return retainedBytes
 }
 
 /**
  * Immediate admitted-font write without debounced reload (for synchronous loading).
  */
 const writeFontToFSImmediate = (uint8: Uint8Array, isFallback: boolean = true): boolean => {
-  const fontDir = isFallback ? '/fonts/fallback' : '/fonts/attached'
-  const fontFileName = isFallback ? 'fallback-' + fallbackFontId++ : 'attached-' + attachedFontId++
+  const remainingBudget = fontAcquisition.remainingBytes
+  if (remainingBudget <= 0 || uint8.byteLength > remainingBudget) return false
 
-  const success = admitAndPersistFont(uint8, fontDir, fontFileName)
-  if (success && debug)
-    console.log('[AkariSub] Wrote admitted font to FS:', fontDir + '/' + fontFileName, 'size:', uint8.length)
-  return success
+  const { parentDir, subDir, fontName } = allocateFontSlot(isFallback)
+
+  const retainedBytes = admitAndPersistFont(uint8, parentDir, subDir, fontName, remainingBudget)
+  if (retainedBytes <= 0) return false
+  fontAcquisition.chargeBytes(retainedBytes)
+  if (debug)
+    console.log(
+      '[AkariSub] Wrote admitted font to FS:',
+      `${parentDir}/${subDir}/font`,
+      'retained:',
+      retainedBytes
+    )
+  return true
 }
 
 const processAvailableFonts = (
@@ -2952,6 +2989,7 @@ self.init = async (data: any): Promise<void> => {
       setCheckReadOrder: Module._akarisub_set_check_readorder,
       resizeCanvas: Module._akarisub_resize_canvas,
       addFont: Module._akarisub_add_font,
+      addFontFile: Module._akarisub_add_font_file,
       reloadFonts: Module._akarisub_reload_fonts,
       setDefaultFont: Module._akarisub_set_default_font,
       setFallbackFonts: Module._akarisub_set_fallback_fonts,
@@ -3147,16 +3185,19 @@ self.init = async (data: any): Promise<void> => {
       requireApi().setBlendThreads?.(akariSubHandle, 4)
     }
 
-    // Admission requires a live libass handle. Admit prefetched fallback bytes only
-    // after creation so rejected files are never retained in MEMFS or fontMap_.
-    await loadFallbackFontsAsync()
-    if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) return
-
+    // Configure fallback list before any fonts are admitted (while Fontconfig is
+    // still off and embedded fontdata is empty) so startup runs a single full
+    // font reload after both fallback and attached fonts are written to MEMFS.
     if (fallbackFonts.length > 0) {
       withCString(fallbackFonts.join(','), (fontsPtr) => {
         requireApi().setFallbackFonts(requireHandle(), fontsPtr)
       })
     }
+
+    // Admission requires a live libass handle. Admit prefetched fallback bytes only
+    // after creation so rejected files are never retained in MEMFS or fontMap_.
+    await loadFallbackFontsAsync()
+    if (startupPrefetch.signal.aborted || workerLifecycleAbort.signal.aborted) return
 
     let subContent = data.subContent
     let decryptedSubContent: Uint8Array | null = null
@@ -3256,14 +3297,19 @@ self.init = async (data: any): Promise<void> => {
       return
     }
 
-    if (hasAttachedFonts) {
-      if (debug) console.log('[AkariSub] Reloading fonts after writing attached fonts to FS')
+    // Consolidate startup font loading into a single reload once fallback and
+    // attached fonts are admitted and Fontconfig provider mode is configured.
+    // Cancel any debounced reload queued by ingestSubtitleText so it does not
+    // immediately trigger a redundant second rebuild.
+    fontReload.cancel()
+    if (useFontconfigProvider) {
+      if (debug) console.log('[AkariSub] Enabling fontconfig provider and reloading startup fonts')
+      requireApi().setUseFontconfigProvider(requireHandle(), 1)
+    } else if (hasAttachedFonts || fallbackFontId > 0 || attachedFontId > 0) {
+      if (debug) console.log('[AkariSub] Reloading startup fonts (embedded provider)')
       requireApi().reloadFonts(requireHandle())
-      if (debug) console.log('[AkariSub] Font reload complete')
     }
-
-    // Enable fontconfig only after startup fonts are in MEMFS (see AkariSub ctor).
-    requireApi().setUseFontconfigProvider(requireHandle(), useFontconfigProvider ? 1 : 0)
+    if (debug) console.log('[AkariSub] Startup font reload complete')
 
     if (typeof subContent === 'string') {
       createTrackFromString(subContent)
