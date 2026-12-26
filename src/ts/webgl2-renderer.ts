@@ -6,7 +6,7 @@ import {
   type CanvasColorSpace,
   type ColorMatrix3
 } from './color-space'
-import { textureArrayLayerCap } from './gpu-budget'
+import { planTextureArrayResize, roundTextureDim, textureArrayLayerCap } from './gpu-budget'
 
 const MAX_IMAGES_PER_BATCH = 256
 const MAX_TEXTURE_ARRAY_LAYERS = 256
@@ -69,26 +69,24 @@ void main() {
 }
 `
 
-let cachedWebGL2Support: boolean | null = null
-let cachedWebGL2Document: Document | null = null
+const webgl2SupportCache = new WeakMap<Document, boolean>()
 
-/** True when a WebGL2 context can be created. */
+/** True when a WebGL2 context can be created. Cached per document. */
 export function isWebGL2Supported(): boolean {
   if (typeof document === 'undefined') return false
-  if (cachedWebGL2Support !== null && cachedWebGL2Document === document) {
-    return cachedWebGL2Support
-  }
+  const cached = webgl2SupportCache.get(document)
+  if (cached !== undefined) return cached
+  let supported = false
   try {
     const canvas = document.createElement('canvas')
     const gl = canvas.getContext('webgl2')
-    const supported = gl !== null
+    supported = gl !== null
     gl?.getExtension?.('WEBGL_lose_context')?.loseContext()
-    cachedWebGL2Support = supported
-    cachedWebGL2Document = document
-    return supported
   } catch {
-    return false
+    supported = false
   }
+  webgl2SupportCache.set(document, supported)
+  return supported
 }
 
 function isArrayBufferView(value: unknown): value is Uint8Array | Uint8ClampedArray {
@@ -348,25 +346,13 @@ export class WebGL2Renderer {
     this._colorMatrixDirty = false
   }
 
-  // Round up to a multiple of 64: gives headroom against size jitter without
-  // power-of-2 over-allocation (a 1920x1080 blend region would otherwise
-  // round to 2048x2048 and waste ~2x memory).
-  /** @internal */
-  private _roundDim(n: number): number {
-    return (Math.max(n, 64) + 63) & ~63
-  }
-
-  /** @internal */
-  private _roundLayers(n: number): number {
-    return Math.min((Math.max(n, 8) + 7) & ~7, MAX_TEXTURE_ARRAY_LAYERS)
-  }
-
   /** @internal */
   private _allocateTextureArray(width: number, height: number, layers: number): void {
     const gl = this._gl!
-    const w = this._roundDim(width)
-    const h = this._roundDim(height)
-    const l = Math.min(this._roundLayers(layers), textureArrayLayerCap(w, h, 4, MAX_TEXTURE_ARRAY_LAYERS))
+    const w = roundTextureDim(width)
+    const h = roundTextureDim(height)
+    const cap = textureArrayLayerCap(w, h, 4, MAX_TEXTURE_ARRAY_LAYERS)
+    const l = Math.max(1, Math.min(layers, cap))
 
     if (this._texArray) gl.deleteTexture(this._texArray)
     this._texArray = gl.createTexture()!
@@ -383,20 +369,27 @@ export class WebGL2Renderer {
   }
 
   /**
-   * Grow the array to fit `count` layers of `maxW` x `maxH`. Returns how many
-   * layers one batch may use, or 0 when a single layer exceeds the GPU budget.
+   * Ensure the array fits `count` layers of `maxW` x `maxH` without
+   * over-allocating large textures or permanently collapsing `layerCap`.
+   * Returns how many layers one batch may use, or 0 when a single layer
+   * exceeds the GPU budget.
    * @internal
    */
   private _ensureTextureArray(maxW: number, maxH: number, count: number): number {
-    const newW = Math.max(this._texWidth, maxW)
-    const newH = Math.max(this._texHeight, maxH)
-    const cap = textureArrayLayerCap(newW, newH, 4, MAX_TEXTURE_ARRAY_LAYERS)
-    if (cap === 0) return 0
-    const c = Math.min(count, cap)
-    if (maxW <= this._texWidth && maxH <= this._texHeight && c <= this._texLayers) return Math.min(cap, this._texLayers)
-    const newL = Math.max(c, Math.min(this._texLayers, 16))
-    this._allocateTextureArray(newW, newH, newL)
-    return Math.min(cap, this._texLayers)
+    const plan = planTextureArrayResize(
+      this._texWidth,
+      this._texHeight,
+      this._texLayers,
+      maxW,
+      maxH,
+      count,
+      MAX_TEXTURE_ARRAY_LAYERS
+    )
+    if (!plan) return 0
+    if (plan.reallocate) {
+      this._allocateTextureArray(plan.width, plan.height, plan.layers)
+    }
+    return plan.layerCap
   }
 
   /** Bind `canvas` as the GL surface and size the viewport. */
@@ -410,8 +403,8 @@ export class WebGL2Renderer {
       canvas.addEventListener('webglcontextrestored', this._boundContextRestored)
     }
     this._canvas = canvas
-    canvas.width = width
-    canvas.height = height
+    if (canvas.width !== width) canvas.width = width
+    if (canvas.height !== height) canvas.height = height
     this._initGL()
     this._gl!.viewport(0, 0, width, height)
     this._lastCanvasWidth = width

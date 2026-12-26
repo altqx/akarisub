@@ -186,4 +186,17 @@ describe('track lifecycle', () => {
     expect(() => h.tracks.activate(id, 4)).toThrow('destroyed')
     expect(() => h.tracks.set('orphan')).toThrow('destroyed')
   })
+
+  test('skips duplicate scanFonts when load already scanned streamed chunks', async () => {
+    const h = harness({
+      load: async () => ({ content: 'streamed', emittedPartialReady: false, fontsScanned: true })
+    })
+    await h.tracks.setUrl('/streamed.ass')
+    expect(h.calls).not.toContain('scan')
+    expect(h.installed.map((x) => x.content)).toEqual(['streamed'])
+
+    const id = await h.tracks.preload({ kind: 'url', url: '/preloaded.ass' })
+    expect(h.calls).not.toContain('scan')
+    expect(h.tracks.activate(id, 99)).toBe(id)
+  })
 })

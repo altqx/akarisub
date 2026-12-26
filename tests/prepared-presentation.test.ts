@@ -213,4 +213,88 @@ describe('prepared presentation lifetime', () => {
     expect(closed).toEqual([1, 2])
     expect(h.owner.take(1)).toBeUndefined()
   })
+
+  test('never calls element.getAnimations and skips redundant base opacity writes', () => {
+    let opacityWrites = 0
+    let baseOpacityValue = '0'
+    let getAnimationsCalls = 0
+    const trackedAnimations: any[] = []
+    const makeCanvas = (name: string, isBase = false) => {
+      const style = isBase
+        ? {
+            get opacity() {
+              return baseOpacityValue
+            },
+            set opacity(v: string) {
+              opacityWrites++
+              baseOpacityValue = v
+            }
+          }
+        : { opacity: '0' }
+      return {
+        name,
+        style,
+        isConnected: true,
+        getAnimations: () => {
+          getAnimationsCalls++
+          throw new Error('getAnimations() must not be called')
+        },
+        remove: () => {},
+        animate: () => {
+          let finish!: () => void
+          const a = {
+            canceled: false,
+            startTime: null,
+            finished: new Promise<void>((resolve) => {
+              finish = resolve
+            }),
+            finish: () => finish(),
+            cancel: () => {
+              a.canceled = true
+            }
+          }
+          trackedAnimations.push(a)
+          return a
+        }
+      } as unknown as HTMLCanvasElement
+    }
+
+    const base = makeCanvas('base', true)
+    const owner = new PreparedPresentation({
+      canvas: () => base,
+      release: () => {},
+      committed: () => {},
+      refreshInterval: () => 1000 / 60,
+      now: () => 100,
+      documentTime: () => 500
+    })
+
+    expect(owner.hasActiveStages()).toBe(false)
+    owner.activateBase()
+    expect(opacityWrites).toBe(1)
+    expect(baseOpacityValue).toBe('1')
+    for (let i = 0; i < 50; i++) owner.activateBase()
+    expect(opacityWrites).toBe(1)
+
+    const stage = makeCanvas('1')
+    const f1: PreparedFrame = { width: 1920, height: 1080, stage, index: 1, ready: true, targetDisplayTime: 200 }
+    owner.register(stage, 1)
+    owner.store(1, f1)
+    expect(owner.hasActiveStages()).toBe(true)
+    expect(trackedAnimations).toHaveLength(2)
+
+    owner.commit(f1)
+    expect(trackedAnimations.every((a) => a.canceled)).toBe(true)
+    expect(baseOpacityValue).toBe('0')
+    expect(opacityWrites).toBe(2)
+
+    owner.activateBase(1)
+    expect(baseOpacityValue).toBe('1')
+    expect(opacityWrites).toBe(3)
+    expect(owner.hasActiveStages()).toBe(false)
+
+    owner.clear(false)
+    owner.destroy()
+    expect(getAnimationsCalls).toBe(0)
+  })
 })

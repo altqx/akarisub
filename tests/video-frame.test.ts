@@ -123,6 +123,42 @@ describe('presentVideoFrame', () => {
     expect(messages).toEqual([{ width: 1920, height: 1080, videoWidth: 1920, videoHeight: 1080, force: false }])
   })
 
+  test('does not double-scale 4K VideoFrame dimensions by devicePixelRatio on HiDPI screens', () => {
+    const originalDpr = Object.getOwnPropertyDescriptor(globalThis, 'devicePixelRatio')
+    try {
+      Object.defineProperty(globalThis, 'devicePixelRatio', { configurable: true, value: 2 })
+      const renderer = Object.create(AkariSub.prototype) as any
+      const messages: Array<{ width: number; height: number; videoWidth: number; videoHeight: number }> = []
+      const canvas = { width: 0, height: 0 }
+
+      Object.assign(renderer, {
+        _video: undefined,
+        _videoFrameClock: { currentTime: 0, paused: false, rate: 1, width: 3840, height: 2160 },
+        _videoWidth: 3840,
+        _videoHeight: 2160,
+        _canvas: { style: {} },
+        _canvasctrl: canvas,
+        _gpuRenderer: null,
+        prescaleFactor: 1,
+        prescaleHeightLimit: 1080,
+        maxRenderHeight: 0,
+        busy: false,
+        _bumpRenderEpoch: () => {},
+        sendMessage: (target: string, data: any) => {
+          if (target === 'canvas') messages.push(data)
+        }
+      })
+
+      renderer.resize()
+
+      expect(canvas).toEqual({ width: 3840, height: 2160 })
+      expect(messages).toEqual([{ width: 3840, height: 2160, videoWidth: 3840, videoHeight: 2160, force: false }])
+    } finally {
+      if (originalDpr) Object.defineProperty(globalThis, 'devicePixelRatio', originalDpr)
+      else Reflect.deleteProperty(globalThis, 'devicePixelRatio')
+    }
+  })
+
   test('drives the RVFC presentation path without an HTMLVideoElement', () => {
     const renderer = Object.create(AkariSub.prototype) as any
     const demands: Array<{ mediaTime: number; width: number; height: number; presentationId: number }> = []

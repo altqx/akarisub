@@ -513,6 +513,8 @@ export interface RenderMessage {
   asyncRender: boolean
   /** True when every RGBA plane is already flattened and planes never overlap. */
   preblended?: boolean
+  /** True when the worker already applied the active YCbCr color matrix to dirty-rect pixels. */
+  colorConverted?: boolean
   images: RenderImage[]
   times: RenderTimes
   width: number
@@ -567,6 +569,8 @@ export interface WorkerInitMessage {
   fallbackGlueUrl?: string
   canvasColorSpace?: 'srgb' | 'display-p3' | 'rec2020'
   hdr?: boolean
+  videoColorSpace?: WebYCbCrColorSpace | null
+  applyColorMatrixInWorker?: boolean
   wasmSimd?: boolean
   wasmThreads?: boolean
   asyncRender: boolean
@@ -661,6 +665,7 @@ export type WorkerInboundMessage =
   | { target: 'presentation'; presentationId: number; time?: number }
   | { target: 'presentFrame'; bitmap: ImageBitmap; presentationId: number }
   | { target: 'frameTimelineMode'; enabled: boolean }
+  | { target: 'recycleBuffer'; buffer?: ArrayBuffer; buffers?: ArrayBuffer[] }
   | { target: 'destroy' }
   | { target: 'addFont'; font: string | Uint8Array }
   | { target: 'defaultFont'; font: string }
@@ -678,7 +683,11 @@ export type WorkerInboundMessage =
   | { target: 'resetStats' }
   | { target: 'getEventCount' }
   | { target: 'getStyleCount' }
-  | { target: 'getColorSpace' }
+  | {
+      target: 'getColorSpace'
+      videoColorSpace?: WebYCbCrColorSpace | null
+      applyColorMatrixInWorker?: boolean
+    }
   | { target: 'colorMatrix'; matrix: readonly [number, number, number, number, number, number, number, number, number] | null }
 
 /** Metadata passed to `HTMLVideoElement.requestVideoFrameCallback`. */
