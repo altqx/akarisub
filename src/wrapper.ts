@@ -50,6 +50,8 @@ export {
   getBitmapBug,
   getColorSpaceFilterUrl,
   getColorMatrix3,
+  applyColorMatrixToRgba,
+  isIdentityColorMatrix,
   IDENTITY_COLOR_MATRIX
 } from './ts/utils'
 export type { CanvasColorSpace, VideoColorProfile, VideoPrimaries, VideoTransfer, ColorMatrix3 } from './ts/utils'

@@ -33,6 +33,67 @@ export type ColorMatrix3 = readonly [
 
 export const IDENTITY_COLOR_MATRIX: ColorMatrix3 = [1, 0, 0, 0, 1, 0, 0, 0, 1]
 
+/** True when `matrix` is nullish or the exact 3x3 identity matrix. */
+export function isIdentityColorMatrix(matrix: ColorMatrix3 | null | undefined): boolean {
+  if (!matrix || matrix === IDENTITY_COLOR_MATRIX) return true
+  return (
+    matrix[0] === 1 &&
+    matrix[1] === 0 &&
+    matrix[2] === 0 &&
+    matrix[3] === 0 &&
+    matrix[4] === 1 &&
+    matrix[5] === 0 &&
+    matrix[6] === 0 &&
+    matrix[7] === 0 &&
+    matrix[8] === 1
+  )
+}
+
+/**
+ * Apply a 3x3 row-major RGB color matrix in-place to straight RGBA pixels.
+ *
+ * Matches GPU fragment shaders and SVG `<feColorMatrix type="matrix"
+ * color-interpolation-filters="sRGB">` on straight sRGB channels while
+ * skipping fully transparent pixels (`alpha === 0`).
+ */
+export function applyColorMatrixToRgba(pixels: Uint8ClampedArray, matrix: ColorMatrix3): void {
+  if (isIdentityColorMatrix(matrix)) return
+
+  const m0 = matrix[0]
+  const m1 = matrix[1]
+  const m2 = matrix[2]
+  const m3 = matrix[3]
+  const m4 = matrix[4]
+  const m5 = matrix[5]
+  const m6 = matrix[6]
+  const m7 = matrix[7]
+  const m8 = matrix[8]
+
+  const len = pixels.length & ~3
+  for (let i = 0; i < len; i += 4) {
+    if (pixels[i + 3] === 0) continue
+
+    const r = pixels[i]
+    const g = pixels[i + 1]
+    const b = pixels[i + 2]
+
+    const nr = m0 * r + m1 * g + m2 * b
+    const ng = m3 * r + m4 * g + m5 * b
+    const nb = m6 * r + m7 * g + m8 * b
+
+    pixels[i] = nr <= 0 ? 0 : nr >= 255 ? 255 : (nr + 0.5) | 0
+    pixels[i + 1] = ng <= 0 ? 0 : ng >= 255 ? 255 : (ng + 0.5) | 0
+    pixels[i + 2] = nb <= 0 ? 0 : nb >= 255 ? 255 : (nb + 0.5) | 0
+  }
+}
+
+/** Normalize either a {@linkcode WebYCbCrColorSpace} or a WebCodecs matrix name. */
+export function normalizeVideoColorSpace(value?: string | null): WebYCbCrColorSpace | null {
+  if (!value) return null
+  if (value === 'BT709' || value === 'BT601' || value === 'BT2020') return value
+  return mapVideoMatrix(value)
+}
+
 /** Column-major upload of a row-major {@linkcode ColorMatrix3} for WebGL (`transpose` must be false). */
 export function colorMatrix3ColumnMajor(matrix: ColorMatrix3): Float32Array {
   return new Float32Array([matrix[0], matrix[3], matrix[6], matrix[1], matrix[4], matrix[7], matrix[2], matrix[5], matrix[8]])

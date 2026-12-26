@@ -40,12 +40,14 @@ import { parseStreamingTrackOptions } from './streaming'
 import { normalizeFontFamilySource } from './font-subsets'
 import { computeCanvasSize, getVideoPosition, fixAlpha, getAlphaBug, getBitmapBug } from './utils'
 import {
+  applyColorMatrixToRgba,
   canvas2dContextSettings,
   createSubtitleImageData,
   defaultVideoColorProfile,
   getColorMatrix3,
   getColorSpaceFilterUrl,
   IDENTITY_COLOR_MATRIX,
+  isIdentityColorMatrix,
   profileFromVideoFrameColorSpace,
   selectCanvasColorSpace,
   supportsHdrCanvas,
@@ -280,6 +282,7 @@ export default class AkariSub extends EventTarget {
   private _boundHandleRVFC: (now: number, metadata: VideoFrameCallbackMetadata) => void
 
   private _gpuRenderer: AnyGPURenderer | null = null
+  private _gpuInitPending: boolean = false
   private _rendererType: RendererType = 'canvas2d'
   private _gpuRecoveryOwner?: GPURecovery
   private get _gpuRecovery(): GPURecovery {
@@ -311,6 +314,10 @@ export default class AkariSub extends EventTarget {
         this._adoptGPURecoveryCanvas()
         this._setRendererType('canvas2d', reason)
         void this.sendMessage('setAsyncRender', { value: false })
+        void this.sendMessage('getColorSpace', {
+          videoColorSpace: this._videoColorProfile?.matrix ?? this._videoColorSpace,
+          applyColorMatrixInWorker: true
+        })
         this._onCanvasFallback?.()
         this._prepareForce = true
         this._syncVideoClock()
@@ -458,6 +465,7 @@ export default class AkariSub extends EventTarget {
     this._bufferCtx = bufferCtx
 
     if (canUseGPURenderer) {
+      this._gpuInitPending = true
       this._initGPURenderer()
     } else if (!this._offscreenRender && (this._video || this._canvasColorSpaceOverride !== 'auto')) {
       this._ensureMainThreadCanvas2d()
@@ -532,6 +540,8 @@ export default class AkariSub extends EventTarget {
         fallbackGlueUrl: fallbackBinary && fallbackBinary.wasmUrl !== wasmBinary.wasmUrl ? fallbackBinary.glueUrl : undefined,
         canvasColorSpace: this._videoColorProfile.canvasColorSpace,
         hdr: this._shouldUseHdr(),
+        videoColorSpace: this._videoColorProfile.matrix ?? this._videoColorSpace,
+        applyColorMatrixInWorker: this._shouldApplyColorMatrixInWorker(),
         wasmSimd: wasmBinary.simd,
         wasmThreads: wasmBinary.threads,
         asyncRender: shouldUseAsyncRender,
@@ -694,6 +704,7 @@ export default class AkariSub extends EventTarget {
       try {
         await renderer.init()
         if (!this._canvas || this._destroyed) {
+          this._gpuInitPending = false
           renderer.destroy()
           return
         }
@@ -704,9 +715,11 @@ export default class AkariSub extends EventTarget {
         )
         if (!renderer.initialized) throw new Error('WebGPU device was lost during initialization')
         if (this._destroyed) {
+          this._gpuInitPending = false
           renderer.destroy()
           return
         }
+        this._gpuInitPending = false
         this._gpuRenderer = renderer
         this._setRendererType('webgpu')
         this._applyGpuColorManagement()
@@ -724,6 +737,7 @@ export default class AkariSub extends EventTarget {
       try {
         await renderer.init()
         if (!this._canvas || this._destroyed) {
+          this._gpuInitPending = false
           renderer.destroy()
           return
         }
@@ -734,9 +748,11 @@ export default class AkariSub extends EventTarget {
         )
         if (!renderer.initialized) throw new Error('WebGL2 context was lost during initialization')
         if (this._destroyed) {
+          this._gpuInitPending = false
           renderer.destroy()
           return
         }
+        this._gpuInitPending = false
         this._gpuRenderer = renderer
         this._setRendererType('webgl2')
         this._applyGpuColorManagement()
@@ -748,11 +764,16 @@ export default class AkariSub extends EventTarget {
       }
     }
 
+    this._gpuInitPending = false
     this._setRendererType('canvas2d')
     if (!this._offscreenRender && !this._ctx) {
       this._ctx = this._canvas.getContext('2d', this._canvas2dSettings())
     }
     this.sendMessage('setAsyncRender', { value: false })
+    this.sendMessage('getColorSpace', {
+      videoColorSpace: this._videoColorProfile?.matrix ?? this._videoColorSpace,
+      applyColorMatrixInWorker: true
+    })
     this._onCanvasFallback?.()
   }
 
@@ -943,21 +964,15 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
+  private _shouldApplyColorMatrixInWorker(): boolean {
+    return !this._gpuRenderer && !this._gpuInitPending
+  }
+
+  /** @internal */
   private _currentCanvasFilter(): string {
     const target = this._videoColorProfile.matrix ?? this._videoColorSpace
     if (!this._lastSubtitleColorSpace || !target) return 'none'
     return getColorSpaceFilterUrl(this._lastSubtitleColorSpace, target) ?? 'none'
-  }
-
-  /** @internal */
-  private _requiresCanvasColorConversion(): boolean {
-    const target = this._videoColorProfile?.matrix ?? this._videoColorSpace
-    return (
-      !this._gpuRenderer &&
-      !!this._lastSubtitleColorSpace &&
-      !!target &&
-      this._lastSubtitleColorSpace !== target
-    )
   }
 
   /** @internal */
@@ -1012,7 +1027,7 @@ export default class AkariSub extends EventTarget {
     this._offscreenRender = false
     this._recoveryCanvas = null
     this._recoveryCtx = null
-    context.filter = this._currentCanvasFilter()
+    context.filter = 'none'
   }
 
   /** @internal */
@@ -1732,9 +1747,8 @@ export default class AkariSub extends EventTarget {
         throw new Error(result.error || 'The preloaded track could not be activated')
       }
       if (this._preloadedTrackId === result.id) this._preloadedTrackId = null
-      const requiresCanvasColorConversion = this._requiresCanvasColorConversion()
-      const reattachedOffscreen = !requiresCanvasColorConversion && this._offscreenRender && !!this._ctx
-      if (!requiresCanvasColorConversion) {
+      const reattachedOffscreen = this._offscreenRender && !!this._ctx
+      if (this._ctx) {
         this._reAttachOffscreen()
         if (this._ctx) this._ctx.filter = 'none'
       }
@@ -3031,7 +3045,15 @@ export default class AkariSub extends EventTarget {
     this._videoColorSpace = profile.matrix
     this._videoColorProfile = profile
     if (profileChanged) this._applyVideoColorProfile()
-    if (forceNotify || matrixChanged) this.sendMessage('getColorSpace')
+    if (matrixChanged && !this._gpuRenderer && this._presentationOwner) {
+      this._bumpRenderEpoch()
+    }
+    if (forceNotify || matrixChanged) {
+      this.sendMessage('getColorSpace', {
+        videoColorSpace: profile.matrix,
+        applyColorMatrixInWorker: this._shouldApplyColorMatrixInWorker()
+      })
+    }
   }
 
   /** @internal */
@@ -3068,21 +3090,14 @@ export default class AkariSub extends EventTarget {
     subtitleColorSpace: SubtitleColorSpace
     videoColorSpace?: WebYCbCrColorSpace | null
   }): void {
-    const { subtitleColorSpace, videoColorSpace = this._videoColorProfile.matrix ?? this._videoColorSpace } = data
+    const { subtitleColorSpace } = data
     this._lastSubtitleColorSpace = subtitleColorSpace
     this._applyGpuColorManagement()
 
-    if (!subtitleColorSpace || !videoColorSpace || subtitleColorSpace === videoColorSpace) {
-      if (this._ctx) this._ctx.filter = 'none'
-      return
-    }
-
-    if (this._gpuRenderer) return
-
-    this._detachOffscreen()
-
-    const filter = getColorSpaceFilterUrl(subtitleColorSpace, videoColorSpace)
-    if (this._ctx) this._ctx.filter = filter ?? 'none'
+    // Canvas2D color conversion is applied directly to dirty subtitle rects in
+    // the worker (and main-thread Canvas2D fallback) instead of detaching
+    // offscreen rendering into a full-canvas SVG feColorMatrix pass.
+    if (this._ctx) this._ctx.filter = 'none'
   }
 
   /** @internal */
@@ -3090,6 +3105,7 @@ export default class AkariSub extends EventTarget {
     images: RenderImage[]
     asyncRender: boolean
     preblended?: boolean
+    colorConverted?: boolean
     times: RenderTimes
     width: number
     height: number
@@ -3156,6 +3172,14 @@ export default class AkariSub extends EventTarget {
         const bufferCanvas = this._bufferCanvas
         const bufferCtx = this._bufferCtx
         const canWritePreblendedDirectly = data.preblended === true && ctx.filter === 'none'
+        const fallbackMatrix =
+          !data.colorConverted && ctx.filter === 'none'
+            ? getColorMatrix3(
+                data.colorSpace ?? this._lastSubtitleColorSpace,
+                this._videoColorProfile?.matrix ?? this._videoColorSpace
+              )
+            : IDENTITY_COLOR_MATRIX
+        const applyFallbackMatrix = !isIdentityColorMatrix(fallbackMatrix)
 
         for (let i = 0; i < imageCount; i++) {
           const image = images[i]
@@ -3170,6 +3194,9 @@ export default class AkariSub extends EventTarget {
                 : rawImage instanceof Uint8Array
                   ? new Uint8ClampedArray(rawImage.buffer, rawImage.byteOffset, rawImage.byteLength)
                   : new Uint8ClampedArray(rawImage as ArrayBuffer)
+            if (applyFallbackMatrix) {
+              applyColorMatrixToRgba(rawData, fallbackMatrix)
+            }
             const fixedData = fixAlpha(rawData, hasAlphaBug)
             const imageData = createSubtitleImageData(fixedData as Uint8ClampedArray, imgW, imgH)
 

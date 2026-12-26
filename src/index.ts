@@ -74,6 +74,8 @@ export {
   getBitmapBug,
   getColorSpaceFilterUrl,
   getColorMatrix3,
+  applyColorMatrixToRgba,
+  isIdentityColorMatrix,
   colorMatrix3ColumnMajor,
   getWasmUrl,
   getWasmGlueUrl,
