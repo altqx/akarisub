@@ -28,6 +28,8 @@ export type FetchBoundedAssetOptions = {
   label?: string
   fetchImpl?: typeof fetch
   onChunk?: (chunk: Uint8Array, info: AssetChunkInfo) => void | Promise<void>
+  /** When false, skip retaining/concatenating raw bytes (use `onChunk` to consume). Defaults to true. */
+  collectBytes?: boolean
 }
 
 class AssetLimitError extends Error {
@@ -164,9 +166,11 @@ const readResponseBytes = async (
   options: {
     maxBytes: number
     label: string
+    collectBytes?: boolean
     onChunk?: (chunk: Uint8Array) => void | Promise<void>
   }
 ): Promise<Uint8Array> => {
+  const collectBytes = options.collectBytes !== false
   const declaredLength = parseContentLength(response)
   if (declaredLength !== null && declaredLength > options.maxBytes) {
     await response.body?.cancel().catch(() => {})
@@ -177,7 +181,7 @@ const readResponseBytes = async (
     const bytes = new Uint8Array(await response.arrayBuffer())
     if (bytes.byteLength > options.maxBytes) throw new AssetLimitError(options.label)
     if (bytes.byteLength > 0) await options.onChunk?.(bytes)
-    return bytes
+    return collectBytes ? bytes : new Uint8Array(0)
   }
 
   const reader = response.body.getReader()
@@ -191,10 +195,10 @@ const readResponseBytes = async (
       await reader.cancel().catch(() => {})
       throw new AssetLimitError(options.label)
     }
-    chunks.push(value)
+    if (collectBytes) chunks.push(value)
     await options.onChunk?.(value)
   }
-  return concatBytes(chunks)
+  return collectBytes ? concatBytes(chunks) : new Uint8Array(0)
 }
 
 /**
@@ -209,7 +213,7 @@ const streamResponseInto = async (
     expectedLength: number | null
     identityEncoding: boolean
     label: string
-    pieces: Uint8Array[]
+    pieces?: Uint8Array[]
     onPart: (chunk: Uint8Array) => void | Promise<void>
   }
 ): Promise<number> => {
@@ -232,7 +236,7 @@ const streamResponseInto = async (
     const bytes = new Uint8Array(raw)
     if (bytes.byteLength > options.maxAdditionalBytes) throw new AssetLimitError(options.label)
     if (bytes.byteLength > 0) {
-      options.pieces.push(bytes)
+      options.pieces?.push(bytes)
       try {
         await options.onPart(bytes)
       } catch (error) {
@@ -264,7 +268,7 @@ const streamResponseInto = async (
       await reader.cancel().catch(() => {})
       throw new AssetLimitError(options.label)
     }
-    options.pieces.push(value)
+    options.pieces?.push(value)
     try {
       await options.onPart(value)
     } catch (error) {
@@ -301,35 +305,104 @@ const mapPool = async <T, R>(
   return results
 }
 
+const STYLES_PREFIX_RE = /\[v4\+?\s*styles\]/i
+const EVENTS_PREFIX_RE = /\[events\]/i
+const DIALOGUE_PREFIX_RE = /^(?:dialogue|comment)\s*:/im
+
 export class AssStreamDecoder {
   private readonly decoder = new TextDecoder('utf-8')
   private leftover = ''
-  private complete = ''
+  private chunks: string[] = []
+  private _seenStyles = false
+  private _seenEvents = false
+  private _seenDialogue = false
 
-  push(chunk: Uint8Array): { completeText: string; newComplete: string } {
+  get seenStyles(): boolean {
+    return this._seenStyles
+  }
+
+  get seenEvents(): boolean {
+    return this._seenEvents
+  }
+
+  get seenDialogue(): boolean {
+    return this._seenDialogue
+  }
+
+  get hasRenderablePrefix(): boolean {
+    return this._seenStyles && this._seenEvents && this._seenDialogue
+  }
+
+  private scanPrefixState(fragment: string): void {
+    if (!fragment || this.hasRenderablePrefix) return
+    if (!this._seenStyles && STYLES_PREFIX_RE.test(fragment)) {
+      this._seenStyles = true
+    }
+    if (!this._seenEvents && EVENTS_PREFIX_RE.test(fragment)) {
+      this._seenEvents = true
+    }
+    if (!this._seenDialogue && DIALOGUE_PREFIX_RE.test(fragment)) {
+      this._seenDialogue = true
+    }
+  }
+
+  getCompleteText(chunkCount: number = this.chunks.length): string {
+    const count = Math.min(chunkCount, this.chunks.length)
+    if (count === 0) return ''
+    if (count === 1) return this.chunks[0]
+    return count === this.chunks.length ? this.chunks.join('') : this.chunks.slice(0, count).join('')
+  }
+
+  push(chunk: Uint8Array): { completeText: string; newComplete: string; hasRenderablePrefix: boolean } {
     const combined = this.leftover + this.decoder.decode(chunk, { stream: true })
     const lastNewline = Math.max(combined.lastIndexOf('\n'), combined.lastIndexOf('\r'))
     if (lastNewline === -1) {
       this.leftover = combined
-      return { completeText: this.complete, newComplete: '' }
+      const endCount = this.chunks.length
+      const self = this
+      return {
+        newComplete: '',
+        hasRenderablePrefix: this.hasRenderablePrefix,
+        get completeText(): string {
+          return self.getCompleteText(endCount)
+        }
+      }
     }
 
     const newComplete = combined.slice(0, lastNewline + 1)
     this.leftover = combined.slice(lastNewline + 1)
-    this.complete += newComplete
-    return { completeText: this.complete, newComplete }
+    this.chunks.push(newComplete)
+    this.scanPrefixState(newComplete)
+    const endCount = this.chunks.length
+    const self = this
+    return {
+      newComplete,
+      hasRenderablePrefix: this.hasRenderablePrefix,
+      get completeText(): string {
+        return self.getCompleteText(endCount)
+      }
+    }
+  }
+
+  finishWithTail(): { content: string; tail: string } {
+    const tail = this.leftover + this.decoder.decode()
+    this.leftover = ''
+    if (tail) {
+      this.chunks.push(tail)
+      this.scanPrefixState(tail)
+    }
+    const content = this.chunks.length === 0 ? '' : this.chunks.length === 1 ? this.chunks[0] : this.chunks.join('')
+    this.chunks = []
+    return { content, tail }
   }
 
   finish(): string {
-    const tail = this.leftover + this.decoder.decode()
-    this.leftover = ''
-    this.complete += tail
-    return this.complete
+    return this.finishWithTail().content
   }
 }
 
 export const hasRenderableAssPrefix = (text: string): boolean => {
-  return /\[v4\+?\s*styles\]/i.test(text) && /\[events\]/i.test(text) && /^(dialogue|comment)\s*:/im.test(text)
+  return STYLES_PREFIX_RE.test(text) && EVENTS_PREFIX_RE.test(text) && DIALOGUE_PREFIX_RE.test(text)
 }
 
 export const collectAssFontNames = (fragment: string): string[] => {
@@ -358,6 +431,7 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
   const rangeConcurrency = options.rangeConcurrency ?? RANGE_CONCURRENCY
   const maxResumeAttempts = Math.max(0, options.maxResumeAttempts ?? DEFAULT_MAX_RESUME_ATTEMPTS)
   const fetchImpl = options.fetchImpl ?? fetch
+  const collectBytes = options.collectBytes !== false
   const timeout = new AbortController()
   const run = new AbortController()
   const timeoutId = setTimeout(() => timeout.abort(), options.timeoutMs)
@@ -403,6 +477,7 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
       return readResponseBytes(response, {
         maxBytes: options.maxBytes,
         label,
+        collectBytes,
         onChunk: (chunk) => emit(chunk, total)
       })
     }
@@ -442,16 +517,17 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
     const first = await readResponseBytes(probe, {
       maxBytes: options.maxBytes,
       label,
+      collectBytes,
       onChunk: (chunk) => emit(chunk, contentRange?.total ?? null)
     })
-    const pieces = [first]
+    const pieces: Uint8Array[] = collectBytes ? [first] : []
     const knownTotal = contentRange?.total ?? null
 
-    if (knownTotal != null && first.byteLength >= knownTotal) return first
+    if (knownTotal != null && offset >= knownTotal) return collectBytes ? first : new Uint8Array(0)
 
     if (knownTotal != null) {
-      const remaining = splitByteRanges(first.byteLength, knownTotal - 1, rangeChunkBytes)
-      if (remaining.length === 0) return first
+      const remaining = splitByteRanges(offset, knownTotal - 1, rangeChunkBytes)
+      if (remaining.length === 0) return collectBytes ? first : new Uint8Array(0)
 
       // Deliver ranges progressively in order as soon as each contiguous prefix arrives
       // instead of blocking on the slowest tail range.
@@ -465,7 +541,7 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
             const bytes = ready.get(nextToEmit)!
             ready.delete(nextToEmit)
             nextToEmit++
-            pieces.push(bytes)
+            if (collectBytes) pieces.push(bytes)
             await emit(bytes, knownTotal)
           }
         })
@@ -486,7 +562,7 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
         await flushReady()
       })
       await emitChain
-      return concatBytes(pieces)
+      return collectBytes ? concatBytes(pieces) : new Uint8Array(0)
     }
 
     while (offset < options.maxBytes) {
@@ -507,17 +583,19 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
         throw new AssetLimitError(label)
       }
 
+      const beforeOffset = offset
       const chunk = await readResponseBytes(response, {
         maxBytes: options.maxBytes - offset,
         label,
+        collectBytes,
         onChunk: (part) => emit(part, nextRange?.total ?? null)
       })
-      if (chunk.byteLength === 0) break
-      pieces.push(chunk)
+      if (offset === beforeOffset) break
+      if (collectBytes) pieces.push(chunk)
       if (nextRange?.total != null && offset >= nextRange.total) break
     }
 
-    return concatBytes(pieces)
+    return collectBytes ? concatBytes(pieces) : new Uint8Array(0)
   }
 
   const fetchStreamingWithResume = async (): Promise<Uint8Array> => {
@@ -576,14 +654,14 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
           expectedLength: expectedTotal,
           identityEncoding,
           label,
-          pieces,
+          pieces: collectBytes ? pieces : undefined,
           onPart: async (chunk) => {
             const chunkOffset = bytesRead
             bytesRead += chunk.byteLength
             await emitAt(chunk, chunkOffset, expectedTotal)
           }
         })
-        return concatBytes(pieces)
+        return collectBytes ? concatBytes(pieces) : new Uint8Array(0)
       } catch (error) {
         if (
           error instanceof AssetLimitError ||
@@ -678,7 +756,7 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
                 expectedLength: expectedSegmentLength,
                 identityEncoding: true,
                 label,
-                pieces,
+                pieces: collectBytes ? pieces : undefined,
                 onPart: async (chunk) => {
                   const chunkOffset = bytesRead
                   bytesRead += chunk.byteLength
@@ -692,7 +770,7 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
                 )
                 continue
               }
-              return concatBytes(pieces)
+              return collectBytes ? concatBytes(pieces) : new Uint8Array(0)
             } catch (resumeReadError) {
               if (
                 resumeReadError instanceof AssetLimitError ||

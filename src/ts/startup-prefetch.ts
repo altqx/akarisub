@@ -3,6 +3,7 @@ export type SettledResult<T> = { ok: true; value: T } | { ok: false; error: unkn
 export interface StartupSubtitleResult {
   content: string
   emittedPartialReady: boolean
+  fontsScanned?: boolean
 }
 
 export interface StartupFallbackFontInput {

@@ -14,6 +14,7 @@
 #include <wasm_simd128.h>
 
 #ifdef __EMSCRIPTEN_PTHREADS__
+#include <atomic>
 #include <pthread.h>
 #define AKARISUB_HAS_PTHREADS 1
 #else
@@ -55,6 +56,30 @@ public:
 
     free(buffer);
     buffer = malloc(new_size);
+    if (buffer) {
+      size = new_size;
+    } else
+      size = 0;
+    lessen_counter = 0;
+    return buffer;
+  }
+
+  // Returned memory is zero-initialized on allocation; callers that reuse
+  // the buffer must clear any regions they modified back to zero before returning.
+  void *takeZeroed(size_t new_size) {
+    if (size >= new_size) {
+      if (size >= 1.3 * new_size) {
+        lessen_counter++;
+      } else {
+        lessen_counter = 0;
+      }
+      if (lessen_counter < 128) {
+        return buffer;
+      }
+    }
+
+    free(buffer);
+    buffer = calloc(1, new_size);
     if (buffer) {
       size = new_size;
     } else
@@ -354,27 +379,274 @@ static std::string getPrimaryFallbackFamily(const std::string &fonts) {
   return std::string();
 }
 
+#if AKARISUB_HAS_PTHREADS
+class PersistentPool {
+public:
+  // Up to 3 persistent workers + caller thread = 4 total threads (fits PTHREAD_POOL_SIZE=4).
+  static constexpr int MAX_WORKERS = 3;
+  typedef void (*TaskFn)(void *ctx, unsigned index);
+
+private:
+  struct WorkerArg {
+    PersistentPool *pool;
+    int id;
+    uint64_t initialGen;
+  };
+
+  pthread_mutex_t m_mutex;
+  pthread_cond_t m_workCond;
+  pthread_cond_t m_doneCond;
+  pthread_t m_threads[MAX_WORKERS];
+  WorkerArg m_workerArgs[MAX_WORKERS];
+  int m_startedWorkers;
+  bool m_shutdown;
+  bool m_initialized;
+  bool m_inDispatch;
+
+  TaskFn m_taskFn;
+  void *m_taskCtx;
+  unsigned m_taskCount;
+  std::atomic<unsigned> m_nextIndex;
+  int m_activeWorkers;
+  int m_remainingWorkers;
+  uint64_t m_generation;
+
+  static void *workerEntry(void *rawArg) {
+    WorkerArg *arg = static_cast<WorkerArg *>(rawArg);
+    arg->pool->workerLoop(arg->id, arg->initialGen);
+    return NULL;
+  }
+
+  void workerLoop(int id, uint64_t seenGen) {
+    pthread_mutex_lock(&m_mutex);
+    for (;;) {
+      while (!m_shutdown && m_generation == seenGen) {
+        pthread_cond_wait(&m_workCond, &m_mutex);
+      }
+      if (m_shutdown)
+        break;
+      seenGen = m_generation;
+      if (id >= m_activeWorkers)
+        continue;
+
+      TaskFn fn = m_taskFn;
+      void *ctx = m_taskCtx;
+      unsigned count = m_taskCount;
+      pthread_mutex_unlock(&m_mutex);
+
+      for (;;) {
+        unsigned idx = m_nextIndex.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= count)
+          break;
+        fn(ctx, idx);
+      }
+
+      pthread_mutex_lock(&m_mutex);
+      if (--m_remainingWorkers == 0) {
+        pthread_cond_signal(&m_doneCond);
+      }
+    }
+    pthread_mutex_unlock(&m_mutex);
+  }
+
+  void ensureWorkersLocked(int neededWorkers) {
+    if (neededWorkers > MAX_WORKERS)
+      neededWorkers = MAX_WORKERS;
+    while (m_startedWorkers < neededWorkers) {
+      int id = m_startedWorkers;
+      m_workerArgs[id].pool = this;
+      m_workerArgs[id].id = id;
+      m_workerArgs[id].initialGen = m_generation;
+      if (pthread_create(&m_threads[id], NULL, workerEntry, &m_workerArgs[id]) != 0)
+        break;
+      m_startedWorkers++;
+    }
+  }
+
+public:
+  PersistentPool()
+      : m_startedWorkers(0),
+        m_shutdown(false),
+        m_initialized(false),
+        m_inDispatch(false),
+        m_taskFn(NULL),
+        m_taskCtx(NULL),
+        m_taskCount(0),
+        m_nextIndex(0),
+        m_activeWorkers(0),
+        m_remainingWorkers(0),
+        m_generation(0) {
+    if (pthread_mutex_init(&m_mutex, NULL) != 0)
+      return;
+    if (pthread_cond_init(&m_workCond, NULL) != 0) {
+      pthread_mutex_destroy(&m_mutex);
+      return;
+    }
+    if (pthread_cond_init(&m_doneCond, NULL) != 0) {
+      pthread_cond_destroy(&m_workCond);
+      pthread_mutex_destroy(&m_mutex);
+      return;
+    }
+    m_initialized = true;
+  }
+
+  ~PersistentPool() {
+    shutdown();
+    if (m_initialized) {
+      pthread_cond_destroy(&m_doneCond);
+      pthread_cond_destroy(&m_workCond);
+      pthread_mutex_destroy(&m_mutex);
+      m_initialized = false;
+    }
+  }
+
+  PersistentPool(const PersistentPool &) = delete;
+  PersistentPool &operator=(const PersistentPool &) = delete;
+
+  int dispatch(TaskFn fn, void *ctx, unsigned count, int maxThreads) {
+    if (!fn || count == 0)
+      return 0;
+    if (!m_initialized || m_inDispatch || maxThreads <= 1 || count <= 1) {
+      for (unsigned i = 0; i < count; ++i)
+        fn(ctx, i);
+      return 0;
+    }
+
+    int desiredWorkers = maxThreads - 1;
+    if (desiredWorkers > MAX_WORKERS)
+      desiredWorkers = MAX_WORKERS;
+    if (static_cast<unsigned>(desiredWorkers) > count - 1)
+      desiredWorkers = static_cast<int>(count - 1);
+
+    pthread_mutex_lock(&m_mutex);
+    if (m_shutdown) {
+      pthread_mutex_unlock(&m_mutex);
+      for (unsigned i = 0; i < count; ++i)
+        fn(ctx, i);
+      return 0;
+    }
+
+    ensureWorkersLocked(desiredWorkers);
+    int workersToUse = MIN(m_startedWorkers, desiredWorkers);
+    if (workersToUse <= 0) {
+      pthread_mutex_unlock(&m_mutex);
+      for (unsigned i = 0; i < count; ++i)
+        fn(ctx, i);
+      return 0;
+    }
+
+    m_inDispatch = true;
+    m_taskFn = fn;
+    m_taskCtx = ctx;
+    m_taskCount = count;
+    m_nextIndex.store(0, std::memory_order_relaxed);
+    m_activeWorkers = workersToUse;
+    m_remainingWorkers = workersToUse;
+    m_generation++;
+    pthread_cond_broadcast(&m_workCond);
+    pthread_mutex_unlock(&m_mutex);
+
+    for (;;) {
+      unsigned idx = m_nextIndex.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= count)
+        break;
+      fn(ctx, idx);
+    }
+
+    pthread_mutex_lock(&m_mutex);
+    while (m_remainingWorkers > 0) {
+      pthread_cond_wait(&m_doneCond, &m_mutex);
+    }
+    m_taskFn = NULL;
+    m_taskCtx = NULL;
+    m_taskCount = 0;
+    m_activeWorkers = 0;
+    m_inDispatch = false;
+    pthread_mutex_unlock(&m_mutex);
+    return 0;
+  }
+
+  void shutdown() {
+    if (!m_initialized)
+      return;
+    pthread_mutex_lock(&m_mutex);
+    while (m_remainingWorkers > 0) {
+      pthread_cond_wait(&m_doneCond, &m_mutex);
+    }
+    int count = m_startedWorkers;
+    if (count == 0) {
+      pthread_mutex_unlock(&m_mutex);
+      return;
+    }
+    m_shutdown = true;
+    pthread_cond_broadcast(&m_workCond);
+    pthread_mutex_unlock(&m_mutex);
+
+    for (int i = 0; i < count; ++i) {
+      pthread_join(m_threads[i], NULL);
+    }
+
+    pthread_mutex_lock(&m_mutex);
+    m_startedWorkers = 0;
+    m_shutdown = false;
+    pthread_mutex_unlock(&m_mutex);
+  }
+};
+#endif
+
 class AkariSub {
 private:
   ReusableBuffer m_buffer;
   ReusableBuffer m_blendScratch[MAX_BLEND_STORAGES];
+  ReusableBuffer m_blendRowBounds[MAX_BLEND_STORAGES];
   RenderBlendStorage m_blendParts[MAX_BLEND_STORAGES];
   bool drop_animations;
   bool adaptive_blend_layouts;
   int blend_threads;
+#if AKARISUB_HAS_PTHREADS
+  PersistentPool m_pool;
 
-  struct BlendJob {
+  struct BlendBatch {
     AkariSub *self;
-    BoundingBox rect;
+    const BoundingBox *boxes;
+    const int *jobBoxes;
     ASS_Image *img;
-    int storageIndex;
-    RenderResult *result;
+    RenderResult **parts;
   };
 
-  static void *blendJobEntry(void *arg) {
-    BlendJob *job = static_cast<BlendJob *>(arg);
-    job->result = job->self->renderBlendPart(job->rect, job->img, job->storageIndex);
-    return NULL;
+  static void blendBatchJobEntry(void *ctx, unsigned index) {
+    BlendBatch *batch = static_cast<BlendBatch *>(ctx);
+    int boxIdx = batch->jobBoxes[index];
+    batch->parts[index] = batch->self->renderBlendPart(
+        batch->boxes[boxIdx], batch->img, boxIdx);
+  }
+
+#ifdef LIBASS_HAS_FRAME_DISPATCH
+  static int frameDispatchCallback(void *opaque, ASS_FrameJob job,
+                                   void *jobs, unsigned count) {
+    AkariSub *self = static_cast<AkariSub *>(opaque);
+    if (!self || !job || count == 0)
+      return 0;
+    if (self->blend_threads <= 1 || count <= 1) {
+      for (unsigned i = 0; i < count; ++i)
+        job(jobs, i);
+      return 0;
+    }
+    return self->m_pool.dispatch(job, jobs, count, self->blend_threads);
+  }
+#endif
+#endif
+
+  void syncFrameDispatch() {
+#if AKARISUB_HAS_PTHREADS && defined(LIBASS_HAS_FRAME_DISPATCH)
+    if (!ass_renderer)
+      return;
+    if (blend_threads > 1) {
+      ass_set_frame_dispatch(ass_renderer, frameDispatchCallback, this);
+    } else {
+      ass_set_frame_dispatch(ass_renderer, NULL, NULL);
+    }
+#endif
   }
   int scanned_events; // next unscanned event index
   ASS_Library *ass_library;
@@ -426,11 +698,18 @@ public:
       exit(3);
     }
     ass_set_extract_fonts(ass_library, true);
+    syncFrameDispatch();
 
     resizeCanvas(canvas_w, canvas_h, canvas_w, canvas_h);
 
     reloadFonts();
     m_buffer.clear();
+  }
+
+  ~AkariSub() {
+    quitLibrary();
+    free((void *)defaultFont);
+    defaultFont = NULL;
   }
 
   void setLogLevel(int level) { log_level = level; }
@@ -452,6 +731,7 @@ public:
     value = 1;
 #endif
     blend_threads = value;
+    syncFrameDispatch();
   }
 
   int getBlendThreads() const { return blend_threads; }
@@ -715,9 +995,26 @@ public:
 
   void quitLibrary() {
     removeTrack();
-    ass_renderer_done(ass_renderer);
-    ass_library_done(ass_library);
+    if (ass_renderer) {
+#if AKARISUB_HAS_PTHREADS && defined(LIBASS_HAS_FRAME_DISPATCH)
+      ass_set_frame_dispatch(ass_renderer, NULL, NULL);
+#endif
+      ass_renderer_done(ass_renderer);
+      ass_renderer = NULL;
+    }
+    if (ass_library) {
+      ass_library_done(ass_library);
+      ass_library = NULL;
+    }
+#if AKARISUB_HAS_PTHREADS
+    m_pool.shutdown();
+#endif
     m_buffer.clear();
+    for (int i = 0; i < MAX_BLEND_STORAGES; i++) {
+      m_blendScratch[i].clear();
+      m_blendRowBounds[i].clear();
+      m_blendParts[i].buf.clear();
+    }
   }
 
   void setDefaultFont(const std::string &name) {
@@ -1060,34 +1357,9 @@ public:
 
 #if AKARISUB_HAS_PTHREADS
     if (blend_threads > 1 && jobCount > 1) {
-      BlendJob jobs[MAX_BLEND_STORAGES];
-      pthread_t threads[MAX_BLEND_STORAGES];
-      bool started[MAX_BLEND_STORAGES];
-      const int workers = MIN(blend_threads, jobCount);
-      for (int i = 0; i < jobCount; i++) {
-        jobs[i].self = this;
-        jobs[i].rect = boxes[jobBoxes[i]];
-        jobs[i].img = img;
-        jobs[i].storageIndex = jobBoxes[i];
-        jobs[i].result = NULL;
-        started[i] = false;
-      }
-      for (int i = 1; i < workers; i++) {
-        if (pthread_create(&threads[i], NULL, blendJobEntry, &jobs[i]) == 0) {
-          started[i] = true;
-        } else {
-          jobs[i].result = renderBlendPart(jobs[i].rect, jobs[i].img, jobs[i].storageIndex);
-        }
-      }
-      jobs[0].result = renderBlendPart(jobs[0].rect, jobs[0].img, jobs[0].storageIndex);
-      for (int i = workers; i < jobCount; i++)
-        jobs[i].result = renderBlendPart(jobs[i].rect, jobs[i].img, jobs[i].storageIndex);
-      for (int i = 1; i < workers; i++) {
-        if (started[i])
-          pthread_join(threads[i], NULL);
-      }
-      for (int i = 0; i < jobCount; i++)
-        parts[i] = jobs[i].result;
+      BlendBatch batch = {this, boxes, jobBoxes, img, parts};
+      m_pool.dispatch(blendBatchJobEntry, &batch, static_cast<unsigned>(jobCount),
+                      blend_threads);
     } else
 #endif
     {
@@ -1133,17 +1405,50 @@ public:
     const size_t part_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
     if (part_pixels > MAX_BLEND_PART_PIXELS)
       return NULL;
+
+    RenderBlendStorage *storage =
+        storageIndex >= 0 && storageIndex < MAX_BLEND_STORAGES
+            ? &m_blendParts[storageIndex]
+            : NULL;
+    if (storage == NULL || storage->taken) {
+      printf("AkariSub: cannot get a buffer for rendering part!\n");
+      return NULL;
+    }
+
+    const size_t needed = sizeof(unsigned int) * part_pixels;
+    unsigned int *result = (unsigned int *)storage->buf.take(needed);
+    if (result == NULL) {
+      printf("AkariSub: cannot make a buffer for rendering part!\n");
+      return NULL;
+    }
+
+    int *row_bounds = (int *)m_blendRowBounds[storageIndex].take(
+        static_cast<size_t>(height) * 2 * sizeof(int));
+    if (row_bounds == NULL) {
+      fprintf(stderr, "AkariSub: cannot allocate row bounds for blending\n");
+      return NULL;
+    }
+
     const size_t buffer_size = part_pixels * 4 * sizeof(float);
-    ReusableBuffer &scratch =
-        storageIndex >= 0 && storageIndex < MAX_BLEND_STORAGES ? m_blendScratch[storageIndex]
-                                                               : m_buffer;
-    float *buf = (float *)scratch.take(buffer_size);
+    float *buf = (float *)m_blendScratch[storageIndex].takeZeroed(buffer_size);
     if (buf == NULL) {
       fprintf(stderr, "AkariSub: cannot allocate buffer for blending\n");
       return NULL;
     }
+    storage->taken = true;
 
-    memset(buf, 0, buffer_size);
+    int *row_min_x = row_bounds;
+    int *row_max_x = row_bounds + height;
+    for (int y = 0; y < height; ++y) {
+      row_min_x[y] = width;
+      row_max_x[y] = -1;
+    }
+
+    // Hoisted LUT reused across consecutive large bitmaps with the same color.
+    float lut_rgba[256][4] __attribute__((aligned(16)));
+    float lut_inv_rgba[256][4] __attribute__((aligned(16)));
+    bool lut_valid = false;
+    uint32_t lut_color = 0;
 
     for (ASS_Image *cur = img; cur != NULL; cur = cur->next) {
       int curx_abs = cur->dst_x, cury_abs = cur->dst_y;
@@ -1182,112 +1487,183 @@ public:
       if (render_w <= 0 || render_h <= 0)
         continue;
 
-      unsigned char *bitmap = cur->bitmap;
-
-      float normalized_a = a * INV_255;
-      float r = ((cur->color >> 24) & 0xFF) * INV_255;
-      float g = ((cur->color >> 16) & 0xFF) * INV_255;
-      float b_val = ((cur->color >> 8) & 0xFF) * INV_255;
-      float a_factor = normalized_a * INV_255;
-
-      // The LUT is laid out as RGBA vectors so each pixel blends with one
-      // SIMD multiply-add over all four channels.
-      float lut_rgba[256][4] __attribute__((aligned(16)));
-      float lut_inv_rgba[256][4] __attribute__((aligned(16)));
-      for (int i = 0; i < 256; ++i) {
-        float pix_alpha = i * a_factor;
-        float inv_pix_alpha = 1.0f - pix_alpha;
-        lut_rgba[i][0] = r * pix_alpha;
-        lut_rgba[i][1] = g * pix_alpha;
-        lut_rgba[i][2] = b_val * pix_alpha;
-        lut_rgba[i][3] = pix_alpha;
-        lut_inv_rgba[i][0] = inv_pix_alpha;
-        lut_inv_rgba[i][1] = inv_pix_alpha;
-        lut_inv_rgba[i][2] = inv_pix_alpha;
-        lut_inv_rgba[i][3] = inv_pix_alpha;
+      const int span_end = dst_x + render_w - 1;
+      for (int y = 0; y < render_h; ++y) {
+        const int row = dst_y + y;
+        if (dst_x < row_min_x[row])
+          row_min_x[row] = dst_x;
+        if (span_end > row_max_x[row])
+          row_max_x[row] = span_end;
       }
 
-      for (int y = 0; y < render_h; y++) {
-        int buf_line_start = (dst_y + y) * width + dst_x;
-        unsigned char *bitmap_row = bitmap + (src_y_off + y) * curs + src_x_off;
+      unsigned char *bitmap = cur->bitmap;
+      const int64_t area = static_cast<int64_t>(render_w) * static_cast<int64_t>(render_h);
 
-        for (int x = 0; x < render_w;) {
-          unsigned char mask = bitmap_row[x];
-          if (mask == 0) {
-            if (x + 4 <= render_w) {
-              uint32_t mask4;
-              memcpy(&mask4, bitmap_row + x, sizeof(mask4));
-              if (mask4 == 0) {
-                x += 4;
-                continue;
-              }
-            }
-            ++x;
-            continue; // Early exit for transparent pixels
+      if (area >= 512) {
+        if (!lut_valid || lut_color != cur->color) {
+          float normalized_a = a * INV_255;
+          float r = ((cur->color >> 24) & 0xFF) * INV_255;
+          float g = ((cur->color >> 16) & 0xFF) * INV_255;
+          float b_val = ((cur->color >> 8) & 0xFF) * INV_255;
+          float a_factor = normalized_a * INV_255;
+
+          // The LUT is laid out as RGBA vectors so each pixel blends with one
+          // SIMD multiply-add over all four channels.
+          for (int i = 0; i < 256; ++i) {
+            float pix_alpha = i * a_factor;
+            float inv_pix_alpha = 1.0f - pix_alpha;
+            lut_rgba[i][0] = r * pix_alpha;
+            lut_rgba[i][1] = g * pix_alpha;
+            lut_rgba[i][2] = b_val * pix_alpha;
+            lut_rgba[i][3] = pix_alpha;
+            lut_inv_rgba[i][0] = inv_pix_alpha;
+            lut_inv_rgba[i][1] = inv_pix_alpha;
+            lut_inv_rgba[i][2] = inv_pix_alpha;
+            lut_inv_rgba[i][3] = inv_pix_alpha;
           }
+          lut_color = cur->color;
+          lut_valid = true;
+        }
 
-          int buf_idx = (buf_line_start + x) << 2;
+        for (int y = 0; y < render_h; y++) {
+          size_t buf_line_start =
+              static_cast<size_t>(dst_y + y) * static_cast<size_t>(width) +
+              static_cast<size_t>(dst_x);
+          unsigned char *bitmap_row = bitmap + (src_y_off + y) * curs + src_x_off;
 
-          // buf = contrib + buf * (1 - pix_alpha), all four channels at once
-          v128_t contrib = wasm_v128_load(lut_rgba[mask]);
-          v128_t inv_alpha = wasm_v128_load(lut_inv_rgba[mask]);
-          v128_t cur = wasm_v128_load(buf + buf_idx);
-          wasm_v128_store(buf + buf_idx,
-                          wasm_f32x4_add(contrib, wasm_f32x4_mul(cur, inv_alpha)));
-          ++x;
+          for (int x = 0; x < render_w;) {
+            unsigned char mask = bitmap_row[x];
+            if (mask == 0) {
+              while (x + 16 <= render_w &&
+                     !wasm_v128_any_true(wasm_v128_load(bitmap_row + x))) {
+                x += 16;
+              }
+              if (x < render_w && bitmap_row[x] == 0) {
+                if (x + 4 <= render_w) {
+                  uint32_t mask4;
+                  memcpy(&mask4, bitmap_row + x, sizeof(mask4));
+                  if (mask4 == 0) {
+                    x += 4;
+                    continue;
+                  }
+                }
+                ++x;
+              }
+              continue; // Early exit for transparent pixels
+            }
+
+            size_t buf_idx = (buf_line_start + static_cast<size_t>(x)) << 2;
+
+            // buf = contrib + buf * (1 - pix_alpha), all four channels at once
+            v128_t contrib = wasm_v128_load(lut_rgba[mask]);
+            v128_t inv_alpha = wasm_v128_load(lut_inv_rgba[mask]);
+            v128_t cur_v = wasm_v128_load(buf + buf_idx);
+            wasm_v128_store(buf + buf_idx,
+                            wasm_f32x4_add(contrib, wasm_f32x4_mul(cur_v, inv_alpha)));
+            ++x;
+          }
+        }
+      } else {
+        float normalized_a = a * INV_255;
+        float r = ((cur->color >> 24) & 0xFF) * INV_255;
+        float g = ((cur->color >> 16) & 0xFF) * INV_255;
+        float b_val = ((cur->color >> 8) & 0xFF) * INV_255;
+        float a_factor = normalized_a * INV_255;
+        const v128_t v_color = wasm_f32x4_make(r, g, b_val, 1.0f);
+
+        for (int y = 0; y < render_h; y++) {
+          size_t buf_line_start =
+              static_cast<size_t>(dst_y + y) * static_cast<size_t>(width) +
+              static_cast<size_t>(dst_x);
+          unsigned char *bitmap_row = bitmap + (src_y_off + y) * curs + src_x_off;
+
+          for (int x = 0; x < render_w;) {
+            unsigned char mask = bitmap_row[x];
+            if (mask == 0) {
+              while (x + 16 <= render_w &&
+                     !wasm_v128_any_true(wasm_v128_load(bitmap_row + x))) {
+                x += 16;
+              }
+              if (x < render_w && bitmap_row[x] == 0) {
+                if (x + 4 <= render_w) {
+                  uint32_t mask4;
+                  memcpy(&mask4, bitmap_row + x, sizeof(mask4));
+                  if (mask4 == 0) {
+                    x += 4;
+                    continue;
+                  }
+                }
+                ++x;
+              }
+              continue; // Early exit for transparent pixels
+            }
+
+            size_t buf_idx = (buf_line_start + static_cast<size_t>(x)) << 2;
+            float pix_alpha = static_cast<float>(mask) * a_factor;
+            v128_t contrib = wasm_f32x4_mul(v_color, wasm_f32x4_splat(pix_alpha));
+            v128_t inv_alpha = wasm_f32x4_splat(1.0f - pix_alpha);
+            v128_t cur_v = wasm_v128_load(buf + buf_idx);
+            wasm_v128_store(buf + buf_idx,
+                            wasm_f32x4_add(contrib, wasm_f32x4_mul(cur_v, inv_alpha)));
+            ++x;
+          }
         }
       }
     }
 
-    size_t needed = sizeof(unsigned int) * part_pixels;
-    RenderBlendStorage *storage =
-        storageIndex >= 0 && storageIndex < MAX_BLEND_STORAGES
-            ? &m_blendParts[storageIndex]
-            : NULL;
-    if (storage == NULL || storage->taken) {
-      printf("AkariSub: cannot get a buffer for rendering part!\n");
-      return NULL;
-    }
-
-    unsigned int *result = (unsigned int *)storage->buf.take(needed);
-    if (result == NULL) {
-      printf("AkariSub: cannot make a buffer for rendering part!\n");
-      return NULL;
-    }
-    storage->taken = true;
-
-    const size_t total_pixels = part_pixels;
     // Preserve every contribution that rounds to a visible 8-bit alpha.
     // A higher cutoff truncates the low-coverage edge of libass blur masks.
     const float MIN_ALPHA_THRESHOLD = 0.5f / 255.0f;
 
     const v128_t v_zero = wasm_f32x4_splat(0.0f);
-    const v128_t v_one = wasm_f32x4_splat(1.0f);
     const v128_t v_255 = wasm_f32x4_splat(255.0f);
     const v128_t v_half = wasm_f32x4_splat(0.5f);
 
-    for (size_t i = 0; i < total_pixels; i++) {
-      size_t buf_coord = i << 2;
-      float alpha = buf[buf_coord + 3];
+    for (int y = 0; y < height; ++y) {
+      unsigned int *out_row = result + static_cast<size_t>(y) * static_cast<size_t>(width);
+      int min_x = row_min_x[y];
+      int max_x = row_max_x[y];
+      if (max_x < min_x) {
+        memset(out_row, 0, static_cast<size_t>(width) * sizeof(unsigned int));
+        continue;
+      }
 
-      if (alpha >= MIN_ALPHA_THRESHOLD) {
-        // un-multiply RGB (alpha lane scales by 1), scale to 0-255 with
-        // rounding, then narrow the four lanes to RGBA bytes. The final
-        // saturating narrows clamp to u8.
-        float inv_alpha = 1.0f / alpha;
-        v128_t v = wasm_f32x4_mul(
-            wasm_v128_load(buf + buf_coord),
-            wasm_f32x4_make(inv_alpha, inv_alpha, inv_alpha, 1.0f));
-        v = wasm_f32x4_add(wasm_f32x4_mul(v, v_255), v_half);
-        v128_t u = wasm_i32x4_trunc_sat_f32x4(v);
-        v128_t n16 = wasm_i16x8_narrow_i32x4(u, u);
-        v128_t n8 = wasm_u8x16_narrow_i16x8(n16, n16);
-        result[i] = (unsigned int)wasm_i32x4_extract_lane(n8, 0);
-      } else {
-        // The reusable output plane is not zero-initialized. Overwrite every
-        // transparent pixel explicitly so stale bytes can never escape while
-        // avoiding a second full-plane memory pass before this loop.
-        result[i] = 0;
+      if (min_x > 0) {
+        memset(out_row, 0, static_cast<size_t>(min_x) * sizeof(unsigned int));
+      }
+
+      float *buf_row = buf + (static_cast<size_t>(y) * static_cast<size_t>(width) << 2);
+      for (int x = min_x; x <= max_x; ++x) {
+        float *px = buf_row + (static_cast<size_t>(x) << 2);
+        float alpha = px[3];
+
+        if (alpha >= MIN_ALPHA_THRESHOLD) {
+          // un-multiply RGB (alpha lane scales by 1), scale to 0-255 with
+          // rounding, then narrow the four lanes to RGBA bytes. The final
+          // saturating narrows clamp to u8.
+          float inv_alpha = 1.0f / alpha;
+          v128_t v = wasm_f32x4_mul(
+              wasm_v128_load(px),
+              wasm_f32x4_make(inv_alpha, inv_alpha, inv_alpha, 1.0f));
+          v = wasm_f32x4_add(wasm_f32x4_mul(v, v_255), v_half);
+          v128_t u = wasm_i32x4_trunc_sat_f32x4(v);
+          v128_t n16 = wasm_i16x8_narrow_i32x4(u, u);
+          v128_t n8 = wasm_u8x16_narrow_i16x8(n16, n16);
+          out_row[x] = (unsigned int)wasm_i32x4_extract_lane(n8, 0);
+          // Clear touched float scratch back to zero so the retained buffer
+          // starts pre-zeroed on the next frame without a full-plane memset.
+          wasm_v128_store(px, v_zero);
+        } else {
+          out_row[x] = 0;
+          if (alpha != 0.0f) {
+            wasm_v128_store(px, v_zero);
+          }
+        }
+      }
+
+      int tail = width - 1 - max_x;
+      if (tail > 0) {
+        memset(out_row + max_x + 1, 0, static_cast<size_t>(tail) * sizeof(unsigned int));
       }
     }
 

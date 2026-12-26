@@ -132,6 +132,35 @@ describe('ASS stream decoder', () => {
       'Roboto'
     ])
   })
+
+  test('tracks renderable prefix incrementally across delayed [Events] after a large [Fonts] block', () => {
+    const header =
+      '[Script Info]\nTitle: delayed\n[V4+ Styles]\nFormat: Name, Fontname\nStyle: Default,Arial\n[Fonts]\nfontname: test.ttf\n'
+    const fontsBlock = ('!' .repeat(80) + '\n').repeat(4000) // ~324 KB embedded font block
+    const events =
+      '[Events]\nFormat: Layer, Start, End, Style, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,Hello\nDialogue: 0,0:00:01.00,0:00:02.00,Default,Tail'
+    const full = header + fontsBlock + events
+    const bytes = encoder.encode(full)
+
+    const decoder = new AssStreamDecoder()
+    let readyAtChunk = -1
+    const chunkSize = 4096
+    let chunkIndex = 0
+    for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
+      const res = decoder.push(bytes.subarray(offset, Math.min(offset + chunkSize, bytes.byteLength)))
+      if (readyAtChunk === -1 && res.hasRenderablePrefix) {
+        readyAtChunk = chunkIndex
+        expect(hasRenderableAssPrefix(decoder.getCompleteText())).toBe(true)
+      }
+      chunkIndex++
+    }
+
+    expect(readyAtChunk).toBeGreaterThan(70)
+    expect(decoder.hasRenderablePrefix).toBe(true)
+    const { content, tail } = decoder.finishWithTail()
+    expect(tail).toBe('Dialogue: 0,0:00:01.00,0:00:02.00,Default,Tail')
+    expect(content).toBe(full)
+  })
 })
 
 describe('fetchBoundedAsset (default streaming GET)', () => {
@@ -1000,5 +1029,28 @@ describe('fetchBoundedAsset (explicit preferRange mode)', () => {
       }) as typeof fetch
     })
     expect(bytes).toEqual(file)
+  })
+
+  test('streams chunks in order without retaining raw bytes when collectBytes is false', async () => {
+    const file = encoder.encode('chunk-0\n'.repeat(200))
+    const received: Uint8Array[] = []
+    const offsets: number[] = []
+
+    const returned = await fetchBoundedAsset('https://cdn.example/sub.ass', {
+      maxBytes: 10_000,
+      timeoutMs: 1000,
+      rangeChunkBytes: 256,
+      rangeConcurrency: 4,
+      collectBytes: false,
+      fetchImpl: rangedFetch(file),
+      onChunk: (chunk, info) => {
+        received.push(chunk.slice())
+        offsets.push(info.offset)
+      }
+    })
+
+    expect(returned.byteLength).toBe(0)
+    expect(concatBytes(received)).toEqual(file)
+    expect([...offsets].sort((a, b) => a - b)).toEqual(offsets)
   })
 })
