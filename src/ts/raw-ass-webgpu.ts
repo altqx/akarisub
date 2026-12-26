@@ -1,7 +1,12 @@
 /// <reference types="@webgpu/types" />
 
 import { textureArrayLayerCap } from './gpu-budget'
-import { webgpuCanvasConfiguration, type CanvasColorSpace } from './color-space'
+import {
+  IDENTITY_COLOR_MATRIX,
+  webgpuCanvasConfiguration,
+  type CanvasColorSpace,
+  type ColorMatrix3
+} from './color-space'
 import {
   GPUUploadSource,
   RAW_ASS_ATLAS_INSTANCE_BYTES,
@@ -22,8 +27,9 @@ import {
 // akarisub_render_atlas_collect: x, y, w, h, bitmap ptr, color, stride, pad.
 const RAW_RRC_IMG_STRIDE = 8
 // Uniforms: resolution (vec2f) + pad, then the 256-entry byte table as
-// array<vec4f, 64>.
-const UNIFORM_BYTES = 16 + 256 * 4
+// array<vec4f, 64>, then a 3x3 color matrix (3 x vec4f = 48 bytes).
+const COLOR_MATRIX_OFFSET = 16 + 256 * 4
+const UNIFORM_BYTES = COLOR_MATRIX_OFFSET + 48
 const RECOVERY_DELAYS_MS = [0, 250, 1000]
 // A device lost this soon after creation counts as an early loss; after
 // MAX_EARLY_LOSSES of them in a row recovery stops instead of recreating
@@ -43,6 +49,7 @@ struct Uniforms {
   resolution: vec2f,
   _pad: vec2f,
   byteUnit: array<vec4f, 64>,
+  colorMatrix: mat3x3<f32>,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -85,10 +92,13 @@ fn vertexMain(
   output.destXY = destRect.xy;
   output.atlasInfo = atlasIn;
   output.texSize = dest.zw;
-  output.color = vec4f(
+  let rawRgb = vec3f(
     byteUnit((color >> 24u) & 255u),
     byteUnit((color >> 16u) & 255u),
-    byteUnit((color >> 8u) & 255u),
+    byteUnit((color >> 8u) & 255u)
+  );
+  output.color = vec4f(
+    clamp(uniforms.colorMatrix * rawRgb, vec3f(0.0), vec3f(1.0)),
     byteUnit(255u - (color & 255u))
   );
   return output;
@@ -119,14 +129,27 @@ const acquireDevice = async (): Promise<{ adapter: GPUAdapter; device: GPUDevice
   return { adapter, device: await adapter.requestDevice() }
 }
 
+const isConfirmedHardwareAdapter = (adapter: GPUAdapter): boolean => {
+  const legacyFlag = (adapter as GPUAdapter & { isFallbackAdapter?: boolean }).isFallbackAdapter
+  if (typeof legacyFlag === 'boolean') return !legacyFlag
+  const infoFlag = adapter.info?.isFallbackAdapter
+  if (typeof infoFlag === 'boolean') return !infoFlag
+  return false
+}
+
 /**
  * Draws one frame into a scratch OffscreenCanvas with `device` and reports
  * whether the device survived. Chromium without GPU compositing (e.g.
  * forced SwiftShader GL) loses a device within milliseconds of presenting a
  * WebGPU canvas; probing a scratch canvas first keeps the real canvas free
- * for the WebGL2 fallback.
+ * for the WebGL2 fallback. On confirmed hardware adapters, skip the extra
+ * 100 ms timer after `onSubmittedWorkDone()`.
  */
-const devicePresentsCanvas = async (device: GPUDevice, format: GPUTextureFormat): Promise<boolean> => {
+const devicePresentsCanvas = async (
+  device: GPUDevice,
+  format: GPUTextureFormat,
+  adapter: GPUAdapter
+): Promise<boolean> => {
   if (typeof OffscreenCanvas === 'undefined') return true
   let lost = false
   const lostSignal = device.lost.then(() => {
@@ -150,10 +173,10 @@ const devicePresentsCanvas = async (device: GPUDevice, format: GPUTextureFormat)
       })
       .end()
     device.queue.submit([encoder.finish()])
-    await Promise.race([
-      lostSignal,
-      device.queue.onSubmittedWorkDone().then(() => new Promise((resolve) => setTimeout(resolve, PRESENT_PROBE_MS)))
-    ])
+    const waitForPresent = isConfirmedHardwareAdapter(adapter)
+      ? device.queue.onSubmittedWorkDone().then(() => undefined)
+      : device.queue.onSubmittedWorkDone().then(() => new Promise<void>((resolve) => setTimeout(resolve, PRESENT_PROBE_MS)))
+    await Promise.race([lostSignal, waitForPresent])
   } catch {
     return false
   } finally {
@@ -197,6 +220,8 @@ export class RawASSImageWebGPURenderer {
   private _maxArrayLayers = 0
   private _resolution = new Float32Array(2)
   private _resolutionWritten = false
+  private _colorMatrix: ColorMatrix3 = IDENTITY_COLOR_MATRIX
+  private readonly _colorMatrixData = new Float32Array(12)
   private _width = 0
   private _height = 0
   private _colorSpace: CanvasColorSpace = 'srgb'
@@ -254,7 +279,7 @@ export class RawASSImageWebGPURenderer {
       device.destroy()
       return false
     }
-    if (!(await devicePresentsCanvas(device, navigator.gpu.getPreferredCanvasFormat()))) {
+    if (!(await devicePresentsCanvas(device, navigator.gpu.getPreferredCanvasFormat(), acquired.adapter))) {
       console.warn('[AkariSub] Worker WebGPU cannot present a canvas here; not using it')
       device.destroy()
       return false
@@ -311,6 +336,7 @@ export class RawASSImageWebGPURenderer {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     })
     device.queue.writeBuffer(this._uniformBuffer, 16, rawAssByteUnitTable())
+    this._writeColorMatrix()
 
     this._bindGroupLayout = device.createBindGroupLayout({
       entries: [
@@ -493,6 +519,32 @@ export class RawASSImageWebGPURenderer {
     this._colorSpace = colorSpace
     this._hdr = hdr
     this._configure()
+  }
+
+  /** Apply a 3x3 row-major YCbCr color-conversion matrix in the vertex shader. */
+  setColorMatrix(matrix: ColorMatrix3): void {
+    this._colorMatrix = matrix
+    this._writeColorMatrix()
+  }
+
+  private _writeColorMatrix(): void {
+    if (!this._device || !this._uniformBuffer) return
+    const m = this._colorMatrix
+    const u = this._colorMatrixData
+    // WGSL mat3x3<f32> is column-major with 16-byte column stride.
+    u[0] = m[0]
+    u[1] = m[3]
+    u[2] = m[6]
+    u[3] = 0
+    u[4] = m[1]
+    u[5] = m[4]
+    u[6] = m[7]
+    u[7] = 0
+    u[8] = m[2]
+    u[9] = m[5]
+    u[10] = m[8]
+    u[11] = 0
+    this._device.queue.writeBuffer(this._uniformBuffer, COLOR_MATRIX_OFFSET, u)
   }
 
   /** Grow-only R8 array texture holding at least width x height x layers. */

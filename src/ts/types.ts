@@ -556,6 +556,7 @@ export type WorkerOutboundMessage =
       framesDropped: number
       pendingRenders: number
     }
+  | { target: 'workerRenderer'; renderer: RendererType }
   | RenderMessage
 
 export interface WorkerInitMessage {
@@ -678,6 +679,7 @@ export type WorkerInboundMessage =
   | { target: 'getEventCount' }
   | { target: 'getStyleCount' }
   | { target: 'getColorSpace' }
+  | { target: 'colorMatrix'; matrix: readonly [number, number, number, number, number, number, number, number, number] | null }
 
 /** Metadata passed to `HTMLVideoElement.requestVideoFrameCallback`. */
 export interface VideoFrameCallbackMetadata {
