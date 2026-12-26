@@ -630,7 +630,7 @@ export default class AkariSub extends EventTarget {
         fullTrackWarmup: options.fullTrackWarmup ?? false,
         blockingFullTrackWarmup: options.blockingFullTrackWarmup ?? false,
         fullTrackWarmupStep: options.fullTrackWarmupStep ?? 1,
-        adaptiveBlendLayouts: options.adaptiveBlendLayouts ?? false,
+        adaptiveBlendLayouts: options.adaptiveBlendLayouts ?? true,
         cueTracking: resolveCueTracking(options.cueTracking),
         rawAssImageGpu,
         rawAssImageAtlas: options.rawAssImageAtlas ?? true,

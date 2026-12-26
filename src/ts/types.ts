@@ -421,7 +421,7 @@ export interface AkariSubOptions {
   blockingFullTrackWarmup?: boolean
   /** Step in seconds for fullTrackWarmup; lower values warm more frames (default: 1) */
   fullTrackWarmupStep?: number
-  /** Allow adaptive CPU preblend layouts for text-heavy frames (default: false) */
+  /** Allow adaptive CPU preblend layouts for text-heavy frames (default: true) */
   adaptiveBlendLayouts?: boolean
   /** Track active cues and emit cue enter/exit events (default: true). */
   cueTracking?: boolean
