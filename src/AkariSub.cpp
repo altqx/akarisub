@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <string>
 
 #include <emscripten.h>
@@ -84,6 +85,12 @@ static const size_t MAX_RENDER_BUFFER_BYTES = 256 * 1024 * 1024;
 static const size_t MAX_BLEND_PART_PIXELS =
     MAX_RENDER_BUFFER_BYTES / (4 * sizeof(float));
 static const size_t MAX_RETAINED_BLEND_SCRATCH_BYTES = 64 * 1024 * 1024;
+// Match worker MAX_FONT_BYTES so decompressed WOFF2 streams stay bounded.
+static const size_t MAX_ADMITTED_SFNT_BYTES = 32 * 1024 * 1024;
+
+static void releaseFontData(void *opaque) {
+  free(opaque);
+}
 
 // libass accepts integer milliseconds and treats event ranges as
 // Start <= now < Start + Duration. JavaScript seconds that came from an exact
@@ -379,6 +386,7 @@ private:
   int scanned_events; // next unscanned event index
   ASS_Library *ass_library;
   ASS_Renderer *ass_renderer;
+  FT_Library ft_library;
   bool debug;
 
   int canvas_w;
@@ -401,6 +409,7 @@ public:
     status = 0;
     ass_library = NULL;
     ass_renderer = NULL;
+    ft_library = nullptr;
     track = NULL;
     this->canvas_w = canvas_w;
     this->canvas_h = canvas_h;
@@ -432,6 +441,8 @@ public:
     reloadFonts();
     m_buffer.clear();
   }
+
+  ~AkariSub() { quitLibrary(); }
 
   void setLogLevel(int level) { log_level = level; }
 
@@ -715,8 +726,22 @@ public:
 
   void quitLibrary() {
     removeTrack();
-    ass_renderer_done(ass_renderer);
-    ass_library_done(ass_library);
+    if (ass_renderer) {
+      ass_renderer_done(ass_renderer);
+      ass_renderer = NULL;
+    }
+    if (ass_library) {
+      ass_library_done(ass_library);
+      ass_library = NULL;
+    }
+    if (ft_library) {
+      FT_Done_FreeType(ft_library);
+      ft_library = nullptr;
+    }
+    if (defaultFont) {
+      free((void *)defaultFont);
+      defaultFont = NULL;
+    }
     m_buffer.clear();
   }
 
@@ -765,22 +790,70 @@ public:
     }
   }
 
-  int addFont(const std::string &name, int data, unsigned long data_size) {
-    FT_Library library = nullptr;
+  int addFont(const std::string &name, int data, unsigned long data_size,
+              const char *dir_path = nullptr) {
+    char *raw_data = reinterpret_cast<char *>(static_cast<uintptr_t>(data));
     FT_Face face = nullptr;
     int accepted = 0;
-    if (data && data_size && FT_Init_FreeType(&library) == 0) {
-      if (FT_New_Memory_Face(library, reinterpret_cast<const FT_Byte *>(data), data_size, 0, &face) == 0) {
+    char *embedded_data = raw_data;
+    size_t embedded_size = static_cast<size_t>(data_size);
+
+    if (raw_data && data_size > 0 &&
+        data_size <= static_cast<unsigned long>(std::numeric_limits<int>::max())) {
+      if (!ft_library && FT_Init_FreeType(&ft_library) != 0)
+        ft_library = nullptr;
+      if (ft_library &&
+          FT_New_Memory_Face(ft_library,
+                             reinterpret_cast<const FT_Byte *>(raw_data),
+                             static_cast<FT_Long>(data_size), 0, &face) == 0) {
         accepted = 1;
+        // Single-face WOFF2 fonts are already Brotli-decompressed into an
+        // in-memory SFNT stream by FreeType during validation. Retain that
+        // SFNT for libass's embedded provider so reloadFonts() and
+        // ass_face_open() skip repeated Brotli decompression. Multi-face
+        // WOFF2 collections keep the original buffer so all faces remain
+        // accessible.
+        if (face->num_faces == 1 && face->stream && face->stream->base &&
+            face->stream->base != reinterpret_cast<const unsigned char *>(raw_data) &&
+            face->stream->size > 0 &&
+            face->stream->size <= MAX_ADMITTED_SFNT_BYTES) {
+          char *sfnt = static_cast<char *>(malloc(face->stream->size));
+          if (sfnt) {
+            memcpy(sfnt, face->stream->base, face->stream->size);
+            embedded_data = sfnt;
+            embedded_size = face->stream->size;
+          }
+        }
       }
     }
     if (face)
       FT_Done_Face(face);
-    if (library)
-      FT_Done_FreeType(library);
-    if (accepted)
-      ass_add_font(ass_library, name.c_str(), (char *)data, (size_t)data_size);
-    free((char *)data);
+
+    if (accepted) {
+      if (embedded_data != raw_data)
+        free(raw_data);
+      if (dir_path && dir_path[0]) {
+        mkdir(dir_path, 0777);
+        std::string file_path = std::string(dir_path) + "/font";
+        FILE *f = fopen(file_path.c_str(), "wb");
+        if (f) {
+          size_t written = fwrite(embedded_data, 1, embedded_size, f);
+          fclose(f);
+          if (written != embedded_size)
+            remove(file_path.c_str());
+        }
+      }
+#ifdef LIBASS_HAS_ADD_FONT_REF
+      ass_add_font_ref(ass_library, name.c_str(), embedded_data, embedded_size,
+                       releaseFontData, embedded_data);
+#else
+      ass_add_font(ass_library, name.c_str(), embedded_data,
+                   static_cast<int>(embedded_size));
+      free(embedded_data);
+#endif
+    } else {
+      free(raw_data);
+    }
     return accepted;
   }
 
@@ -1475,6 +1548,14 @@ EMSCRIPTEN_KEEPALIVE int akarisub_add_font(AkariSub *instance, const char *name,
     return 0;
   }
   return instance->addFont(name ? std::string(name) : std::string(), data, data_size);
+}
+
+EMSCRIPTEN_KEEPALIVE int akarisub_add_font_file(AkariSub *instance, const char *name, const char *dir_path, int data, unsigned long data_size) {
+  if (!instance) {
+    free((char *)data);
+    return 0;
+  }
+  return instance->addFont(name ? std::string(name) : std::string(), data, data_size, dir_path);
 }
 
 EMSCRIPTEN_KEEPALIVE void akarisub_reload_fonts(AkariSub *instance) {
