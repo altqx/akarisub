@@ -20,7 +20,7 @@
 #define AKARISUB_HAS_PTHREADS 0
 #endif
 
-int log_level = 3;
+int log_level = 1;
 
 class ReusableBuffer {
 private:
@@ -409,6 +409,7 @@ public:
     blend_threads = AKARISUB_HAS_PTHREADS ? 4 : 1;
     scanned_events = 0;
     this->debug = debug;
+    log_level = debug ? 3 : 1;
     // Disabled until the worker writes fonts into MEMFS (avoids empty fontconfig scan).
     useFontconfigProvider = false;
     defaultFont = copyString(df);
@@ -916,9 +917,11 @@ public:
   void removeAllEvents() { flushEvents(); }
 
   void setMemoryLimits(int glyph_limit, int bitmap_cache_limit) {
-    printf("AkariSub: setting total libass memory limits to: glyph=%d MiB, "
-           "bitmap cache=%d MiB\n",
-           glyph_limit, bitmap_cache_limit);
+    if (log_level >= 3) {
+      printf("AkariSub: setting total libass memory limits to: glyph=%d MiB, "
+             "bitmap cache=%d MiB\n",
+             glyph_limit, bitmap_cache_limit);
+    }
     ass_set_cache_limits(ass_renderer, glyph_limit, bitmap_cache_limit);
   }
 
@@ -1394,6 +1397,13 @@ EMSCRIPTEN_KEEPALIVE void akarisub_destroy(AkariSub *instance) {
   delete instance;
 }
 
+EMSCRIPTEN_KEEPALIVE void akarisub_set_log_level(AkariSub *instance, int level) {
+  if (instance)
+    instance->setLogLevel(level);
+  else
+    log_level = level;
+}
+
 EMSCRIPTEN_KEEPALIVE void akarisub_set_drop_animations(AkariSub *instance, int value) {
   if (instance)
     instance->setDropAnimations(value);
@@ -1660,6 +1670,111 @@ EMSCRIPTEN_KEEPALIVE void akarisub_event_set_str(AkariSub *instance, int index, 
     evt->Text = copyString(src);
     break;
   }
+}
+
+// Pack all events in a single WASM pass into two malloc'd flat buffers so the
+// worker can transfer them to the main thread in one postMessage:
+//   out_meta[0] = n_events
+//   out_meta[1] = ints_ptr  (n_events * 8 int32s: Start, Duration, ReadOrder,
+//                            Layer, Style, MarginL, MarginR, MarginV)
+//   out_meta[2] = strs_ptr  (UTF-8 NUL-delimited Name\0Effect\0Text\0 per event;
+//                            NULL when redact_strings != 0 or n_events == 0)
+//   out_meta[3] = strs_len  (byte length of strs buffer)
+// Caller owns ints_ptr and strs_ptr and must free() both when non-null.
+// Returns 1 on success, 0 on failure.
+EMSCRIPTEN_KEEPALIVE int akarisub_pack_events(AkariSub *instance, int redact_strings, int *out_meta) {
+  if (!instance || !out_meta)
+    return 0;
+
+  out_meta[0] = 0;
+  out_meta[1] = 0;
+  out_meta[2] = 0;
+  out_meta[3] = 0;
+
+  ASS_Track *track = instance->track;
+  if (!track || track->n_events <= 0)
+    return 1;
+
+  const int n = track->n_events;
+  const size_t count = static_cast<size_t>(n);
+  if (count > static_cast<size_t>(std::numeric_limits<int>::max()) / (8 * sizeof(int32_t)))
+    return 0;
+
+  int32_t *ints = (int32_t *)malloc(count * 8 * sizeof(int32_t));
+  if (!ints)
+    return 0;
+
+  size_t total_str_bytes = 0;
+  const size_t max_str_bytes = static_cast<size_t>(std::numeric_limits<int>::max());
+
+  for (int i = 0; i < n; i++) {
+    const ASS_Event *evt = &track->events[i];
+    int32_t *dst = ints + static_cast<size_t>(i) * 8;
+    dst[0] = static_cast<int32_t>(evt->Start);
+    dst[1] = static_cast<int32_t>(evt->Duration);
+    dst[2] = evt->ReadOrder;
+    dst[3] = evt->Layer;
+    dst[4] = evt->Style;
+    dst[5] = evt->MarginL;
+    dst[6] = evt->MarginR;
+    dst[7] = evt->MarginV;
+
+    if (!redact_strings) {
+      const size_t nl = evt->Name ? strlen(evt->Name) : 0;
+      const size_t el = evt->Effect ? strlen(evt->Effect) : 0;
+      const size_t tl = evt->Text ? strlen(evt->Text) : 0;
+      if (nl > max_str_bytes - 3 || el > max_str_bytes - 3 - nl ||
+          tl > max_str_bytes - 3 - nl - el) {
+        free(ints);
+        return 0;
+      }
+      const size_t row_bytes = nl + el + tl + 3;
+      if (row_bytes > max_str_bytes - total_str_bytes) {
+        free(ints);
+        return 0;
+      }
+      total_str_bytes += row_bytes;
+    }
+  }
+
+  char *strs = NULL;
+  if (!redact_strings && total_str_bytes > 0) {
+    strs = (char *)malloc(total_str_bytes);
+    if (!strs) {
+      free(ints);
+      return 0;
+    }
+    char *p = strs;
+    for (int i = 0; i < n; i++) {
+      const ASS_Event *evt = &track->events[i];
+      if (evt->Name && evt->Name[0] != '\0') {
+        const size_t len = strlen(evt->Name);
+        memcpy(p, evt->Name, len);
+        p += len;
+      }
+      *p++ = '\0';
+
+      if (evt->Effect && evt->Effect[0] != '\0') {
+        const size_t len = strlen(evt->Effect);
+        memcpy(p, evt->Effect, len);
+        p += len;
+      }
+      *p++ = '\0';
+
+      if (evt->Text && evt->Text[0] != '\0') {
+        const size_t len = strlen(evt->Text);
+        memcpy(p, evt->Text, len);
+        p += len;
+      }
+      *p++ = '\0';
+    }
+  }
+
+  out_meta[0] = n;
+  out_meta[1] = static_cast<int>(reinterpret_cast<uintptr_t>(ints));
+  out_meta[2] = static_cast<int>(reinterpret_cast<uintptr_t>(strs));
+  out_meta[3] = static_cast<int>(total_str_bytes);
+  return 1;
 }
 
 EMSCRIPTEN_KEEPALIVE double akarisub_style_get_num(AkariSub *instance, int index, int field) {

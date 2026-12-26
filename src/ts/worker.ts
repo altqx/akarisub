@@ -42,7 +42,17 @@ import type {
   SubtitleColorSpace,
   WorkerInboundMessage
 } from './types'
-import { parseAss, dropBlur, fixPlayRes, libassYCbCrMap } from './utils'
+import {
+  parseAss,
+  dropBlur,
+  fixPlayRes,
+  libassYCbCrMap,
+  stripEmbeddedAssetSections,
+  stripEmbeddedAssetSectionsBytes,
+  findEventsSectionBounds,
+  endsInsideEmbeddedAssets,
+  stripLeadingEmbeddedAssetTail
+} from './utils'
 import {
   applyWebGL2ColorSpace,
   canvas2dContextSettings,
@@ -60,7 +70,12 @@ import {
   hasRenderableAssPrefix
 } from './asset-loader'
 import { diffActiveCues, isCueActiveAt, resolveCueTracking, toLibassTimestampMs } from './cue-events'
-import { collectNeededScripts, matchFontSubsets, normalizeFontFamilySource } from './font-subsets'
+import {
+  collectNeededScripts,
+  fontFamilyHasSubsets,
+  matchFontSubsets,
+  normalizeFontFamilySource
+} from './font-subsets'
 import { parseStreamingTrackOptions } from './streaming'
 import { bitmapFailureAction, collectSettledBitmaps } from './bitmap-settlements'
 
@@ -151,6 +166,7 @@ let demandRenderTime: number | undefined
 let demandRenderCached = false
 let debug = false
 let clampPos = false
+let overrideStyleIndex = -1
 let renderInFlight = false
 let latestPresentationId = 0
 interface QueuedRender {
@@ -272,6 +288,7 @@ const applyCanvasColorSpace = (space?: CanvasColorSpace, hdr?: boolean): void =>
 interface AkariSubApi {
   create: (width: number, height: number, fallbackFontPtr: number, debug: number) => number
   destroy: (handle: number) => void
+  setLogLevel?: (handle: number, level: number) => void
   setDropAnimations: (handle: number, value: number) => void
   setAdaptiveBlendLayouts: (handle: number, value: number) => void
   createTrackMem: (handle: number, contentPtr: number) => void
@@ -304,6 +321,7 @@ interface AkariSubApi {
   eventSetInt: (handle: number, index: number, field: number, value: number) => void
   eventGetStr: (handle: number, index: number, field: number) => number
   eventSetStr: (handle: number, index: number, field: number, valuePtr: number) => void
+  packEvents?: (handle: number, redactStrings: number, outMetaPtr: number) => number
   styleGetNum: (handle: number, index: number, field: number) => number
   styleSetNum: (handle: number, index: number, field: number, value: number) => void
   styleGetStr: (handle: number, index: number, field: number) => number
@@ -1498,12 +1516,54 @@ const encodeString = (input: string): Uint8Array => {
 
 const allocString = (input: string): number => {
   if (!_Module) return 0
-  const bytes = encodeString(input)
-  const ptr = _Module._malloc(bytes.length + 1)
+  const len = input.length
+  if (len === 0) {
+    const ptr = _Module._malloc(1)
+    if (!ptr) return 0
+    self.HEAPU8[ptr] = 0
+    return ptr
+  }
+
+  // TextEncoder.encodeInto rejects SharedArrayBuffer-backed views (pthread builds).
+  const isSharedHeap = typeof SharedArrayBuffer !== 'undefined' && self.HEAPU8.buffer instanceof SharedArrayBuffer
+  if (isSharedHeap || typeof TEXT_ENCODER.encodeInto !== 'function') {
+    const bytes = encodeString(input)
+    const ptr = _Module._malloc(bytes.length + 1)
+    if (!ptr) return 0
+    self.HEAPU8.set(bytes, ptr)
+    self.HEAPU8[ptr + bytes.length] = 0
+    return ptr
+  }
+
+  // For small strings, 3x UTF-16 length always fits in one pass; for large
+  // strings (e.g. multi-MiB ASS files), size tightly to avoid permanently
+  // growing WASM linear memory by 3x and grow only if non-ASCII overflows.
+  const initialCap = len <= 65536 ? len * 3 : len + Math.min(len >>> 3, 2 * 1024 * 1024) + 16
+  const ptr = _Module._malloc(initialCap + 1)
   if (!ptr) return 0
-  self.HEAPU8.set(bytes, ptr)
-  self.HEAPU8[ptr + bytes.length] = 0
-  return ptr
+
+  const first = TEXT_ENCODER.encodeInto(input, self.HEAPU8.subarray(ptr, ptr + initialCap))
+  if (first.read === len) {
+    self.HEAPU8[ptr + first.written] = 0
+    return ptr
+  }
+
+  const remainingMax = (len - first.read) * 3
+  const finalCap = first.written + remainingMax
+  const grownPtr = _Module._malloc(finalCap + 1)
+  if (!grownPtr) {
+    _Module._free(ptr)
+    return 0
+  }
+
+  self.HEAPU8.copyWithin(grownPtr, ptr, ptr + first.written)
+  _Module._free(ptr)
+  const rest = TEXT_ENCODER.encodeInto(
+    input.slice(first.read),
+    self.HEAPU8.subarray(grownPtr + first.written, grownPtr + finalCap)
+  )
+  self.HEAPU8[grownPtr + first.written + rest.written] = 0
+  return grownPtr
 }
 
 const readCString = (ptr: number): string => {
@@ -1537,7 +1597,7 @@ const isBinaryContent = (content: string | Uint8Array | ArrayBuffer): content is
   return content instanceof Uint8Array || content instanceof ArrayBuffer
 }
 
-const withCBytes = <T>(input: Uint8Array, callback: (ptr: number) => T): T => {
+const withCBytes = <T>(input: Uint8Array, callback: (ptr: number) => T, sensitive: boolean = false): T => {
   if (!_Module) throw new Error('AkariSub module is not initialized')
 
   const ptr = _Module._malloc(input.length + 1)
@@ -1548,7 +1608,7 @@ const withCBytes = <T>(input: Uint8Array, callback: (ptr: number) => T): T => {
     self.HEAPU8[ptr + input.length] = 0
     return callback(ptr)
   } finally {
-    self.HEAPU8.fill(0, ptr, ptr + input.length + 1)
+    if (sensitive) self.HEAPU8.fill(0, ptr, ptr + input.length + 1)
     _Module._free(ptr)
   }
 }
@@ -1567,17 +1627,23 @@ const withProcessBytes = (
 const decryptSubtitleContent = (content: EncryptedSubtitleContent): Promise<Uint8Array> =>
   decryptEncryptedContent(content, maxSubtitleBytes)
 
-const createTrackFromBytes = (content: Uint8Array): void => {
+const createTrackFromBytes = (content: Uint8Array, sensitive: boolean = false): void => {
   const api = requireApi()
   const handle = requireHandle()
-  withCBytes(content, (contentPtr) => {
-    api.createTrackMem(handle, contentPtr)
-  })
+  overrideStyleIndex = -1
+  withCBytes(
+    content,
+    (contentPtr) => {
+      api.createTrackMem(handle, contentPtr)
+    },
+    sensitive
+  )
 }
 
 const createTrackFromString = (content: string): void => {
   const api = requireApi()
   const handle = requireHandle()
+  overrideStyleIndex = -1
   withCString(content, (contentPtr) => {
     api.createTrackMem(handle, contentPtr)
   })
@@ -1663,12 +1729,39 @@ const contentToText = (content: string | Uint8Array | ArrayBuffer): string => {
   return typeof content === 'string' ? content : new TextDecoder('utf-8').decode(toUint8Array(content))
 }
 
+const hasAnySubsetFonts = (): boolean => {
+  if (!availableFonts || !lazyFonts) return false
+  for (const source of Object.values(availableFonts)) {
+    if (fontFamilyHasSubsets(source)) return true
+  }
+  return false
+}
+
+const hasUnloadedAvailableFonts = (): boolean => {
+  if (!availableFonts) return false
+  for (const [family, source] of Object.entries(availableFonts)) {
+    if (!fontMap_[family] || (lazyFonts && fontFamilyHasSubsets(source))) return true
+  }
+  return false
+}
+
+const needsSubtitleFontScan = (): boolean => {
+  return useLocalFonts || hasUnloadedAvailableFonts()
+}
+
 const ingestSubtitleText = (content: string): void => {
-  const next = collectNeededScripts(content, neededFontScripts)
-  neededFontScripts.clear()
-  for (const script of next) neededFontScripts.add(script)
-  processAvailableFonts(content)
-  loadMatchingFontSubsets(content)
+  if (!needsSubtitleFontScan()) return
+  const scanText = stripEmbeddedAssetSections(content)
+  if (!scanText) return
+  if (hasAnySubsetFonts()) {
+    const next = collectNeededScripts(scanText, neededFontScripts)
+    neededFontScripts.clear()
+    for (const script of next) neededFontScripts.add(script)
+  }
+  processAvailableFonts(scanText)
+  if (hasAnySubsetFonts()) {
+    loadMatchingFontSubsets(scanText)
+  }
 }
 
 const loadMatchingFontSubsets = (text?: string): void => {
@@ -1907,10 +2000,13 @@ const writeFontToFSImmediate = (uint8: Uint8Array, isFallback: boolean = true): 
 
 const processAvailableFonts = (content: string): void => {
   if (!availableFonts) return
-  const isLargeFile = content.length > 500000
+  const cleanContent = stripEmbeddedAssetSections(content)
+  const isLargeFile = cleanContent.length > 500000
+  const eventsBounds = findEventsSectionBounds(cleanContent)
+  const eventsContent = eventsBounds ? cleanContent.slice(eventsBounds.start, eventsBounds.end) : ''
 
   if (isLargeFile) {
-    const stylesMatch = content.match(/\[V4\+?\s*Styles?\][^\[]*(?=\[|$)/i)
+    const stylesMatch = cleanContent.match(/\[V4\+?\s*Styles?\][^\[]*(?=\[|$)/i)
     if (stylesMatch) {
       const stylesSection = stylesMatch[0]
       const styleFontMatches = stylesSection.matchAll(/^Style:[^,]*,([^,]+)/gm)
@@ -1919,9 +2015,7 @@ const processAvailableFonts = (content: string): void => {
       }
     }
 
-    const eventsMatch = content.match(/\[Events\][\s\S]*/i)
-    if (eventsMatch) {
-      const eventsContent = eventsMatch[0]
+    if (eventsContent) {
       const fnMatches = eventsContent.matchAll(/\\fn([^\\}]*?)[\\}]/g)
       let count = 0
       for (const match of fnMatches) {
@@ -1930,7 +2024,7 @@ const processAvailableFonts = (content: string): void => {
       }
     }
   } else {
-    const sections = parseAss(content, true)
+    const sections = parseAss(cleanContent, true)
 
     for (let i = 0; i < sections.length; i++) {
       for (let j = 0; j < sections[i].body.length; j++) {
@@ -1941,9 +2035,7 @@ const processAvailableFonts = (content: string): void => {
       }
     }
 
-    const eventsMatch = content.match(/\[Events\][\s\S]*/i)
-    if (eventsMatch) {
-      const eventsContent = eventsMatch[0]
+    if (eventsContent) {
       const fnMatches = eventsContent.matchAll(/\\fn([^\\}]*?)[\\}]/g)
       for (const match of fnMatches) {
         findAvailableFonts(match[1])
@@ -2100,10 +2192,13 @@ const loadSubtitleUrl = async (
   isCurrent: () => boolean,
   onPartialTrack?: (text: string) => void,
   announcePartial = true
-): Promise<{ content: string; emittedPartialReady: boolean }> => {
-  const decoder = new AssStreamDecoder()
+): Promise<{ content: string | Uint8Array; emittedPartialReady: boolean }> => {
+  const needsFontScan = needsSubtitleFontScan()
+  const needsStreamingDecode = needsFontScan || (announcePartial && !!onPartialTrack)
+  const decoder = needsStreamingDecode ? new AssStreamDecoder() : null
   let emittedPartialReady = false
   let seenBytes = 0
+  let inEmbeddedAssets = false
 
   const emitPartialReady = (): void => {
     if (emittedPartialReady) return
@@ -2120,15 +2215,32 @@ const loadSubtitleUrl = async (
     onChunk: (chunk, info) => {
       if (!isCurrent()) return
       seenBytes = Math.max(seenBytes, info.offset + chunk.byteLength)
-      const { completeText, newComplete } = decoder.push(chunk)
-      scanAssFonts(newComplete)
       const moreComing = info.total != null && seenBytes < info.total
-      if (!moreComing || emittedPartialReady) return
-      if (!announcePartial) return
-      if (onPartialTrack && hasRenderableAssPrefix(completeText)) {
-        onPartialTrack(completeText)
-        emitPartialReady()
-      } else if ((info.total ?? 0) > LARGE_SUBTITLE_BYTES) {
+
+      if (decoder && (needsFontScan || (announcePartial && !emittedPartialReady && !!onPartialTrack))) {
+        const { completeText, newComplete } = decoder.push(chunk)
+        if (needsFontScan && newComplete) {
+          if (inEmbeddedAssets) {
+            const resumed = stripLeadingEmbeddedAssetTail(newComplete)
+            if (resumed !== null) {
+              inEmbeddedAssets = false
+              if (resumed) scanAssFonts(resumed)
+              if (endsInsideEmbeddedAssets(resumed)) inEmbeddedAssets = true
+            }
+          } else {
+            scanAssFonts(newComplete)
+            if (endsInsideEmbeddedAssets(newComplete)) inEmbeddedAssets = true
+          }
+        }
+        if (moreComing && !emittedPartialReady && announcePartial) {
+          if (onPartialTrack && hasRenderableAssPrefix(completeText)) {
+            onPartialTrack(completeText)
+            emitPartialReady()
+          } else if ((info.total ?? 0) > LARGE_SUBTITLE_BYTES) {
+            emitPartialReady()
+          }
+        }
+      } else if (moreComing && !emittedPartialReady && announcePartial && (info.total ?? 0) > LARGE_SUBTITLE_BYTES) {
         emitPartialReady()
       }
     }
@@ -2138,6 +2250,9 @@ const loadSubtitleUrl = async (
     throw new DOMException('The operation was aborted.', 'AbortError')
   }
 
+  if (!clampPos && !dropAllBlur) {
+    return { content: bytes, emittedPartialReady }
+  }
   return { content: new TextDecoder('utf-8').decode(bytes), emittedPartialReady }
 }
 
@@ -2167,6 +2282,7 @@ self.freeTrack = (): void => {
   trackLifecycle.invalidate()
   firstTrackEventStartTime = null
   protectedTrackContent = false
+  overrideStyleIndex = -1
   const api = requireApi()
   const handle = requireHandle()
   api.removeTrack(handle)
@@ -2210,6 +2326,7 @@ self.initStreamingTrack = ({ options }: { options: StreamingTrackOptions }): voi
   const parsed = parseStreamingTrackOptions(options)
   const api = requireStreamingApi()
   const handle = requireHandle()
+  overrideStyleIndex = -1
   api.newTrack(handle)
   applyStreamingPrune(parsed)
 
@@ -2289,14 +2406,29 @@ self.configurePrune = ({ delay }: { delay: number }): void => {
 self.setTrackByUrl = ({ url }: { url: string }): Promise<void> => trackLifecycle.setUrl(url)
 
 const scanTrackFonts = (content: string | Uint8Array): void => {
-  ingestSubtitleText(typeof content === 'string' ? content : contentToText(content))
+  if (!needsSubtitleFontScan()) return
+  if (typeof content === 'string') {
+    ingestSubtitleText(content)
+    return
+  }
+  const cleanBytes = stripEmbeddedAssetSectionsBytes(content)
+  if (cleanBytes.byteLength > 0) {
+    ingestSubtitleText(contentToText(cleanBytes))
+  }
 }
 
 const prepareStoredTrackContent = (
   content: string | Uint8Array | ArrayBuffer
 ): string | Uint8Array => {
   assertSubtitleBudget(content, maxSubtitleBytes)
-  if (isBinaryContent(content)) return toUint8Array(content)
+  if (isBinaryContent(content)) {
+    const bytes = toUint8Array(content)
+    if (!clampPos && !dropAllBlur) return bytes
+    let text = contentToText(bytes)
+    if (clampPos) text = fixPlayRes(text)
+    if (dropAllBlur) text = dropBlur(text)
+    return text
+  }
 
   let text = content
   if (clampPos) text = fixPlayRes(text)
@@ -2308,7 +2440,7 @@ const applyStoredTrack = (content: string | Uint8Array, encrypted: boolean, requ
   resetCueState(lastCurrentTime)
   protectedTrackContent = encrypted
   if (typeof content === 'string') createTrackFromString(content)
-  else createTrackFromBytes(content)
+  else createTrackFromBytes(content, encrypted)
   finishTrackLoad(requestId)
 }
 
@@ -3320,6 +3452,7 @@ self.init = async (data: any): Promise<void> => {
     akariSubApi = {
       create: Module._akarisub_create,
       destroy: Module._akarisub_destroy,
+      setLogLevel: Module._akarisub_set_log_level,
       setDropAnimations: Module._akarisub_set_drop_animations,
       setAdaptiveBlendLayouts: Module._akarisub_set_adaptive_blend_layouts,
       createTrackMem: Module._akarisub_create_track_mem,
@@ -3352,6 +3485,7 @@ self.init = async (data: any): Promise<void> => {
       eventSetInt: Module._akarisub_event_set_int,
       eventGetStr: Module._akarisub_event_get_str,
       eventSetStr: Module._akarisub_event_set_str,
+      packEvents: Module._akarisub_pack_events,
       styleGetNum: Module._akarisub_style_get_num,
       styleSetNum: Module._akarisub_style_set_num,
       styleGetStr: Module._akarisub_style_get_str,
@@ -3543,6 +3677,7 @@ self.init = async (data: any): Promise<void> => {
     akariSubHandle = withCString(primaryFallback || '', (fontPtr) => {
       return requireApi().create(self.width, self.height, fontPtr, debug ? 1 : 0)
     })
+    requireApi().setLogLevel?.(akariSubHandle, debug ? 3 : 1)
     if (wasmThreads) {
       requireApi().setBlendThreads?.(akariSubHandle, 4)
     }
@@ -3588,6 +3723,22 @@ self.init = async (data: any): Promise<void> => {
       ingestSubtitleText(subContent)
       if (clampPos) subContent = fixPlayRes(subContent)
       if (dropAllBlur) subContent = dropBlur(subContent)
+    } else if (subContent && !protectedTrackContent) {
+      const bytes = toUint8Array(subContent)
+      if (needsSubtitleFontScan()) {
+        const cleanBytes = stripEmbeddedAssetSectionsBytes(bytes)
+        if (cleanBytes.byteLength > 0) {
+          ingestSubtitleText(contentToText(cleanBytes))
+        }
+      }
+      if (clampPos || dropAllBlur) {
+        let text = contentToText(bytes)
+        if (clampPos) text = fixPlayRes(text)
+        if (dropAllBlur) text = dropBlur(text)
+        subContent = text
+      } else {
+        subContent = bytes
+      }
     } else if (debug && (clampPos || dropAllBlur)) {
       console.warn('[AkariSub] Text rewrite options are skipped for protected binary subtitle content')
     }
@@ -3651,7 +3802,7 @@ self.init = async (data: any): Promise<void> => {
       createTrackFromString(subContent)
     } else {
       try {
-        createTrackFromBytes(toUint8Array(subContent))
+        createTrackFromBytes(toUint8Array(subContent), protectedTrackContent)
       } finally {
         decryptedSubContent?.fill(0)
       }
@@ -4113,7 +4264,15 @@ self.destroy = (): void => {
     requireApi().destroy(akariSubHandle)
     akariSubHandle = 0
   }
+  overrideStyleIndex = -1
   metrics.totalEvents = 0
+}
+
+self.setDebug = ({ debug: enabled }: { debug: boolean }): void => {
+  debug = !!enabled
+  if (akariSubHandle) {
+    requireApi().setLogLevel?.(akariSubHandle, debug ? 3 : 1)
+  }
 }
 
 self.setAsyncRender = ({ value }: { value: boolean }): void => {
@@ -4221,9 +4380,57 @@ self.createEvent = ({ event }: { event: Partial<ASSEvent> }): void => {
 }
 
 self.getEvents = (): void => {
-  const events: ASSEvent[] = []
   const api = requireApi()
-  const count = api.getEventCount(requireHandle())
+  const handle = requireHandle()
+  const count = api.getEventCount(handle)
+  if (count <= 0) {
+    postMessage({ target: 'getEvents', events: [] })
+    return
+  }
+
+  if (api.packEvents && _Module) {
+    const metaPtr = _Module._malloc(16)
+    if (metaPtr) {
+      let intsPtr = 0
+      let strsPtr = 0
+      try {
+        const ok = api.packEvents(handle, protectedTrackContent ? 1 : 0, metaPtr)
+        if (ok === 1) {
+          const meta = new Int32Array(self.HEAPU8.buffer, metaPtr, 4)
+          const packedCount = meta[0]
+          intsPtr = meta[1] >>> 0
+          strsPtr = meta[2] >>> 0
+          const strsLen = meta[3] >>> 0
+
+          if (packedCount <= 0) {
+            postMessage({ target: 'getEvents', events: [] })
+            return
+          }
+
+          const ints = new Int32Array(packedCount * 8)
+          if (intsPtr) {
+            ints.set(new Int32Array(self.HEAPU8.buffer, intsPtr, packedCount * 8))
+          }
+          const strBytes = new Uint8Array(strsLen)
+          if (strsPtr && strsLen > 0) {
+            strBytes.set(self.HEAPU8.subarray(strsPtr, strsPtr + strsLen))
+          }
+
+          postMessage(
+            { target: 'getEvents', packed: true, count: packedCount, ints, strBytes },
+            [ints.buffer, strBytes.buffer]
+          )
+          return
+        }
+      } finally {
+        if (strsPtr) _Module._free(strsPtr)
+        if (intsPtr) _Module._free(intsPtr)
+        _Module._free(metaPtr)
+      }
+    }
+  }
+
+  const events: ASSEvent[] = []
   for (let i = 0; i < count; i++) {
     const event = { ...readEvent(i), _index: i }
     if (protectedTrackContent) {
@@ -4275,14 +4482,41 @@ self.setStyle = ({ style, index }: { style: Partial<ASSStyle>; index: number }):
 }
 
 self.removeStyle = ({ index }: { index: number }): void => {
+  if (index === overrideStyleIndex) overrideStyleIndex = -1
+  else if (index >= 0 && index < overrideStyleIndex) overrideStyleIndex--
   requireApi().removeStyle(requireHandle(), index)
   markNextRenderForced()
 }
 
+const resetStyleSlot = (index: number): void => {
+  const api = requireApi()
+  const handle = requireHandle()
+  for (const field of Object.values(STYLE_NUM_FIELDS)) {
+    api.styleSetNum(handle, index, field, 0)
+  }
+  withCString('', (emptyPtr) => {
+    for (const field of Object.values(STYLE_STR_FIELDS)) {
+      api.styleSetStr(handle, index, field, emptyPtr)
+    }
+  })
+}
+
 self.styleOverride = (data: { style: Partial<ASSStyle> }): void => {
-  const index = self.createStyle(data)
-  if (typeof index === 'number' && index >= 0) {
-    requireApi().styleOverrideIndex(requireHandle(), index)
+  const api = requireApi()
+  const handle = requireHandle()
+  const styleCount = api.getStyleCount(handle)
+  if (overrideStyleIndex >= 0 && overrideStyleIndex < styleCount) {
+    resetStyleSlot(overrideStyleIndex)
+    applyStyleFields(overrideStyleIndex, data.style)
+  } else {
+    const index = api.allocStyle(handle)
+    if (index >= 0) {
+      overrideStyleIndex = index
+      applyStyleFields(index, data.style)
+    }
+  }
+  if (overrideStyleIndex >= 0) {
+    api.styleOverrideIndex(handle, overrideStyleIndex)
   }
   markNextRenderForced()
 }
@@ -4370,7 +4604,8 @@ const RENDER_SAFE_TARGETS = new Set([
   'getEventCount',
   'getStyleCount',
   'getColorSpace',
-  'preloadTrack'
+  'preloadTrack',
+  'setDebug'
 ])
 
 onmessage = ({ data }: MessageEvent): void => {

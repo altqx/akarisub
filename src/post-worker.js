@@ -57,6 +57,7 @@ const __akarisub_expose = () => {
   Module['_free'] = _free
   Module['_akarisub_create'] = _akarisub_create
   Module['_akarisub_destroy'] = _akarisub_destroy
+  Module['_akarisub_set_log_level'] = _akarisub_set_log_level
   Module['_akarisub_set_drop_animations'] = _akarisub_set_drop_animations
   Module['_akarisub_set_adaptive_blend_layouts'] = _akarisub_set_adaptive_blend_layouts
   Module['_akarisub_set_blend_threads'] = _akarisub_set_blend_threads
@@ -91,6 +92,7 @@ const __akarisub_expose = () => {
   Module['_akarisub_event_set_int'] = _akarisub_event_set_int
   Module['_akarisub_event_get_str'] = _akarisub_event_get_str
   Module['_akarisub_event_set_str'] = _akarisub_event_set_str
+  Module['_akarisub_pack_events'] = _akarisub_pack_events
   Module['_akarisub_style_get_num'] = _akarisub_style_get_num
   Module['_akarisub_style_set_num'] = _akarisub_style_set_num
   Module['_akarisub_style_get_str'] = _akarisub_style_get_str

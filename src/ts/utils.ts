@@ -1,3 +1,4 @@
+import type { ASSEvent } from './types'
 export {
   webYCbCrMap,
   colorMatrixConversionMap,
@@ -190,9 +191,315 @@ export function parseAss(content: string, stopAtEvents: boolean = false): ASSSec
 
 const blurRegex = /\\blur(?:[0-9]+\.)?[0-9]+/gm
 
-/** Strip `\\blur` override tags from an ASS document. */
+const EMBEDDED_ASSET_HEADER_RE = /(?:^\uFEFF?|\r?\n)[\t ]*\[(?:Fonts|Graphics)\][\t ]*(?=\r?\n|$)/gi
+const KNOWN_SECTION_HEADER_RE =
+  /(?:^\uFEFF?|\r?\n)[\t ]*\[(?:Script Info|V4\+* Styles?|Events|Fonts|Graphics|Aegisub [^\]\r\n]+)\][\t ]*(?=\r?\n|$)/gi
+const EVENTS_HEADER_RE = /(?:^\uFEFF?|\r?\n)[\t ]*\[Events\][\t ]*(?=\r?\n|$)/gi
+const ANY_SECTION_HEADER_RE = /\r?\n[\t ]*\[[^\]\r\n]+\][\t ]*(?=\r?\n|$)/g
+
+const skipLeadingNewline = (content: string, index: number): number => {
+  let pos = index
+  if (content.charCodeAt(pos) === 13) pos++
+  if (content.charCodeAt(pos) === 10) pos++
+  return pos
+}
+
+/**
+ * Locate `[Fonts]` and `[Graphics]` blocks in an ASS document without letting
+ * UU-encoded lines that happen to start with `[` prematurely end a block.
+ */
+export function getEmbeddedAssetRanges(content: string): Array<readonly [start: number, end: number]> {
+  const ranges: Array<readonly [number, number]> = []
+  EMBEDDED_ASSET_HEADER_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+
+  while ((match = EMBEDDED_ASSET_HEADER_RE.exec(content)) !== null) {
+    const start = skipLeadingNewline(content, match.index)
+    const afterHeader = match.index + match[0].length
+    KNOWN_SECTION_HEADER_RE.lastIndex = afterHeader
+    const nextHeader = KNOWN_SECTION_HEADER_RE.exec(content)
+
+    let end: number
+    if (nextHeader) {
+      end = skipLeadingNewline(content, nextHeader.index)
+      EMBEDDED_ASSET_HEADER_RE.lastIndex = nextHeader.index
+    } else {
+      end = content.length
+      EMBEDDED_ASSET_HEADER_RE.lastIndex = content.length
+    }
+
+    if (ranges.length > 0 && start <= ranges[ranges.length - 1][1]) {
+      const prev = ranges[ranges.length - 1]
+      ranges[ranges.length - 1] = [prev[0], Math.max(prev[1], end)]
+    } else {
+      ranges.push([start, end])
+    }
+  }
+
+  return ranges
+}
+
+/** Return ASS text with `[Fonts]` and `[Graphics]` UU-encoded blocks removed. */
+export function stripEmbeddedAssetSections(content: string): string {
+  const ranges = getEmbeddedAssetRanges(content)
+  if (ranges.length === 0) return content
+  if (ranges.length === 1 && ranges[0][1] === content.length) {
+    return content.slice(0, ranges[0][0])
+  }
+  let out = ''
+  let cursor = 0
+  for (const [start, end] of ranges) {
+    if (start > cursor) out += content.slice(cursor, start)
+    cursor = end
+  }
+  if (cursor < content.length) out += content.slice(cursor)
+  return out
+}
+
+/** True when the trailing section of `fragment` is inside `[Fonts]` or `[Graphics]`. */
+export function endsInsideEmbeddedAssets(fragment: string): boolean {
+  const ranges = getEmbeddedAssetRanges(fragment)
+  return ranges.length > 0 && ranges[ranges.length - 1][1] === fragment.length
+}
+
+/**
+ * Given a streaming chunk arriving while already inside `[Fonts]`/`[Graphics]`,
+ * return the portion starting at the next known non-asset ASS section header, or
+ * `null` if the entire chunk remains inside embedded asset data.
+ */
+export function stripLeadingEmbeddedAssetTail(fragment: string): string | null {
+  KNOWN_SECTION_HEADER_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = KNOWN_SECTION_HEADER_RE.exec(fragment)) !== null) {
+    const start = skipLeadingNewline(fragment, match.index)
+    const header = fragment.slice(start, match.index + match[0].length).trim().toLowerCase()
+    if (header !== '[fonts]' && header !== '[graphics]') {
+      return fragment.slice(start)
+    }
+  }
+  return null
+}
+
+const ASCII_KNOWN_SECTION_PREFIXES = [
+  'script info]',
+  'v4 styles]',
+  'v4+ styles]',
+  'v4++ styles]',
+  'v4 style]',
+  'v4+ style]',
+  'events]',
+  'fonts]',
+  'graphics]',
+  'aegisub '
+]
+
+const matchKnownAsciiSection = (
+  bytes: Uint8Array,
+  bracketPos: number,
+  lineEnd: number
+): 'asset' | 'other' | null => {
+  // Trim trailing spaces/tabs/CR before checking the closing bracket.
+  let end = lineEnd
+  while (end > bracketPos + 1 && (bytes[end - 1] === 0x20 || bytes[end - 1] === 0x09 || bytes[end - 1] === 0x0d)) {
+    end--
+  }
+  if (end <= bracketPos + 2 || bytes[end - 1] !== 0x5d) return null
+
+  const bodyStart = bracketPos + 1
+  const bodyLen = end - bodyStart // includes trailing ']'
+  for (const prefix of ASCII_KNOWN_SECTION_PREFIXES) {
+    const pLen = prefix.length
+    if (prefix.endsWith(']')) {
+      if (bodyLen !== pLen) continue
+    } else if (bodyLen <= pLen) {
+      continue
+    }
+    let matched = true
+    for (let i = 0; i < pLen; i++) {
+      let b = bytes[bodyStart + i]
+      if (b >= 0x41 && b <= 0x5a) b |= 0x20
+      if (b !== prefix.charCodeAt(i)) {
+        matched = false
+        break
+      }
+    }
+    if (matched) {
+      return prefix === 'fonts]' || prefix === 'graphics]' ? 'asset' : 'other'
+    }
+  }
+  return null
+}
+
+/**
+ * Strip `[Fonts]` and `[Graphics]` blocks from raw UTF-8 ASS bytes without
+ * decoding embedded UU-encoded font payloads to JS strings.
+ */
+export function stripEmbeddedAssetSectionsBytes(bytes: Uint8Array): Uint8Array {
+  const len = bytes.byteLength
+  if (len < 7) return bytes
+
+  const ranges: Array<readonly [number, number]> = []
+  let lineStart = len >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0
+  let inAsset = false
+  let assetStart = 0
+
+  while (lineStart < len) {
+    let p = lineStart
+    while (p < len && (bytes[p] === 0x20 || bytes[p] === 0x09)) p++
+
+    let nl = bytes.indexOf(0x0a, p)
+    const lineEnd = nl === -1 ? len : nl
+
+    if (p < lineEnd && bytes[p] === 0x5b) {
+      const kind = matchKnownAsciiSection(bytes, p, lineEnd)
+      if (!inAsset) {
+        if (kind === 'asset') {
+          inAsset = true
+          assetStart = lineStart
+        }
+      } else if (kind === 'other') {
+        ranges.push([assetStart, lineStart])
+        inAsset = false
+      }
+    }
+
+    if (nl === -1) break
+    lineStart = nl + 1
+  }
+
+  if (inAsset) {
+    ranges.push([assetStart, len])
+  }
+
+  if (ranges.length === 0) return bytes
+  if (ranges.length === 1 && ranges[0][1] === len) {
+    return bytes.subarray(0, ranges[0][0])
+  }
+
+  let total = 0
+  let cursor = 0
+  for (const [start, end] of ranges) {
+    if (start > cursor) total += start - cursor
+    cursor = end
+  }
+  if (cursor < len) total += len - cursor
+
+  const out = new Uint8Array(total)
+  let offset = 0
+  cursor = 0
+  for (const [start, end] of ranges) {
+    if (start > cursor) {
+      out.set(bytes.subarray(cursor, start), offset)
+      offset += start - cursor
+    }
+    cursor = end
+  }
+  if (cursor < len) {
+    out.set(bytes.subarray(cursor), offset)
+  }
+  return out
+}
+
+/** Locate `[Events]` section bounds `[start, end)` stopping at the next `[Section]` header. */
+export function findEventsSectionBounds(content: string): { start: number; end: number } | null {
+  EVENTS_HEADER_RE.lastIndex = 0
+  const match = EVENTS_HEADER_RE.exec(content)
+  if (!match) return null
+
+  const start = skipLeadingNewline(content, match.index)
+  const afterHeader = match.index + match[0].length
+  ANY_SECTION_HEADER_RE.lastIndex = afterHeader
+  const nextSection = ANY_SECTION_HEADER_RE.exec(content)
+  const end = nextSection ? nextSection.index : content.length
+  return { start, end }
+}
+
+/** Strip `\\blur` override tags from an ASS document while preserving `[Fonts]`/`[Graphics]` blocks. */
 export function dropBlur(subContent: string): string {
-  return subContent.replace(blurRegex, '')
+  const assetRanges = getEmbeddedAssetRanges(subContent)
+  if (assetRanges.length === 0) {
+    return subContent.replace(blurRegex, '')
+  }
+
+  let out = ''
+  let cursor = 0
+  for (const [start, end] of assetRanges) {
+    if (start > cursor) {
+      out += subContent.slice(cursor, start).replace(blurRegex, '')
+    }
+    out += subContent.slice(start, end)
+    cursor = end
+  }
+  if (cursor < subContent.length) {
+    out += subContent.slice(cursor).replace(blurRegex, '')
+  }
+  return out
+}
+
+const PACKED_EVENTS_DECODER = new TextDecoder('utf-8')
+
+/** Unpack bulk binary events emitted by the worker's `akarisub_pack_events` path. */
+export function unpackEvents(count: number, ints: Int32Array, strBytes: Uint8Array): ASSEvent[] {
+  const safeCount = Math.min(count, Math.floor(ints.length / 8))
+  if (safeCount <= 0) return []
+
+  const events = new Array<ASSEvent>(safeCount)
+  const hasStrings = strBytes.byteLength > 0
+  const allStrings = hasStrings ? PACKED_EVENTS_DECODER.decode(strBytes) : ''
+  const styleStrings: string[] = []
+  let pos = 0
+
+  for (let i = 0; i < safeCount; i++) {
+    const base = i * 8
+    const styleIdx = ints[base + 4]
+    let styleStr: string
+    if (styleIdx >= 0 && styleIdx < 256) {
+      styleStr = styleStrings[styleIdx]
+      if (styleStr === undefined) {
+        styleStr = String(styleIdx)
+        styleStrings[styleIdx] = styleStr
+      }
+    } else {
+      styleStr = String(styleIdx)
+    }
+
+    let name = ''
+    let effect = ''
+    let text = ''
+    if (hasStrings) {
+      let z = allStrings.indexOf('\0', pos)
+      if (z === -1) z = allStrings.length
+      if (z > pos) name = allStrings.slice(pos, z)
+      pos = z + 1
+
+      z = allStrings.indexOf('\0', pos)
+      if (z === -1) z = allStrings.length
+      if (z > pos) effect = allStrings.slice(pos, z)
+      pos = z + 1
+
+      z = allStrings.indexOf('\0', pos)
+      if (z === -1) z = allStrings.length
+      if (z > pos) text = allStrings.slice(pos, z)
+      pos = z + 1
+    }
+
+    events[i] = {
+      Start: ints[base],
+      Duration: ints[base + 1],
+      ReadOrder: ints[base + 2],
+      Layer: ints[base + 3],
+      Style: styleStr,
+      MarginL: ints[base + 5],
+      MarginR: ints[base + 6],
+      MarginV: ints[base + 7],
+      Name: name,
+      Text: text,
+      Effect: effect,
+      _index: i
+    }
+  }
+
+  return events
 }
 
 const commonResolutions = [
@@ -223,8 +530,18 @@ function formatValue(value: number, original?: string): string | number {
  * Only scales tags within override blocks {...} in the Events section.
  */
 export function fixPlayRes(subContent: string): string {
-  const playResXMatch = subContent.match(/PlayResX:\s*(\d+)/i)
-  const playResYMatch = subContent.match(/PlayResY:\s*(\d+)/i)
+  const eventsBounds = findEventsSectionBounds(subContent)
+  if (!eventsBounds) return subContent
+
+  const beforeEvents = stripEmbeddedAssetSections(subContent.slice(0, eventsBounds.start))
+  let playResXMatch = beforeEvents.match(/PlayResX:\s*(\d+)/i)
+  let playResYMatch = beforeEvents.match(/PlayResY:\s*(\d+)/i)
+
+  if (!playResXMatch || !playResYMatch) {
+    const afterEvents = stripEmbeddedAssetSections(subContent.slice(eventsBounds.end))
+    if (!playResXMatch) playResXMatch = afterEvents.match(/PlayResX:\s*(\d+)/i)
+    if (!playResYMatch) playResYMatch = afterEvents.match(/PlayResY:\s*(\d+)/i)
+  }
 
   const playResX = playResXMatch ? parseInt(playResXMatch[1], 10) : 1920
   const playResY = playResYMatch ? parseInt(playResYMatch[1], 10) : 1080
@@ -234,13 +551,15 @@ export function fixPlayRes(subContent: string): string {
   const orgRegex = /\\org\s*\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/g
   const clipRectRegex = /\\i?clip\s*\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/g
 
+  let eventsSection = subContent.slice(eventsBounds.start, eventsBounds.end)
+
   let maxX = 0
   let maxY = 0
 
   const findMax = (regex: RegExp, xIndices: number[], yIndices: number[]) => {
     let match: RegExpExecArray | null
     const regexCopy = new RegExp(regex.source, 'g')
-    while ((match = regexCopy.exec(subContent)) !== null) {
+    while ((match = regexCopy.exec(eventsSection)) !== null) {
       for (const i of xIndices) {
         if (match[i]) {
           const x = Math.abs(parseFloat(match[i]))
@@ -270,13 +589,6 @@ export function fixPlayRes(subContent: string): string {
   const val = Math.min(xnsize, ynsize)
   const val1 = Math.max(xnsize, ynsize)
   const valFscx = 1.0
-
-  let newContent = subContent
-
-  const eventsMatch = newContent.match(/(\[Events\][\s\S]*)/i)
-  if (!eventsMatch) return newContent
-
-  let eventsSection = eventsMatch[1]
 
   eventsSection = eventsSection.replace(
     posRegex,
@@ -340,7 +652,7 @@ export function fixPlayRes(subContent: string): string {
     }
   )
 
-  return newContent.substring(0, eventsMatch.index!) + eventsSection
+  return subContent.slice(0, eventsBounds.start) + eventsSection + subContent.slice(eventsBounds.end)
 }
 
 let _hasAlphaBug: boolean | null = null
