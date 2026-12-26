@@ -51,6 +51,7 @@ import {
 } from './color-space'
 import { glueUrlFromWasmUrl } from './wasm'
 import { compensatedMediaTime, isStalePresentation, updateTimingCompensation } from './timing'
+import { createRafFallback, createWorkerRenderScheduler } from './worker-scheduler'
 import {
   AssStreamDecoder,
   LARGE_SUBTITLE_BYTES,
@@ -94,8 +95,8 @@ let lastCurrentTime = 0
 let lastRenderedRequestTime = Number.NaN
 let lastRenderedRequestWidth = 0
 let lastRenderedRequestHeight = 0
+let lastRenderTarget: 'demand' | 'prepare' | null = null
 let rate = 1
-let rafId: number | null = null
 let nextIsRaf = false
 const nowMs = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now())
 let lastCurrentTimeReceivedAt = nowMs()
@@ -1282,6 +1283,7 @@ const invalidateEmptyWindow = (): void => {
   emptyWindowFrom = -1
   emptyWindowUntil = -1
   lastRenderedRequestTime = Number.NaN
+  lastRenderTarget = null
 }
 
 const markNextRenderForced = (): void => {
@@ -2164,6 +2166,7 @@ self.getColorSpace = (): void => {
 
 self.freeTrack = (): void => {
   stopWarmup()
+  renderScheduler.cancelPausedRender()
   trackLifecycle.invalidate()
   firstTrackEventStartTime = null
   protectedTrackContent = false
@@ -2412,16 +2415,17 @@ const setCurrentTime = (currentTime: number): void => {
     return
   }
 
-  if (!rafId) {
+  if (!renderScheduler.hasActiveRaf) {
     if (_isPaused) {
-      renderLoop()
+      renderScheduler.schedulePausedRender()
       return
     }
 
     if (nextIsRaf) {
-      rafId = requestAnimationFrame(renderLoop)
+      renderScheduler.scheduleRaf()
     } else {
-      renderLoop()
+      renderScheduler.resetThrottle()
+      renderScheduler.renderLoop(false)
       nextIsRaf = true
       setTimeout(() => {
         nextIsRaf = false
@@ -2440,22 +2444,18 @@ const setIsPaused = (isPaused: boolean): void => {
   if (onDemandRenderMode) {
     _isPaused = isPaused
     if (!isPaused) lastCurrentTimeReceivedAt = nowMs()
-    if (rafId) {
-      cancelAnimationFrame(rafId)
-      rafId = null
-    }
+    renderScheduler.destroy()
     return
   }
 
   _isPaused = isPaused
   if (isPaused) {
-    if (rafId) {
-      cancelAnimationFrame(rafId)
-      rafId = null
-    }
+    renderScheduler.cancelRaf()
   } else {
+    renderScheduler.cancelPausedRender()
+    renderScheduler.resetThrottle()
     lastCurrentTimeReceivedAt = nowMs()
-    rafId = requestAnimationFrame(renderLoop)
+    renderScheduler.scheduleRaf()
   }
 }
 
@@ -2564,6 +2564,11 @@ const render = (
     return
   }
 
+  const targetKind: 'demand' | 'prepare' = prepareId == null ? 'demand' : 'prepare'
+  if (lastRenderTarget !== null && lastRenderTarget !== targetKind) {
+    force = 1
+  }
+
   if (prepareId == null) {
     demandRenderTime = time
     demandRenderCached = false
@@ -2593,6 +2598,7 @@ const render = (
   lastRenderedRequestTime = time
   lastRenderedRequestWidth = self.width
   lastRenderedRequestHeight = self.height
+  lastRenderTarget = targetKind
 
   // Inside a known-empty window the output cannot change: skip the WASM call
   if (!force && emptyWindowFrom >= 0 && time >= emptyWindowFrom && time < emptyWindowUntil) {
@@ -2876,13 +2882,7 @@ self.prepare = ({
   render(time, force ? 1 : 0, undefined, renderEpoch, prepareId)
 }
 
-const renderLoop = (force?: boolean | number): void => {
-  rafId = null
-  render(getRenderClockTime(), force || consumeNextRenderForce())
-  if (!_isPaused) {
-    rafId = requestAnimationFrame(renderLoop)
-  }
-}
+// Worker RAF + paused-seek scheduler is instantiated right after the RAF helpers below.
 
 const paintRawAssImages = ({
   times,
@@ -3229,25 +3229,26 @@ const paintImages = ({
   }
 }
 
-const requestAnimationFrame = self.requestAnimationFrame
+const usingNativeRaf = typeof self.requestAnimationFrame === 'function'
+
+const requestAnimationFrame = usingNativeRaf
   ? self.requestAnimationFrame.bind(self)
-  : ((): ((func: () => void) => number) => {
-      let nextRAF = 0
-      return (func: () => void): number => {
-        const now = nowMs()
-        if (nextRAF === 0) {
-          nextRAF = now + 1000 / targetFps
-        } else {
-          while (now + 2 >= nextRAF) {
-            nextRAF += 1000 / targetFps
-          }
-        }
-        const delay = Math.max(nextRAF - now, 0)
-        return setTimeout(func, delay) as unknown as number
-      }
-    })()
+  : createRafFallback(nowMs, () => targetFps)
 
 const cancelAnimationFrame = self.cancelAnimationFrame ? self.cancelAnimationFrame.bind(self) : clearTimeout
+
+const renderScheduler = createWorkerRenderScheduler({
+  usingNativeRaf,
+  requestAnimationFrame,
+  cancelAnimationFrame,
+  nowMs,
+  getTargetFps: () => targetFps,
+  isPaused: () => _isPaused,
+  isOnDemand: () => onDemandRenderMode,
+  hasForcedRender: () => forceNextRender,
+  canRenderPaused: () => akariSubHandle !== 0,
+  onRender: (force) => render(getRenderClockTime(), force || consumeNextRenderForce())
+})
 
 self.init = async (data: any): Promise<void> => {
   hasBitmapBug = data.hasBitmapBug
@@ -3883,6 +3884,8 @@ self.presentFrame = ({
     offCanvasCtx.clearRect(0, 0, offCanvas.width, offCanvas.height)
     offCanvasCtx.drawImage(bitmap, 0, 0)
     painted = true
+    lastRenderedRequestTime = Number.NaN
+    lastRenderTarget = 'prepare'
   } finally {
     bitmap.close()
     if (painted) postMessage({ target: 'presentedFrame', presentationId, renderEpoch, frameIndex })
@@ -4083,6 +4086,7 @@ self.rawAssDebug = async ({
 
 self.destroy = (): void => {
   stopWarmup()
+  renderScheduler.destroy()
   trackLifecycle.destroy()
   resetCueState(lastCurrentTime)
   firstTrackEventStartTime = null

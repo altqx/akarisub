@@ -300,3 +300,17 @@ export const compensatedMediaTime = (
 
   return mediaTime + (configuredLead + adaptiveLead) * safeRate
 }
+
+/**
+ * Advance a periodic frame schedule timestamp in O(1) time so waking from a
+ * long tab sleep or background pause never spin-loops step by step.
+ */
+export const advanceRafSchedule = (nextRafMs: number, nowMs: number, targetFps: number): number => {
+  const step = Number.isFinite(targetFps) && targetFps > 0 ? 1000 / targetFps : 1000 / 24
+  if (!Number.isFinite(nextRafMs) || nextRafMs <= 0) return nowMs + step
+  if (nowMs + 2 >= nextRafMs) {
+    const steps = Math.floor((nowMs + 2 - nextRafMs) / step) + 1
+    return nextRafMs + steps * step
+  }
+  return nextRafMs
+}
