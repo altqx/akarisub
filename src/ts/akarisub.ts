@@ -1,4 +1,5 @@
 import { GPURecovery, type GPUFrameSnapshot, type GPUCanvasFrameSnapshot } from './gpu-recovery'
+import { Canvas2DDirtyRectTracker } from './canvas2d-dirty-rects'
 import { PreparedPresentation, type PreparedFrame } from './prepared-presentation'
 import type {
   AkariSubOptions,
@@ -193,10 +194,13 @@ export default class AkariSub extends EventTarget {
   private _wasmThreads = false
   private _canvas!: HTMLCanvasElement
   private _canvasParent?: HTMLDivElement
-  private _bufferCanvas: HTMLCanvasElement
-  private _bufferCtx: CanvasRenderingContext2D
+  private _bufferCanvas: HTMLCanvasElement | OffscreenCanvas
+  private _bufferCtx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
   private _canvasctrl!: HTMLCanvasElement | OffscreenCanvas | CanvasSize
   private _ctx: CanvasRenderingContext2D | false | null = null
+  private _dirtyRects?: Canvas2DDirtyRectTracker
+  private _stage2dPool?: HTMLCanvasElement[]
+  private _stage2dContexts?: WeakMap<HTMLCanvasElement, CanvasRenderingContext2D>
   private _lastRenderTime: number = 0
   private _playstate: boolean = true
   private _destroyed: boolean = false
@@ -213,8 +217,11 @@ export default class AkariSub extends EventTarget {
     return this._presentationOwner ??= new PreparedPresentation(
       {
         canvas: () => this._canvas,
-        release: stage => this._releaseGPUStage(stage),
-        committed: frame => this._gpuRecovery.commit(this._snapshotRenderedCanvas(frame.stage!, frame.gpuStage === true)),
+        release: stage => this._releaseStage(stage),
+        committed: frame => {
+          if (!this._gpuRenderer) return
+          this._gpuRecovery.commit(this._snapshotRenderedCanvas(frame.stage!, frame.gpuStage === true))
+        },
         refreshInterval: () => estimateRefreshIntervalMs(this._refreshSamples ?? []),
         now: () => performance.now(),
         documentTime: () => Number(document.timeline?.currentTime)
@@ -426,10 +433,10 @@ export default class AkariSub extends EventTarget {
 
     this._startRefreshSampling()
 
-    this._bufferCanvas = document.createElement('canvas')
-    const bufferCtx = this._bufferCanvas.getContext('2d', this._canvas2dSettings(false))
-    if (!bufferCtx) throw this.destroy(new Error('Canvas rendering not supported'))
-    this._bufferCtx = bufferCtx
+    const buffer = this._createBufferCanvas()
+    if (!buffer) throw this.destroy(new Error('Canvas rendering not supported'))
+    this._bufferCanvas = buffer.canvas
+    this._bufferCtx = buffer.ctx
 
     if (canUseGPURenderer) {
       this._initGPURenderer()
@@ -983,6 +990,7 @@ export default class AkariSub extends EventTarget {
     this._canvas = canvas
     this._canvasctrl = canvas
     this._ctx = context
+    this._dirtyRects?.invalidate()
     this._offscreenRender = false
     this._recoveryCanvas = null
     this._recoveryCtx = null
@@ -1034,11 +1042,15 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
-  private _canvas2dSettings(hdr: boolean = this._shouldUseHdr()): CanvasRenderingContext2DSettings {
+  private _canvas2dSettings(
+    hdr: boolean = this._shouldUseHdr(),
+    willReadFrequently: boolean = false
+  ): CanvasRenderingContext2DSettings {
     return canvas2dContextSettings({
       colorSpace: this._videoColorProfile.canvasColorSpace,
       hdr,
-      alpha: true
+      alpha: true,
+      willReadFrequently
     })
   }
 
@@ -1060,16 +1072,49 @@ export default class AkariSub extends EventTarget {
     this._canvasctrl = this._canvas
   }
 
+  /**
+   * Create a CPU-backed staging canvas (`willReadFrequently: true`) for
+   * `putImageData` -> `drawImage` compositing. Prefers `OffscreenCanvas` to
+   * avoid DOM invalidation overhead and keeps exact per-plane sizing so Skia's
+   * copy-on-write snapshot only copies the active plane (not a high-water mark).
+   * @internal
+   */
+  private _createBufferCanvas(
+    width: number = 1,
+    height: number = 1
+  ): {
+    canvas: HTMLCanvasElement | OffscreenCanvas
+    ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
+  } | null {
+    const settings = this._canvas2dSettings(false, true)
+    const w = Math.max(1, width)
+    const h = Math.max(1, height)
+    if (typeof OffscreenCanvas !== 'undefined') {
+      try {
+        const offscreen = new OffscreenCanvas(w, h)
+        const ctx = offscreen.getContext('2d', settings) as OffscreenCanvasRenderingContext2D | null
+        if (ctx) return { canvas: offscreen, ctx }
+      } catch {
+        // Fall through to HTMLCanvasElement when OffscreenCanvas 2D is unavailable.
+      }
+    }
+    const element = document.createElement('canvas')
+    element.width = w
+    element.height = h
+    const ctx = element.getContext('2d', settings)
+    return ctx ? { canvas: element, ctx } : null
+  }
+
   /** @internal */
   private _replaceCanvas2dContexts(): void {
+    this._clearStage2dPool()
     if (this._bufferCanvas && this._bufferCtx) {
-      const next = document.createElement('canvas')
-      next.width = this._bufferCanvas.width
-      next.height = this._bufferCanvas.height
-      const bufferCtx = next.getContext('2d', this._canvas2dSettings(false))
-      if (bufferCtx) {
-        this._bufferCanvas = next
-        this._bufferCtx = bufferCtx
+      const next = this._createBufferCanvas(this._bufferCanvas.width, this._bufferCanvas.height)
+      if (next) {
+        this._bufferCanvas.width = 0
+        this._bufferCanvas.height = 0
+        this._bufferCanvas = next.canvas
+        this._bufferCtx = next.ctx
       }
     }
 
@@ -1120,6 +1165,7 @@ export default class AkariSub extends EventTarget {
     } else {
       this._canvasctrl = this._canvas
       this._ctx = this._canvas.getContext('2d', this._canvas2dSettings())
+      this._dirtyRects?.invalidate()
       if (this._ctx && filter && filter !== 'none') this._ctx.filter = filter
     }
 
@@ -1953,9 +1999,63 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
-  private _releaseGPUStage(stage: HTMLCanvasElement): void {
-    if (this._rendererType !== 'webgpu') return
-    ;(this._gpuRenderer as WebGPURenderer | null)?.releaseCanvas(stage)
+  private _releaseStage(stage: HTMLCanvasElement): void {
+    if (this._rendererType === 'webgpu') {
+      ;(this._gpuRenderer as WebGPURenderer | null)?.releaseCanvas(stage)
+    }
+    if (!this._stage2dContexts?.has(stage)) return
+    const pool = (this._stage2dPool ??= [])
+    const maxPool = Math.max(0, (this.framePrefetch ?? 2) + 2)
+    if (!this._destroyed && pool.length < maxPool) {
+      if (stage.style) stage.style.opacity = '0'
+      pool.push(stage)
+    } else {
+      stage.width = 0
+      stage.height = 0
+      this._stage2dContexts.delete(stage)
+    }
+  }
+
+  /** @internal */
+  private _clearStage2dPool(): void {
+    if (!this._stage2dPool) return
+    for (const stage of this._stage2dPool) {
+      stage.width = 0
+      stage.height = 0
+      this._stage2dContexts?.delete(stage)
+    }
+    this._stage2dPool.length = 0
+  }
+
+  /** @internal */
+  private _acquireStage2dCanvas(
+    width: number,
+    height: number
+  ): { stage: HTMLCanvasElement; context: CanvasRenderingContext2D; reused: boolean; resized: boolean } | null {
+    const pool = this._stage2dPool
+    while (pool && pool.length > 0) {
+      const stage = pool.pop()!
+      const resized = stage.width !== width || stage.height !== height
+      if (stage.width !== width) stage.width = width
+      if (stage.height !== height) stage.height = height
+      const context =
+        this._stage2dContexts?.get(stage) ?? stage.getContext('2d', this._canvas2dSettings())
+      if (context) {
+        ;(this._stage2dContexts ??= new WeakMap()).set(stage, context)
+        return { stage, context, reused: true, resized }
+      }
+      stage.width = 0
+      stage.height = 0
+      this._stage2dContexts?.delete(stage)
+    }
+
+    const stage = document.createElement('canvas')
+    stage.width = width
+    stage.height = height
+    const context = stage.getContext('2d', this._canvas2dSettings())
+    if (!context) return null
+    ;(this._stage2dContexts ??= new WeakMap()).set(stage, context)
+    return { stage, context, reused: false, resized: true }
   }
 
   /** @internal */
@@ -2016,23 +2116,26 @@ export default class AkariSub extends EventTarget {
   private _stagePreparedFrame(index: number, frame: PreparedFrame, allowWebGPU: boolean = true): void {
     if (!this._canvasParent || !frame.bitmap || this._destroyed) return
 
-    let stage = document.createElement('canvas')
-    stage.width = frame.width
-    stage.height = frame.height
-    this._syncStagedCanvasLayout(stage)
-    stage.style.opacity = '0'
-
-    frame.index = index
-    frame.stage = stage
-    frame.ready = false
-    this._presentation.register(stage, index)
-
-    let rendered = false
     const webgpuRenderer =
       allowWebGPU && this._rendererType === 'webgpu' && this._gpuRenderer instanceof WebGPURenderer
         ? this._gpuRenderer
         : null
+
+    let stage: HTMLCanvasElement
+    let rendered = false
+
     if (webgpuRenderer) {
+      stage = document.createElement('canvas')
+      stage.width = frame.width
+      stage.height = frame.height
+      this._syncStagedCanvasLayout(stage)
+      stage.style.opacity = '0'
+
+      frame.index = index
+      frame.stage = stage
+      frame.ready = false
+      this._presentation.register(stage, index)
+
       // A WebGPU canvas is a presentation surface, not retained bitmap storage.
       // Connect it before submitting work so Chromium cannot discard a frame
       // rendered into a detached/never-composited swap chain.
@@ -2042,36 +2145,56 @@ export default class AkariSub extends EventTarget {
       } catch {
         rendered = false
       }
-    }
-    frame.gpuStage = rendered
-    if (!rendered) {
-      // A synchronized context guarantees drawImage has entered the canvas
-      // presentation pipeline before this hidden stage is compositor-scheduled.
-      // desynchronized:true can expose a newly appended but not-yet-painted layer.
-      const context = stage.getContext('2d', this._canvas2dSettings())
-      if (!context) {
+      frame.gpuStage = rendered
+      if (!rendered) {
         this._presentation.remove(stage)
-        stage = document.createElement('canvas')
-        stage.width = frame.width
-        stage.height = frame.height
+        const fallback = this._acquireStage2dCanvas(frame.width, frame.height)
+        if (!fallback) {
+          frame.stage = undefined
+          frame.bitmap.close()
+          frame.bitmap = undefined
+          return
+        }
+        stage = fallback.stage
         this._syncStagedCanvasLayout(stage)
         stage.style.opacity = '0'
         frame.stage = stage
         this._presentation.register(stage, index)
-        const fallbackContext = stage.getContext('2d', this._canvas2dSettings())
-        if (!fallbackContext) {
-          this._presentation.remove(stage)
-          frame.stage = undefined
-          return
+        if (fallback.reused && !fallback.resized) {
+          fallback.context.clearRect(0, 0, frame.width, frame.height)
         }
-        fallbackContext.drawImage(frame.bitmap, 0, 0)
-      } else {
-        context.drawImage(frame.bitmap, 0, 0)
+        fallback.context.drawImage(frame.bitmap, 0, 0)
+        frame.ready = true
+        frame.gpuStage = false
+        if (!stage.isConnected) this._canvasParent.appendChild(stage)
       }
-      frame.ready = true
+    } else {
+      // A synchronized context guarantees drawImage has entered the canvas
+      // presentation pipeline before this hidden stage is compositor-scheduled.
+      // desynchronized:true can expose a newly appended but not-yet-painted layer.
+      const acquired = this._acquireStage2dCanvas(frame.width, frame.height)
+      if (!acquired) {
+        frame.stage = undefined
+        frame.bitmap.close()
+        frame.bitmap = undefined
+        return
+      }
+      stage = acquired.stage
+      this._syncStagedCanvasLayout(stage)
+      stage.style.opacity = '0'
+      frame.index = index
+      frame.stage = stage
+      frame.ready = false
       frame.gpuStage = false
+      this._presentation.register(stage, index)
+      if (acquired.reused && !acquired.resized) {
+        acquired.context.clearRect(0, 0, frame.width, frame.height)
+      }
+      acquired.context.drawImage(frame.bitmap, 0, 0)
+      frame.ready = true
       if (!stage.isConnected) this._canvasParent.appendChild(stage)
     }
+
     frame.bitmap.close()
     frame.bitmap = undefined
 
@@ -2346,6 +2469,7 @@ export default class AkariSub extends EventTarget {
       }
 
       if (this._ctx) {
+        this._dirtyRects?.invalidate()
         this._ctx.clearRect(0, 0, width, height)
         this._ctx.drawImage(bitmap, 0, 0)
         this._activateBaseCanvas(frame.index)
@@ -2757,6 +2881,7 @@ export default class AkariSub extends EventTarget {
     this._createCanvas()
     this._canvasctrl = this._canvas
     this._ctx = this._canvas.getContext('2d', this._canvas2dSettings())
+    this._dirtyRects?.invalidate()
     this.sendMessage('detachOffscreen')
     this.busy = false
     this._pendingDemandTimes.length = 0
@@ -2927,8 +3052,10 @@ export default class AkariSub extends EventTarget {
       const ctx = this._ctx
       const images = data.images
       const imageCount = images.length
-
-      ctx.clearRect(0, 0, dataWidth, dataHeight)
+      const canWritePreblendedDirectly = !data.asyncRender && data.preblended === true && ctx.filter === 'none'
+      const dirtyRects = (this._dirtyRects ??= new Canvas2DDirtyRectTracker())
+      if (sizeChanged) dirtyRects.invalidate()
+      dirtyRects.clear(ctx, dataWidth, dataHeight, canWritePreblendedDirectly)
 
       if (data.asyncRender) {
         for (let i = 0; i < imageCount; i++) {
@@ -2942,7 +3069,6 @@ export default class AkariSub extends EventTarget {
         const hasAlphaBug = AkariSub._hasAlphaBug ?? false
         const bufferCanvas = this._bufferCanvas
         const bufferCtx = this._bufferCtx
-        const canWritePreblendedDirectly = data.preblended === true && ctx.filter === 'none'
 
         for (let i = 0; i < imageCount; i++) {
           const image = images[i]
@@ -2962,10 +3088,11 @@ export default class AkariSub extends EventTarget {
 
             if (canWritePreblendedDirectly) {
               // renderBlendCollect guarantees these rectangles are already
-              // source-over flattened and mutually disjoint. The render target
-              // is cleared above, so a direct write preserves the same frame
-              // while avoiding one upload and draw per plane.
+              // source-over flattened and mutually disjoint. The previous
+              // frame's painted rects were cleared above, so direct writes
+              // preserve the same frame without an upload/draw per plane.
               ctx.putImageData(imageData, image.x, image.y)
+              dirtyRects.record(image.x, image.y, imgW, imgH)
               continue
             }
 
@@ -3485,6 +3612,8 @@ export default class AkariSub extends EventTarget {
     this._recoveryCtx = null
     this._clearPreparedFrames(false)
     this._presentation.destroy()
+    this._clearStage2dPool()
+    this._dirtyRects?.invalidate()
 
     if (this._video && this._canvasParent) {
       this._video.parentNode?.removeChild(this._canvasParent)
@@ -3496,7 +3625,15 @@ export default class AkariSub extends EventTarget {
       this._rendererType = 'canvas2d'
     }
 
+    for (const snapshotCanvas of this._gpuSnapshotPool) {
+      snapshotCanvas.width = 0
+      snapshotCanvas.height = 0
+    }
     this._gpuSnapshotPool.length = 0
+    if (this._bufferCanvas) {
+      this._bufferCanvas.width = 0
+      this._bufferCanvas.height = 0
+    }
 
     this._destroyed = true
     this._resolveDestroyed?.()
