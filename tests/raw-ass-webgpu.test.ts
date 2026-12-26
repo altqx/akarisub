@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { IDENTITY_COLOR_MATRIX, getColorMatrix3 } from '../src/ts/color-space'
 import { RawASSImageWebGPURenderer, isWorkerWebGPUSupported } from '../src/ts/raw-ass-webgpu'
 import type { RawASSAtlasFrame } from '../src/ts/raw-ass-atlas'
 
@@ -122,6 +123,7 @@ const fakeCanvas = () => {
 
 let devices: FakeDevice[] = []
 let adapterAvailable = true
+let adapterExtra: Record<string, unknown> = {}
 const saved = new Map<string, PropertyDescriptor | undefined>()
 const install = (target: object, name: string, value: unknown) => {
   const key = `${target === navigator ? 'navigator.' : ''}${name}`
@@ -132,10 +134,12 @@ const install = (target: object, name: string, value: unknown) => {
 beforeEach(() => {
   devices = []
   adapterAvailable = true
+  adapterExtra = {}
   install(navigator, 'gpu', {
     requestAdapter: async () =>
       adapterAvailable
         ? {
+            ...adapterExtra,
             requestDevice: async () => {
               const fake = fakeDevice(nextDeviceOptions)
               devices.push(fake)
@@ -205,6 +209,35 @@ describe('worker WebGPU raw ASS renderer', () => {
     const { ok, canvas } = await initRenderer()
     expect(ok).toBe(false)
     expect(canvas.contextRequests).toBe(0)
+  })
+
+  test('rejects software/fallback WebGPU adapters without binding the canvas', async () => {
+    const softwareAdapters = [
+      { isFallbackAdapter: true, requestDevice: async () => fakeDevice().device },
+      { info: { isFallbackAdapter: true }, requestDevice: async () => fakeDevice().device },
+      { info: { architecture: 'swiftshader', description: '' }, requestDevice: async () => fakeDevice().device },
+      { info: { description: 'Google SwiftShader' }, requestDevice: async () => fakeDevice().device },
+      { info: { description: 'llvmpipe (LLVM 17.0.6, 256 bits)' }, requestDevice: async () => fakeDevice().device },
+      { info: { description: 'lavapipe' }, requestDevice: async () => fakeDevice().device },
+      { info: { description: 'Microsoft Basic Render Driver' }, requestDevice: async () => fakeDevice().device }
+    ]
+    for (const adapter of softwareAdapters) {
+      let requestedDevice = false
+      install(navigator, 'gpu', {
+        requestAdapter: async () => ({
+          ...adapter,
+          requestDevice: async () => {
+            requestedDevice = true
+            return fakeDevice().device
+          }
+        }),
+        getPreferredCanvasFormat: () => 'bgra8unorm'
+      })
+      const { ok, canvas } = await initRenderer()
+      expect(ok).toBe(false)
+      expect(requestedDevice).toBe(false)
+      expect(canvas.contextRequests).toBe(0)
+    }
   })
 
   test('leaves the canvas free when a probe canvas loses the device', async () => {
@@ -533,6 +566,99 @@ describe('worker WebGPU raw ASS renderer', () => {
     device.calls.length = 0
     renderer.renderAtlas(frame({ pixelsChanged: false, instancesChanged: false }), heapWithInstances(), 640, 360)
     expect(named(device, 'writeTexture')).toHaveLength(1)
+    renderer.destroy()
+  })
+
+  test('uploads mat3x3 colorMatrix at offset 1040 and preserves it across device loss', async () => {
+    const { renderer, ok } = await initRenderer()
+    expect(ok).toBe(true)
+    const device = devices[0]
+    const initialMatrixWrite = named(device, 'writeBuffer').find((c) => c.args[1] === 1040)
+    expect(initialMatrixWrite).toBeDefined()
+    expect(Array.from(initialMatrixWrite!.args[2] as Float32Array)).toEqual([
+      IDENTITY_COLOR_MATRIX[0],
+      IDENTITY_COLOR_MATRIX[3],
+      IDENTITY_COLOR_MATRIX[6],
+      0,
+      IDENTITY_COLOR_MATRIX[1],
+      IDENTITY_COLOR_MATRIX[4],
+      IDENTITY_COLOR_MATRIX[7],
+      0,
+      IDENTITY_COLOR_MATRIX[2],
+      IDENTITY_COLOR_MATRIX[5],
+      IDENTITY_COLOR_MATRIX[8],
+      0
+    ])
+
+    const m = getColorMatrix3('BT601', 'BT709')
+    const expected = Array.from(
+      new Float32Array([m[0], m[3], m[6], 0, m[1], m[4], m[7], 0, m[2], m[5], m[8], 0])
+    )
+    device.calls.length = 0
+    renderer.setColorMatrix(m)
+    const updateWrite = named(device, 'writeBuffer').find((c) => c.args[1] === 1040)
+    expect(updateWrite).toBeDefined()
+    expect(Array.from(updateWrite!.args[2] as Float32Array)).toEqual(expected)
+
+    const restored = deferred<void>()
+    renderer.onContextRestored = () => restored.resolve()
+    device.loseNow()
+    await restored.promise
+    const restoredWrite = named(devices[1], 'writeBuffer').find((c) => c.args[1] === 1040)
+    expect(restoredWrite).toBeDefined()
+    expect(Array.from(restoredWrite!.args[2] as Float32Array)).toEqual(expected)
+    renderer.destroy()
+  })
+
+  test('skips the 100ms present probe sleep on confirmed hardware adapters', async () => {
+    install(
+      globalThis,
+      'OffscreenCanvas',
+      class {
+        getContext() {
+          return {
+            configure: () => undefined,
+            unconfigure: () => undefined,
+            getCurrentTexture: () => ({ createView: () => ({}) })
+          }
+        }
+      }
+    )
+
+    // Confirmed hardware adapter (adapter.info.isFallbackAdapter === false) completes immediately.
+    adapterExtra = { info: { isFallbackAdapter: false } }
+    const t0 = performance.now()
+    const hw = await initRenderer()
+    const hwMs = performance.now() - t0
+    expect(hw.ok).toBe(true)
+    expect(hwMs).toBeLessThan(50)
+    hw.renderer.destroy()
+
+    // Adapter without explicit isFallbackAdapter flag keeps the 100ms presentation probe wait.
+    adapterExtra = {}
+    const t1 = performance.now()
+    const unknown = await initRenderer()
+    const unknownMs = performance.now() - t1
+    expect(unknown.ok).toBe(true)
+    expect(unknownMs).toBeGreaterThanOrEqual(85)
+    unknown.renderer.destroy()
+  })
+
+  test('avoids per-frame reallocation oscillation when alternating orthogonal large and multi-page extents', async () => {
+    const { renderer } = await initRenderer()
+    const device = devices[0]
+    device.calls.length = 0
+
+    // Two incompatible extents whose union (4096x4096x32 = 512 MiB) exceeds 256 MiB,
+    // while both textures together (128 MiB + 128 MiB = 256 MiB) fit the budget.
+    const r = renderer as any
+    for (let i = 0; i < 10; i++) {
+      r._ensureTexture(4096, 4096, 8)
+      r._ensureTexture(4096, 1024, 32)
+    }
+
+    expect(renderer.atlasStats.textureAllocations).toBe(2)
+    expect(named(device, 'createTexture')).toHaveLength(2)
     renderer.destroy()
   })
 })
