@@ -1,7 +1,12 @@
 /// <reference types="@webgpu/types" />
 
-import { textureArrayLayerCap } from './gpu-budget'
-import { webgpuCanvasConfiguration, type CanvasColorSpace } from './color-space'
+import { MAX_GPU_TEXTURE_ARRAY_BYTES, textureArrayLayerCap } from './gpu-budget'
+import {
+  IDENTITY_COLOR_MATRIX,
+  webgpuCanvasConfiguration,
+  type CanvasColorSpace,
+  type ColorMatrix3
+} from './color-space'
 import {
   GPUUploadSource,
   RAW_ASS_ATLAS_INSTANCE_BYTES,
@@ -22,8 +27,9 @@ import {
 // akarisub_render_atlas_collect: x, y, w, h, bitmap ptr, color, stride, pad.
 const RAW_RRC_IMG_STRIDE = 8
 // Uniforms: resolution (vec2f) + pad, then the 256-entry byte table as
-// array<vec4f, 64>.
-const UNIFORM_BYTES = 16 + 256 * 4
+// array<vec4f, 64>, then a 3x3 color matrix (3 x vec4f = 48 bytes).
+const COLOR_MATRIX_OFFSET = 16 + 256 * 4
+const UNIFORM_BYTES = COLOR_MATRIX_OFFSET + 48
 const RECOVERY_DELAYS_MS = [0, 250, 1000]
 // A device lost this soon after creation counts as an early loss; after
 // MAX_EARLY_LOSSES of them in a row recovery stops instead of recreating
@@ -43,6 +49,7 @@ struct Uniforms {
   resolution: vec2f,
   _pad: vec2f,
   byteUnit: array<vec4f, 64>,
+  colorMatrix: mat3x3<f32>,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -85,10 +92,13 @@ fn vertexMain(
   output.destXY = destRect.xy;
   output.atlasInfo = atlasIn;
   output.texSize = dest.zw;
-  output.color = vec4f(
+  let rawRgb = vec3f(
     byteUnit((color >> 24u) & 255u),
     byteUnit((color >> 16u) & 255u),
-    byteUnit((color >> 8u) & 255u),
+    byteUnit((color >> 8u) & 255u)
+  );
+  output.color = vec4f(
+    clamp(uniforms.colorMatrix * rawRgb, vec3f(0.0), vec3f(1.0)),
     byteUnit(255u - (color & 255u))
   );
   return output;
@@ -110,13 +120,36 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4f {
 export const isWorkerWebGPUSupported = (): boolean =>
   typeof navigator !== 'undefined' && !!(navigator as Navigator & { gpu?: GPU }).gpu
 
-/** Adapter and device, or null when the browser has no usable adapter. */
+const SOFTWARE_WEBGPU_ADAPTER_RE = /swiftshader|llvmpipe|lavapipe|basic render/i
+
+const isSoftwareWebGPUAdapter = (adapter: GPUAdapter): boolean => {
+  const adapterWithFallback = adapter as GPUAdapter & {
+    isFallbackAdapter?: boolean
+    info?: GPUAdapterInfo & { isFallbackAdapter?: boolean }
+  }
+  const info = adapterWithFallback.info
+  if (adapterWithFallback.isFallbackAdapter === true || info?.isFallbackAdapter === true) {
+    return true
+  }
+  const summary = `${info?.architecture ?? ''} ${info?.description ?? ''} ${info?.device ?? ''}`
+  return SOFTWARE_WEBGPU_ADAPTER_RE.test(summary)
+}
+
+/** Adapter and device, or null when the browser has no usable hardware adapter. */
 const acquireDevice = async (): Promise<{ adapter: GPUAdapter; device: GPUDevice } | null> => {
   const gpu = (navigator as Navigator & { gpu?: GPU }).gpu
   if (!gpu) return null
   const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' })
-  if (!adapter) return null
+  if (!adapter || isSoftwareWebGPUAdapter(adapter)) return null
   return { adapter, device: await adapter.requestDevice() }
+}
+
+const isConfirmedHardwareAdapter = (adapter: GPUAdapter): boolean => {
+  const legacyFlag = (adapter as GPUAdapter & { isFallbackAdapter?: boolean }).isFallbackAdapter
+  if (typeof legacyFlag === 'boolean') return !legacyFlag
+  const infoFlag = adapter.info?.isFallbackAdapter
+  if (typeof infoFlag === 'boolean') return !infoFlag
+  return false
 }
 
 /**
@@ -124,9 +157,14 @@ const acquireDevice = async (): Promise<{ adapter: GPUAdapter; device: GPUDevice
  * whether the device survived. Chromium without GPU compositing (e.g.
  * forced SwiftShader GL) loses a device within milliseconds of presenting a
  * WebGPU canvas; probing a scratch canvas first keeps the real canvas free
- * for the WebGL2 fallback.
+ * for the WebGL2 fallback. On confirmed hardware adapters, skip the extra
+ * 100 ms timer after `onSubmittedWorkDone()`.
  */
-const devicePresentsCanvas = async (device: GPUDevice, format: GPUTextureFormat): Promise<boolean> => {
+const devicePresentsCanvas = async (
+  device: GPUDevice,
+  format: GPUTextureFormat,
+  adapter: GPUAdapter
+): Promise<boolean> => {
   if (typeof OffscreenCanvas === 'undefined') return true
   let lost = false
   const lostSignal = device.lost.then(() => {
@@ -150,10 +188,10 @@ const devicePresentsCanvas = async (device: GPUDevice, format: GPUTextureFormat)
       })
       .end()
     device.queue.submit([encoder.finish()])
-    await Promise.race([
-      lostSignal,
-      device.queue.onSubmittedWorkDone().then(() => new Promise((resolve) => setTimeout(resolve, PRESENT_PROBE_MS)))
-    ])
+    const waitForPresent = isConfirmedHardwareAdapter(adapter)
+      ? device.queue.onSubmittedWorkDone().then(() => undefined)
+      : device.queue.onSubmittedWorkDone().then(() => new Promise<void>((resolve) => setTimeout(resolve, PRESENT_PROBE_MS)))
+    await Promise.race([lostSignal, waitForPresent])
   } catch {
     return false
   } finally {
@@ -193,10 +231,17 @@ export class RawASSImageWebGPURenderer {
   private _texWidth = 0
   private _texHeight = 0
   private _texLayers = 0
+  private _altTexture: GPUTexture | null = null
+  private _altBindGroup: GPUBindGroup | null = null
+  private _altTexWidth = 0
+  private _altTexHeight = 0
+  private _altTexLayers = 0
   private _maxTextureSize = 0
   private _maxArrayLayers = 0
   private _resolution = new Float32Array(2)
   private _resolutionWritten = false
+  private _colorMatrix: ColorMatrix3 = IDENTITY_COLOR_MATRIX
+  private readonly _colorMatrixData = new Float32Array(12)
   private _width = 0
   private _height = 0
   private _colorSpace: CanvasColorSpace = 'srgb'
@@ -254,7 +299,7 @@ export class RawASSImageWebGPURenderer {
       device.destroy()
       return false
     }
-    if (!(await devicePresentsCanvas(device, navigator.gpu.getPreferredCanvasFormat()))) {
+    if (!(await devicePresentsCanvas(device, navigator.gpu.getPreferredCanvasFormat(), acquired.adapter))) {
       console.warn('[AkariSub] Worker WebGPU cannot present a canvas here; not using it')
       device.destroy()
       return false
@@ -296,6 +341,11 @@ export class RawASSImageWebGPURenderer {
     this._texWidth = 0
     this._texHeight = 0
     this._texLayers = 0
+    this._altTexture = null
+    this._altBindGroup = null
+    this._altTexWidth = 0
+    this._altTexHeight = 0
+    this._altTexLayers = 0
     this._instanceBuffer = null
     this._instanceCapacity = 0
     this._resolutionWritten = false
@@ -311,6 +361,7 @@ export class RawASSImageWebGPURenderer {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     })
     device.queue.writeBuffer(this._uniformBuffer, 16, rawAssByteUnitTable())
+    this._writeColorMatrix()
 
     this._bindGroupLayout = device.createBindGroupLayout({
       entries: [
@@ -495,9 +546,62 @@ export class RawASSImageWebGPURenderer {
     this._configure()
   }
 
+  /** Apply a 3x3 row-major YCbCr color-conversion matrix in the vertex shader. */
+  setColorMatrix(matrix: ColorMatrix3): void {
+    this._colorMatrix = matrix
+    this._writeColorMatrix()
+  }
+
+  private _writeColorMatrix(): void {
+    if (!this._device || !this._uniformBuffer) return
+    const m = this._colorMatrix
+    const u = this._colorMatrixData
+    // WGSL mat3x3<f32> is column-major with 16-byte column stride.
+    u[0] = m[0]
+    u[1] = m[3]
+    u[2] = m[6]
+    u[3] = 0
+    u[4] = m[1]
+    u[5] = m[4]
+    u[6] = m[7]
+    u[7] = 0
+    u[8] = m[2]
+    u[9] = m[5]
+    u[10] = m[8]
+    u[11] = 0
+    this._device.queue.writeBuffer(this._uniformBuffer, COLOR_MATRIX_OFFSET, u)
+  }
+
   /** Grow-only R8 array texture holding at least width x height x layers. */
   private _ensureTexture(width: number, height: number, layers: number): void {
     const device = this._device!
+    if (this._texture && width <= this._texWidth && height <= this._texHeight && layers <= this._texLayers) {
+      return
+    }
+    if (
+      this._altTexture &&
+      width <= this._altTexWidth &&
+      height <= this._altTexHeight &&
+      layers <= this._altTexLayers
+    ) {
+      const prevTex = this._texture
+      const prevBg = this._bindGroup
+      const prevW = this._texWidth
+      const prevH = this._texHeight
+      const prevL = this._texLayers
+      this._texture = this._altTexture
+      this._bindGroup = this._altBindGroup
+      this._texWidth = this._altTexWidth
+      this._texHeight = this._altTexHeight
+      this._texLayers = this._altTexLayers
+      this._altTexture = prevTex
+      this._altBindGroup = prevBg
+      this._altTexWidth = prevW
+      this._altTexHeight = prevH
+      this._altTexLayers = prevL
+      this._pixelsDirty = true
+      return
+    }
     const current = this._texture ? { width: this._texWidth, height: this._texHeight, layers: this._texLayers } : null
     const next = growAtlasTexture(
       current,
@@ -506,7 +610,37 @@ export class RawASSImageWebGPURenderer {
       this._maxTextureSize
     )
     if (!next) return
-    this._texture?.destroy()
+
+    const nextBytes = next.width * next.height * next.layers
+    const currentBytes = current ? current.width * current.height * current.layers : 0
+    const shrunk =
+      current !== null &&
+      (next.width < current.width || next.height < current.height || next.layers < current.layers)
+    if (shrunk && this._texture && currentBytes + nextBytes <= MAX_GPU_TEXTURE_ARRAY_BYTES) {
+      // Retain the previous incompatible extent as an alternate slot so
+      // alternating large-page and multi-page frames swap in O(1) without
+      // per-frame GPU texture reallocation, while staying within budget.
+      this._altTexture?.destroy()
+      this._altTexture = this._texture
+      this._altBindGroup = this._bindGroup
+      this._altTexWidth = this._texWidth
+      this._altTexHeight = this._texHeight
+      this._altTexLayers = this._texLayers
+    } else {
+      this._texture?.destroy()
+      if (this._altTexture) {
+        const altBytes = this._altTexWidth * this._altTexHeight * this._altTexLayers
+        if (altBytes + nextBytes > MAX_GPU_TEXTURE_ARRAY_BYTES) {
+          this._altTexture.destroy()
+          this._altTexture = null
+          this._altBindGroup = null
+          this._altTexWidth = 0
+          this._altTexHeight = 0
+          this._altTexLayers = 0
+        }
+      }
+    }
+
     // dimension '2d' with depthOrArrayLayers > 1 is an array texture; the
     // binding views it as 2d-array even with a single layer.
     this._texture = device.createTexture({
@@ -779,11 +913,17 @@ export class RawASSImageWebGPURenderer {
       /* A lost device can reject cleanup. */
     }
     this._texture?.destroy()
+    this._altTexture?.destroy()
     this._instanceBuffer?.destroy()
     this._uniformBuffer?.destroy()
     device?.destroy()
     this._adapter = null
     this._texture = null
+    this._altTexture = null
+    this._altBindGroup = null
+    this._altTexWidth = 0
+    this._altTexHeight = 0
+    this._altTexLayers = 0
     this._instanceBuffer = null
     this._uniformBuffer = null
     this._pipeline = null

@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import AkariSub from '../src/ts/akarisub'
 import { GPURecovery, type GPURenderer, type GPUFrameSnapshot } from '../src/ts/gpu-recovery'
 
 const deferred = <T>() => {
@@ -210,5 +211,208 @@ describe('GPU recovery lifetime', () => {
     await pending
     expect(h.discarded).toEqual([first, late])
     expect(h.recovery.snapshot).toBeNull()
+  })
+})
+
+describe('GPU startup race & base activation fast-path', () => {
+  const makeFakeBitmap = (id: number, closed: number[]) => {
+    const FakeBitmap =
+      typeof ImageBitmap !== 'undefined'
+        ? ImageBitmap
+        : class FakeImageBitmap {
+            close() {}
+          }
+    const bm = Object.create(FakeBitmap.prototype)
+    bm.width = 100
+    bm.height = 50
+    bm.id = id
+    bm.close = () => {
+      closed.push(id)
+    }
+    return bm
+  }
+
+  test('holds latest render while GPU init is pending without locking canvas to 2D and replays cleanly', () => {
+    const originalImageBitmap = (globalThis as any).ImageBitmap
+    class MockImageBitmap {
+      close() {}
+    }
+    if (typeof originalImageBitmap === 'undefined') {
+      ;(globalThis as any).ImageBitmap = MockImageBitmap
+    }
+    try {
+      const renderer = Object.create(AkariSub.prototype) as any
+      const closed: number[] = []
+      const contextRequests: string[] = []
+      const gpuUpdates: Array<[number, number]> = []
+      const gpuRenders: number[] = []
+      let unbusyCalls = 0
+
+      const canvas = {
+        width: 0,
+        height: 0,
+        style: {},
+        getContext: (kind: string) => {
+          contextRequests.push(kind)
+          return null
+        }
+      }
+      Object.assign(renderer, {
+        _canvas: canvas,
+        _canvasctrl: canvas,
+        _ctx: null,
+        _offscreenRender: false,
+        _gpuRenderer: null,
+        _gpuInitPending: true,
+        _pendingGPURender: null,
+        _destroyed: false,
+        _renderEpoch: 1,
+        _latestPresentationId: 0,
+        _lastRenderWidth: 0,
+        _lastRenderHeight: 0,
+        _gpuBitmapImages: [],
+        _demandTimings: new Map(),
+        _verifyColorSpace: () => {},
+        _unbusy: () => unbusyCalls++,
+        _observeDemandCompletion: () => {},
+        _snapshotRenderImages: () => null,
+        _gpuRecoveryOwner: {
+          retainAfter: (c: any) => c
+        }
+      })
+
+      const bm1 = makeFakeBitmap(1, closed)
+      const bm2 = makeFakeBitmap(2, closed)
+
+      // Frame 1 arrives while GPU init is still pending.
+      renderer._render({
+        images: [{ image: bm1, x: 0, y: 0, w: 100, h: 50 }],
+        asyncRender: true,
+        times: {},
+        width: 1920,
+        height: 1080,
+        colorSpace: null,
+        renderEpoch: 1,
+        presentationId: 1
+      })
+      expect(contextRequests).toEqual([])
+      expect(closed).toEqual([])
+      expect(unbusyCalls).toBe(1)
+
+      // Frame 2 supersedes frame 1 while GPU init is still pending: bm1 must close cleanly.
+      renderer._render({
+        images: [{ image: bm2, x: 10, y: 20, w: 100, h: 50 }],
+        asyncRender: true,
+        times: {},
+        width: 1920,
+        height: 1080,
+        colorSpace: null,
+        renderEpoch: 1,
+        presentationId: 2
+      })
+      expect(contextRequests).toEqual([])
+      expect(closed).toEqual([1])
+      expect(unbusyCalls).toBe(2)
+
+      // GPU init completes: replay frame 2 onto the GPU renderer without double-releasing worker slot.
+      renderer._gpuRenderer = {
+        updateSize: (w: number, h: number) => gpuUpdates.push([w, h]),
+        renderBitmaps: (imgs: Array<{ image: any }>) => {
+          gpuRenders.push(imgs[0].image.id)
+          return true
+        }
+      }
+      renderer._rendererType = 'webgl2'
+      renderer._gpuInitPending = false
+      renderer._flushPendingGPURender()
+
+      expect(contextRequests).toEqual([])
+      expect(gpuUpdates).toEqual([[1920, 1080]])
+      expect(gpuRenders).toEqual([2])
+      expect(closed).toEqual([1, 2])
+      expect(unbusyCalls).toBe(2)
+    } finally {
+      if (typeof originalImageBitmap === 'undefined') {
+        delete (globalThis as any).ImageBitmap
+      }
+    }
+  })
+
+  test('clears pending GPU render payload and closes bitmaps on freeTrack and destroy', () => {
+    const originalImageBitmap = (globalThis as any).ImageBitmap
+    class MockImageBitmap {
+      close() {}
+    }
+    if (typeof originalImageBitmap === 'undefined') {
+      ;(globalThis as any).ImageBitmap = MockImageBitmap
+    }
+    try {
+      const closed: number[] = []
+      const renderer = Object.create(AkariSub.prototype) as any
+      const bm1 = makeFakeBitmap(10, closed)
+      const bm2 = makeFakeBitmap(20, closed)
+
+      Object.assign(renderer, {
+        _destroyed: false,
+        _pendingGPURender: {
+          images: [{ image: bm1, x: 0, y: 0, w: 10, h: 10 }],
+          asyncRender: true,
+          times: {},
+          width: 100,
+          height: 100,
+          colorSpace: null
+        },
+        _supersedePendingTrackActivation: () => {},
+        _sendMutatingMessage: () => {}
+      })
+
+      renderer.freeTrack()
+      expect(renderer._pendingGPURender).toBeNull()
+      expect(closed).toEqual([10])
+
+      renderer._pendingGPURender = {
+        images: [{ image: bm2, x: 0, y: 0, w: 10, h: 10 }],
+        asyncRender: true,
+        times: {},
+        width: 100,
+        height: 100,
+        colorSpace: null
+      }
+      Object.assign(renderer, {
+        _gpuRecoveryOwner: { destroy: () => {} },
+        _clearPreparedFrames: () => {},
+        _gpuSnapshotPool: [],
+        _pendingWorkerRejectors: new Set(),
+        _removeListeners: () => {},
+        _workerReady: false
+      })
+      renderer.destroy()
+      expect(renderer._pendingGPURender).toBeNull()
+      expect(closed).toEqual([10, 20])
+    } finally {
+      if (typeof originalImageBitmap === 'undefined') {
+        delete (globalThis as any).ImageBitmap
+      }
+    }
+  })
+
+  test('_activateBaseCanvas returns immediately without creating PreparedPresentation when no stages exist', () => {
+    const renderer = Object.create(AkariSub.prototype) as any
+    let canvasTouched = 0
+    Object.assign(renderer, {
+      _canvas: new Proxy(
+        {},
+        {
+          get() {
+            canvasTouched++
+            throw new Error('canvas must not be touched when no stages exist')
+          }
+        }
+      )
+    })
+
+    renderer._activateBaseCanvas()
+    expect(renderer._presentationOwner).toBeUndefined()
+    expect(canvasTouched).toBe(0)
   })
 })
