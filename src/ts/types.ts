@@ -738,7 +738,8 @@ export interface AkariSubModule extends EmscriptenModule {
     namePtr: number,
     dirPathPtr: number,
     dataPtr: number,
-    size: number
+    size: number,
+    maxRetainedBytes: number
   ) => number
   _akarisub_reload_fonts: (handle: number) => void
   _akarisub_set_default_font: (handle: number, fontPtr: number) => void

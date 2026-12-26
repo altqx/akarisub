@@ -5,10 +5,12 @@
 #include <cstdint>
 #include <limits>
 #include <stdarg.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <string>
 
 #include <emscripten.h>
@@ -85,11 +87,44 @@ static const size_t MAX_RENDER_BUFFER_BYTES = 256 * 1024 * 1024;
 static const size_t MAX_BLEND_PART_PIXELS =
     MAX_RENDER_BUFFER_BYTES / (4 * sizeof(float));
 static const size_t MAX_RETAINED_BLEND_SCRATCH_BYTES = 64 * 1024 * 1024;
-// Match worker MAX_FONT_BYTES so decompressed WOFF2 streams stay bounded.
-static const size_t MAX_ADMITTED_SFNT_BYTES = 32 * 1024 * 1024;
+// Cap decompressed WOFF2 SFNT retention to 8 MiB and 8x compressed size
+// so WOFF2 expansion cannot inflate memory or bypass runtime budgets.
+static const size_t MAX_ADMITTED_SFNT_BYTES = 8 * 1024 * 1024;
+static const size_t MAX_WOFF2_EXPANSION_RATIO = 8;
 
 static void releaseFontData(void *opaque) {
   free(opaque);
+}
+
+// Accept only normalized absolute POSIX directory paths (no empty/relative
+// paths, no backslashes, no trailing slash, and no "." or ".." segments).
+static bool isSafeFontDirPath(const char *path) {
+  if (!path || path[0] != '/')
+    return false;
+  const char *p = path + 1;
+  if (*p == '\0')
+    return false;
+  while (*p != '\0') {
+    const char *seg_start = p;
+    while (*p != '\0' && *p != '/') {
+      unsigned char ch = static_cast<unsigned char>(*p);
+      if (ch < 0x20 || ch == '\\')
+        return false;
+      ++p;
+    }
+    size_t seg_len = static_cast<size_t>(p - seg_start);
+    if (seg_len == 0)
+      return false;
+    if ((seg_len == 1 && seg_start[0] == '.') ||
+        (seg_len == 2 && seg_start[0] == '.' && seg_start[1] == '.'))
+      return false;
+    if (*p == '/') {
+      ++p;
+      if (*p == '\0')
+        return false;
+    }
+  }
+  return true;
 }
 
 // libass accepts integer milliseconds and treats event ranges as
@@ -790,71 +825,108 @@ public:
     }
   }
 
+  // Returns retained byte size (> 0) on admission, or 0 on rejection/failure.
+  // Takes ownership of `data` on every path (accepted or rejected).
   int addFont(const std::string &name, int data, unsigned long data_size,
-              const char *dir_path = nullptr) {
+              bool require_dir = false, const char *dir_path = nullptr,
+              unsigned long max_retained_bytes = 0) {
     char *raw_data = reinterpret_cast<char *>(static_cast<uintptr_t>(data));
+    if (!ass_library || !raw_data || data_size == 0 ||
+        data_size > static_cast<unsigned long>(std::numeric_limits<int>::max())) {
+      free(raw_data);
+      return 0;
+    }
+    if (max_retained_bytes > 0 && data_size > max_retained_bytes) {
+      free(raw_data);
+      return 0;
+    }
+    if (require_dir && !isSafeFontDirPath(dir_path)) {
+      free(raw_data);
+      return 0;
+    }
+
+    if (!ft_library && FT_Init_FreeType(&ft_library) != 0) {
+      ft_library = nullptr;
+      free(raw_data);
+      return 0;
+    }
+
     FT_Face face = nullptr;
-    int accepted = 0;
+    if (FT_New_Memory_Face(ft_library,
+                           reinterpret_cast<const FT_Byte *>(raw_data),
+                           static_cast<FT_Long>(data_size), 0, &face) != 0) {
+      if (face)
+        FT_Done_Face(face);
+      free(raw_data);
+      return 0;
+    }
+
     char *embedded_data = raw_data;
     size_t embedded_size = static_cast<size_t>(data_size);
 
-    if (raw_data && data_size > 0 &&
-        data_size <= static_cast<unsigned long>(std::numeric_limits<int>::max())) {
-      if (!ft_library && FT_Init_FreeType(&ft_library) != 0)
-        ft_library = nullptr;
-      if (ft_library &&
-          FT_New_Memory_Face(ft_library,
-                             reinterpret_cast<const FT_Byte *>(raw_data),
-                             static_cast<FT_Long>(data_size), 0, &face) == 0) {
-        accepted = 1;
-        // Single-face WOFF2 fonts are already Brotli-decompressed into an
-        // in-memory SFNT stream by FreeType during validation. Retain that
-        // SFNT for libass's embedded provider so reloadFonts() and
-        // ass_face_open() skip repeated Brotli decompression. Multi-face
-        // WOFF2 collections keep the original buffer so all faces remain
-        // accessible.
-        if (face->num_faces == 1 && face->stream && face->stream->base &&
-            face->stream->base != reinterpret_cast<const unsigned char *>(raw_data) &&
-            face->stream->size > 0 &&
-            face->stream->size <= MAX_ADMITTED_SFNT_BYTES) {
-          char *sfnt = static_cast<char *>(malloc(face->stream->size));
-          if (sfnt) {
-            memcpy(sfnt, face->stream->base, face->stream->size);
-            embedded_data = sfnt;
-            embedded_size = face->stream->size;
-          }
-        }
+    // Single-face WOFF2 fonts are already Brotli-decompressed into an
+    // in-memory SFNT stream by FreeType during validation. Retain that SFNT
+    // when it fits within MAX_ADMITTED_SFNT_BYTES, MAX_WOFF2_EXPANSION_RATIO,
+    // and the caller's remaining memory budget so reloadFonts(), Fontconfig,
+    // and ass_face_open() skip repeated Brotli decompression. Multi-face
+    // WOFF2 collections and oversized expansions fall back to the compressed
+    // input buffer.
+    size_t sfnt_cap = MAX_ADMITTED_SFNT_BYTES;
+    if (max_retained_bytes > 0 &&
+        static_cast<size_t>(max_retained_bytes) < sfnt_cap) {
+      sfnt_cap = static_cast<size_t>(max_retained_bytes);
+    }
+    if (face->num_faces == 1 && face->stream && face->stream->base &&
+        face->stream->base != reinterpret_cast<const unsigned char *>(raw_data) &&
+        face->stream->size > 0 && face->stream->size <= sfnt_cap &&
+        embedded_size <= std::numeric_limits<size_t>::max() / MAX_WOFF2_EXPANSION_RATIO &&
+        face->stream->size <= embedded_size * MAX_WOFF2_EXPANSION_RATIO) {
+      char *sfnt = static_cast<char *>(malloc(face->stream->size));
+      if (sfnt) {
+        memcpy(sfnt, face->stream->base, face->stream->size);
+        embedded_data = sfnt;
+        embedded_size = face->stream->size;
       }
     }
-    if (face)
-      FT_Done_Face(face);
+    FT_Done_Face(face);
 
-    if (accepted) {
-      if (embedded_data != raw_data)
-        free(raw_data);
-      if (dir_path && dir_path[0]) {
-        mkdir(dir_path, 0777);
-        std::string file_path = std::string(dir_path) + "/font";
-        FILE *f = fopen(file_path.c_str(), "wb");
-        if (f) {
-          size_t written = fwrite(embedded_data, 1, embedded_size, f);
-          fclose(f);
-          if (written != embedded_size)
-            remove(file_path.c_str());
-        }
-      }
-#ifdef LIBASS_HAS_ADD_FONT_REF
-      ass_add_font_ref(ass_library, name.c_str(), embedded_data, embedded_size,
-                       releaseFontData, embedded_data);
-#else
-      ass_add_font(ass_library, name.c_str(), embedded_data,
-                   static_cast<int>(embedded_size));
-      free(embedded_data);
-#endif
-    } else {
+    if (embedded_data != raw_data)
       free(raw_data);
+
+    if (require_dir) {
+      bool created_dir = false;
+      if (mkdir(dir_path, 0777) == 0) {
+        created_dir = true;
+      } else if (errno != EEXIST) {
+        free(embedded_data);
+        return 0;
+      }
+      std::string file_path = std::string(dir_path) + "/font";
+      FILE *f = fopen(file_path.c_str(), "wb");
+      bool write_ok = false;
+      if (f) {
+        size_t written = fwrite(embedded_data, 1, embedded_size, f);
+        bool closed = (fclose(f) == 0);
+        write_ok = (written == embedded_size) && closed;
+      }
+      if (!write_ok) {
+        remove(file_path.c_str());
+        if (created_dir)
+          rmdir(dir_path);
+        free(embedded_data);
+        return 0;
+      }
     }
-    return accepted;
+
+#ifdef LIBASS_HAS_ADD_FONT_REF
+    ass_add_font_ref(ass_library, name.c_str(), embedded_data, embedded_size,
+                     releaseFontData, embedded_data);
+#else
+    ass_add_font(ass_library, name.c_str(), embedded_data,
+                 static_cast<int>(embedded_size));
+    free(embedded_data);
+#endif
+    return static_cast<int>(embedded_size);
   }
 
   void setMargin(int top, int bottom, int left, int right) {
@@ -1544,18 +1616,18 @@ EMSCRIPTEN_KEEPALIVE void akarisub_resize_canvas(AkariSub *instance, int width, 
 
 EMSCRIPTEN_KEEPALIVE int akarisub_add_font(AkariSub *instance, const char *name, int data, unsigned long data_size) {
   if (!instance) {
-    free((char *)data);
+    free(reinterpret_cast<char *>(static_cast<uintptr_t>(data)));
     return 0;
   }
-  return instance->addFont(name ? std::string(name) : std::string(), data, data_size);
+  return instance->addFont(name ? std::string(name) : std::string(), data, data_size) > 0 ? 1 : 0;
 }
 
-EMSCRIPTEN_KEEPALIVE int akarisub_add_font_file(AkariSub *instance, const char *name, const char *dir_path, int data, unsigned long data_size) {
+EMSCRIPTEN_KEEPALIVE int akarisub_add_font_file(AkariSub *instance, const char *name, const char *dir_path, int data, unsigned long data_size, unsigned long max_retained_bytes) {
   if (!instance) {
-    free((char *)data);
+    free(reinterpret_cast<char *>(static_cast<uintptr_t>(data)));
     return 0;
   }
-  return instance->addFont(name ? std::string(name) : std::string(), data, data_size, dir_path);
+  return instance->addFont(name ? std::string(name) : std::string(), data, data_size, true, dir_path, max_retained_bytes);
 }
 
 EMSCRIPTEN_KEEPALIVE void akarisub_reload_fonts(AkariSub *instance) {

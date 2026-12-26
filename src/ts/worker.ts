@@ -28,6 +28,7 @@ import {
   assertSubtitleBudget
 } from './subtitle-budget'
 import { createFontReloadScheduler } from './font-reload'
+import { admitAndPersistFontBytes, runPrewarmRender } from './font-admission'
 
 import type {
   ASSEvent,
@@ -291,7 +292,8 @@ interface AkariSubApi {
     namePtr: number,
     dirPathPtr: number,
     dataPtr: number,
-    dataSize: number
+    dataSize: number,
+    maxRetainedBytes: number
   ) => number
   reloadFonts: (handle: number) => void
   setDefaultFont: (handle: number, fontPtr: number) => void
@@ -1242,15 +1244,7 @@ const prewarmRenderer = (time: number, generation: number = trackLifecycle.gener
   const handle = requireHandle()
   ensureRenderCollectBuffer(PREWARM_MAX_IMAGES)
 
-  if (api.renderRawCollect) {
-    // Populate libass shaping, outline, glyph, and bitmap caches without
-    // spending CPU on RGBA float blending/unpremul that prewarm discards.
-    api.renderRawCollect(handle, time, 0, rrcBufPtr, RRC_HEADER_INTS)
-  } else if (blendMode === 'wasm') {
-    api.renderBlendCollect(handle, time, 0, rrcBufPtr, rrcBufCapacity)
-  } else {
-    api.renderImageCollect(handle, time, 0, rrcBufPtr, rrcBufCapacity)
-  }
+  runPrewarmRender(api, handle, time, blendMode, rrcBufPtr, rrcBufCapacity, RRC_HEADER_INTS)
 
   // Prewarming uses the visible libass renderer and can advance libass'
   // internal changed-frame baseline without painting the result. Force the next
@@ -1619,7 +1613,14 @@ self.addFont = async ({ font, requestId }: { font: string | Uint8Array; requestI
       postMessage({ target: 'addFont', requestId, success: false, error: 'Font files are limited to 32 MiB' })
       return
     }
-    const success = writeFontToFS(bytes, false)
+    const remainingBudget = MAX_RUNTIME_FONT_BYTES - runtimeFontBytes
+    if (remainingBudget <= 0 || bytes.byteLength > remainingBudget) {
+      postMessage({ target: 'addFont', requestId, success: false, error: 'Font budget exceeded' })
+      return
+    }
+    const retainedBytes = writeFontToFS(bytes, false, remainingBudget)
+    const success = retainedBytes > 0
+    if (success) runtimeFontBytes += retainedBytes
     postMessage({
       target: 'addFont',
       requestId,
@@ -1794,14 +1795,13 @@ const asyncWrite = (
       activeFontFetches++
       void readBoundedFontUrl(font)
         .then((fontData) => {
-          runtimeFontBytes += fontData.byteLength
-          if (runtimeFontBytes > MAX_RUNTIME_FONT_BYTES) {
-            runtimeFontBytes -= fontData.byteLength
+          const remainingBudget = MAX_RUNTIME_FONT_BYTES - runtimeFontBytes
+          if (remainingBudget <= 0 || fontData.byteLength > remainingBudget) {
             throw new Error('Font budget exceeded')
           }
-          const success = writeFontToFS(fontData, isFallback)
-          if (!success) runtimeFontBytes -= fontData.byteLength
-          settled?.(success)
+          const retainedBytes = writeFontToFS(fontData, isFallback, remainingBudget)
+          if (retainedBytes > 0) runtimeFontBytes += retainedBytes
+          settled?.(retainedBytes > 0)
         })
         .catch((error) => {
           console.error(error)
@@ -1816,8 +1816,11 @@ const asyncWrite = (
     if (activeFontFetches < MAX_CONCURRENT_FONT_FETCHES) run()
     else queuedFontFetches.push(run)
   } else {
-    const success = writeFontToFS(font, isFallback)
-    settled?.(success)
+    const remainingBudget = MAX_RUNTIME_FONT_BYTES - runtimeFontBytes
+    const retainedBytes =
+      remainingBudget > 0 && font.byteLength <= remainingBudget ? writeFontToFS(font, isFallback, remainingBudget) : 0
+    if (retainedBytes > 0) runtimeFontBytes += retainedBytes
+    settled?.(retainedBytes > 0)
   }
 }
 
@@ -1841,68 +1844,6 @@ const scheduleReloadFonts = fontReload.schedule
 // Every runtime font write schedules a reload, so flushing only reloads when one is pending.
 const flushFontReload = fontReload.flush
 
-/**
- * Add a font as an embedded font via ass_add_font(_ref).
- * When fontDir is provided and the WASM build exports addFontFile, the
- * validated font (or its already-decompressed SFNT for single-face WOFF2) is
- * also written directly into `${fontDir}/font` in MEMFS so Fontconfig does not
- * repeat Brotli decompression.
- */
-const addFontAsEmbedded = (uint8: Uint8Array, name: string, fontDir?: string): { accepted: boolean; persisted: boolean } => {
-  if (!_Module || !akariSubHandle) {
-    if (debug) console.warn('[AkariSub] Cannot add embedded font, module or AkariSub not ready:', name)
-    return { accepted: false, persisted: false }
-  }
-  if (uint8.byteLength > MAX_FONT_BYTES) {
-    if (debug) console.warn('[AkariSub] Rejected oversized embedded font:', name)
-    return { accepted: false, persisted: false }
-  }
-
-  try {
-    const api = requireApi()
-    const ptr = _Module._malloc(uint8.length)
-    if (!ptr) {
-      console.warn('[AkariSub] Failed to allocate memory for embedded font:', name)
-      return { accepted: false, persisted: false }
-    }
-
-    self.HEAPU8.set(uint8, ptr)
-
-    let handedToNative = false
-    let accepted = false
-    let persisted = false
-    try {
-      if (fontDir && api.addFontFile) {
-        const addFontFile = api.addFontFile
-        accepted = withCString(name, (namePtr) =>
-          withCString(fontDir, (dirPtr) => {
-            handedToNative = true
-            const ok = addFontFile(akariSubHandle!, namePtr, dirPtr, ptr, uint8.length) === 1
-            persisted = ok && dirPtr !== 0
-            return ok
-          })
-        )
-      } else {
-        accepted = withCString(name, (namePtr) => {
-          handedToNative = true
-          return api.addFont(akariSubHandle!, namePtr, ptr, uint8.length) === 1
-        })
-      }
-    } finally {
-      if (!handedToNative) _Module._free(ptr)
-    }
-    if (!accepted) {
-      if (debug) console.warn('[AkariSub] Rejected embedded font:', name)
-      return { accepted: false, persisted: false }
-    }
-    if (debug) console.log('[AkariSub] Added embedded font:', name, 'size:', uint8.length)
-    return { accepted: true, persisted }
-  } catch (e) {
-    console.warn('[AkariSub] Failed to add embedded font:', name, e)
-    return { accepted: false, persisted: false }
-  }
-}
-
 const allocateFontSlot = (isFallback: boolean): { parentDir: string; subDir: string; fontName: string } => {
   if (isFallback) {
     const id = fallbackFontId++
@@ -1914,29 +1855,49 @@ const allocateFontSlot = (isFallback: boolean): { parentDir: string; subDir: str
 
 /**
  * Admit a font through FreeType/libass before retaining a MEMFS copy.
- * Each font is stored in its own immutable subdirectory so adding later fonts
- * only updates the parent directory mtime and leaves previously cached
- * Fontconfig subdirectory caches valid.
+ * Returns the exact retained byte count (> 0 on success, 0 on rejection) so
+ * callers charge `runtimeFontBytes` accurately even when WOFF2 fonts are
+ * retained as decompressed SFNT.
  */
 const admitAndPersistFont = (
   uint8: Uint8Array,
   parentDir: string,
   subDir: string,
-  fontName: string
-): boolean => {
-  if (!_Module || !akariSubHandle) return false
-  const fontDir = `${parentDir}/${subDir}`
-  const { accepted, persisted } = addFontAsEmbedded(uint8, fontName, fontDir)
-  if (!accepted) return false
-  if (!persisted) {
-    try {
-      _Module.FS_createPath(parentDir, subDir, true, true)
-      _Module.FS_createDataFile(fontDir, 'font', uint8, true, true, true)
-    } catch (e) {
-      console.warn('Failed to write font to filesystem:', `${fontDir}/font`, e)
-    }
+  fontName: string,
+  maxRetainedBytes: number = 0
+): number => {
+  if (!_Module || !akariSubHandle) {
+    if (debug) console.warn('[AkariSub] Cannot add embedded font, module or AkariSub not ready:', fontName)
+    return 0
   }
-  return true
+  const result = admitAndPersistFontBytes(
+    {
+      api: requireApi(),
+      handle: akariSubHandle,
+      malloc: _Module._malloc,
+      free: _Module._free,
+      writeBytes: (bytes, ptr) => self.HEAPU8.set(bytes, ptr),
+      withCString,
+      createPath: _Module.FS_createPath,
+      createDataFile: _Module.FS_createDataFile
+    },
+    uint8,
+    parentDir,
+    subDir,
+    fontName,
+    MAX_FONT_BYTES,
+    maxRetainedBytes,
+    (message, cause) => {
+      if (cause !== undefined) console.warn(`[AkariSub] ${message}`, cause)
+      else console.warn(`[AkariSub] ${message}`)
+    }
+  )
+  if (!result.accepted) {
+    if (debug) console.warn('[AkariSub] Rejected embedded font:', fontName)
+    return 0
+  }
+  if (debug) console.log('[AkariSub] Added embedded font:', fontName, 'retained:', result.retainedBytes)
+  return result.retainedBytes
 }
 
 /**
@@ -1944,25 +1905,37 @@ const admitAndPersistFont = (
  * Fonts are written to separate directories based on priority:
  * - /fonts/attached/a-<id>/font: For attached/preloaded fonts (highest priority)
  * - /fonts/fallback/f-<id>/font: For fallback fonts
+ * Returns the exact retained byte count (0 if rejected).
  */
-const writeFontToFS = (uint8: Uint8Array, isFallback: boolean = true): boolean => {
+const writeFontToFS = (uint8: Uint8Array, isFallback: boolean = true, maxRetainedBytes: number = 0): number => {
   const { parentDir, subDir, fontName } = allocateFontSlot(isFallback)
 
-  if (!admitAndPersistFont(uint8, parentDir, subDir, fontName)) return false
+  const retainedBytes = admitAndPersistFont(uint8, parentDir, subDir, fontName, maxRetainedBytes)
+  if (retainedBytes <= 0) return 0
   scheduleReloadFonts()
-  return true
+  return retainedBytes
 }
 
 /**
  * Immediate admitted-font write without debounced reload (for synchronous loading).
  */
 const writeFontToFSImmediate = (uint8: Uint8Array, isFallback: boolean = true): boolean => {
+  const remainingBudget = MAX_RUNTIME_FONT_BYTES - runtimeFontBytes
+  if (remainingBudget <= 0 || uint8.byteLength > remainingBudget) return false
+
   const { parentDir, subDir, fontName } = allocateFontSlot(isFallback)
 
-  const success = admitAndPersistFont(uint8, parentDir, subDir, fontName)
-  if (success && debug)
-    console.log('[AkariSub] Wrote admitted font to FS:', `${parentDir}/${subDir}/font`, 'size:', uint8.length)
-  return success
+  const retainedBytes = admitAndPersistFont(uint8, parentDir, subDir, fontName, remainingBudget)
+  if (retainedBytes <= 0) return false
+  runtimeFontBytes += retainedBytes
+  if (debug)
+    console.log(
+      '[AkariSub] Wrote admitted font to FS:',
+      `${parentDir}/${subDir}/font`,
+      'retained:',
+      retainedBytes
+    )
+  return true
 }
 
 const processAvailableFonts = (content: string): void => {
