@@ -97,6 +97,7 @@ export {
 } from './wrapper'
 
 export {
+  CodepointIndex,
   collectUnicodeScripts,
   collectUnicodeScriptsFromAss,
   expandScriptAlias,

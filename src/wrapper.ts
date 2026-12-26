@@ -82,6 +82,7 @@ export {
 
 export { parseStreamingTrackOptions } from './ts/streaming'
 export {
+  CodepointIndex,
   collectUnicodeScripts,
   collectUnicodeScriptsFromAss,
   expandScriptAlias,
