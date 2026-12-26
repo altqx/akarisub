@@ -84,6 +84,15 @@ describe('streaming budgets', () => {
     expect(() => assertStreamingEventBatch(new Array(MAX_STREAM_EVENT_BATCH))).not.toThrow()
     expect(() => assertStreamingEventBatch(new Array(MAX_STREAM_EVENT_BATCH + 1))).toThrow()
   })
+
+  test('measures string streaming packets against MAX_STREAM_PACKET_BYTES rather than the track limit', () => {
+    // 2 MiB ASCII has length * 3 = 6 MiB (> 4 MiB) but encoded size = 2 MiB (<= 4 MiB).
+    expect(() => assertStreamingPacket('a'.repeat(2 * 1024 * 1024))).not.toThrow()
+    expect(() => assertStreamingPacket('a'.repeat(MAX_STREAM_PACKET_BYTES))).not.toThrow()
+    expect(() => assertStreamingPacket('a'.repeat(MAX_STREAM_PACKET_BYTES + 1))).toThrow()
+    // Three UTF-8 bytes per character pushes this just over 4 MiB.
+    expect(() => assertStreamingPacket('あ'.repeat(Math.floor(MAX_STREAM_PACKET_BYTES / 3) + 1))).toThrow()
+  })
 })
 
 describe('GPU texture budget', () => {
