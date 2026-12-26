@@ -1,7 +1,7 @@
 export type SettledResult<T> = { ok: true; value: T } | { ok: false; error: unknown }
 
 export interface StartupSubtitleResult {
-  content: string
+  content: string | Uint8Array
   emittedPartialReady: boolean
   fontsScanned?: boolean
 }

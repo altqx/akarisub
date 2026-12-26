@@ -9,7 +9,7 @@ export interface TrackLoader {
     isCurrent: () => boolean,
     partial?: (text: string) => void,
     announcePartial?: boolean
-  ): Promise<{ content: string; emittedPartialReady: boolean; fontsScanned?: boolean }>
+  ): Promise<{ content: TrackContent; emittedPartialReady: boolean; fontsScanned?: boolean }>
   decrypt(content: EncryptedSubtitleContent): Promise<Uint8Array>
   prepare(content: string | Uint8Array | ArrayBuffer): TrackContent
   scanFonts(content: TrackContent): void
@@ -91,7 +91,7 @@ export class TrackLifecycle {
   }
 
   /** Startup loads share cancellation with later track replacement. */
-  async initialUrl(url: string): Promise<{ content: string; emittedPartialReady: boolean; fontsScanned?: boolean }> {
+  async initialUrl(url: string): Promise<{ content: TrackContent; emittedPartialReady: boolean; fontsScanned?: boolean }> {
     this.ensureAlive()
     this.active?.abort()
     const controller = (this.active = new AbortController()),

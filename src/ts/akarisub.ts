@@ -39,7 +39,7 @@ import { MAX_SUBTITLE_BYTES } from './asset-loader'
 import { classifyPerformanceWarnings, parsePreloadTrackSource, resolveCueTracking } from './cue-events'
 import { parseStreamingTrackOptions } from './streaming'
 import { normalizeFontFamilySource } from './font-subsets'
-import { computeCanvasSize, getVideoPosition, fixAlpha, getAlphaBug, getBitmapBug } from './utils'
+import { computeCanvasSize, getVideoPosition, fixAlpha, getAlphaBug, getBitmapBug, unpackEvents } from './utils'
 import {
   applyColorMatrixToRgba,
   canvas2dContextSettings,
@@ -407,8 +407,7 @@ export default class AkariSub extends EventTarget {
   private _gpuBitmapImages: Array<{ image: ImageBitmap; x: number; y: number }> = []
 
   private _timeOffset!: number
-  /** When true, the worker prints libass and renderer logs. */
-  public debug: boolean
+  private _debug!: boolean
   /** Extra scale applied to the subtitle canvas before height limits. */
   public prescaleFactor: number
   /** Maximum canvas height that still receives `prescaleFactor`. */
@@ -2071,7 +2070,13 @@ export default class AkariSub extends EventTarget {
 
   /** Return a snapshot of every event in the loaded track. */
   async getEvents(): Promise<ASSEvent[]> {
-    const data = await this._fetchFromWorker<{ events: ASSEvent[] }>({ target: 'getEvents' })
+    const data = await this._fetchFromWorker<
+      | { events: ASSEvent[]; packed?: false }
+      | { packed: true; count: number; ints: Int32Array; strBytes: Uint8Array }
+    >({ target: 'getEvents' })
+    if (data.packed) {
+      return unpackEvents(data.count, data.ints, data.strBytes)
+    }
     return data.events ?? []
   }
 
@@ -2207,6 +2212,19 @@ export default class AkariSub extends EventTarget {
     this._syncVideoClock()
     this._primePreparedFrames(this._currentExactFrameMediaTime())
     this._dispatchNextPreparation()
+  }
+
+  /** When true, the worker prints libass and renderer logs. */
+  get debug(): boolean {
+    return this._debug
+  }
+
+  set debug(value: boolean) {
+    const next = !!value
+    const previous = this._debug
+    this._debug = next
+    if (typeof previous !== 'boolean' || next === previous || this._destroyed || !this._worker) return
+    void this.sendMessage('setDebug', { debug: next })
   }
 
   /** Subtitle time offset in seconds. Changing it discards prepared frames rendered with the previous offset. */

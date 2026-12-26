@@ -541,6 +541,7 @@ export type WorkerOutboundMessage =
       hdr?: boolean
     }
   | { target: 'getEvents'; events: ASSEvent[] }
+  | { target: 'getEvents'; packed: true; count: number; ints: Int32Array; strBytes: Uint8Array }
   | { target: 'getStyles'; styles: ASSStyle[]; time: number }
   | { target: 'getStats'; stats: Partial<PerformanceStats> }
   | { target: 'resetStats'; success: boolean }
@@ -689,6 +690,7 @@ export type WorkerInboundMessage =
       applyColorMatrixInWorker?: boolean
     }
   | { target: 'colorMatrix'; matrix: readonly [number, number, number, number, number, number, number, number, number] | null }
+  | { target: 'setDebug'; debug: boolean }
 
 /** Metadata passed to `HTMLVideoElement.requestVideoFrameCallback`. */
 export interface VideoFrameCallbackMetadata {
@@ -718,6 +720,7 @@ export interface AkariSubModule extends EmscriptenModule {
   _free: (ptr: number) => void
   _akarisub_create: (width: number, height: number, fallbackFontPtr: number, debug: number) => number
   _akarisub_destroy: (handle: number) => void
+  _akarisub_set_log_level?: (handle: number, level: number) => void
   _akarisub_set_drop_animations: (handle: number, value: number) => void
   _akarisub_set_adaptive_blend_layouts: (handle: number, value: number) => void
   _akarisub_create_track_mem: (handle: number, contentPtr: number) => void
@@ -772,6 +775,7 @@ export interface AkariSubModule extends EmscriptenModule {
   _akarisub_event_set_int: (handle: number, index: number, field: number, value: number) => void
   _akarisub_event_get_str: (handle: number, index: number, field: number) => number
   _akarisub_event_set_str: (handle: number, index: number, field: number, valuePtr: number) => void
+  _akarisub_pack_events?: (handle: number, redactStrings: number, outMetaPtr: number) => number
   _akarisub_style_get_num: (handle: number, index: number, field: number) => number
   _akarisub_style_set_num: (handle: number, index: number, field: number, value: number) => void
   _akarisub_style_get_str: (handle: number, index: number, field: number) => number
