@@ -40,14 +40,20 @@ import type {
   RawASSImage,
   StreamingTrackOptions,
   SubtitleColorSpace,
+  WebYCbCrColorSpace,
   WorkerInboundMessage
 } from './types'
 import { parseAss, dropBlur, fixPlayRes, libassYCbCrMap } from './utils'
 import {
+  applyColorMatrixToRgba,
   applyWebGL2ColorSpace,
   canvas2dContextSettings,
   createSubtitleImageData,
-  type CanvasColorSpace
+  getColorMatrix3,
+  isIdentityColorMatrix,
+  normalizeVideoColorSpace,
+  type CanvasColorSpace,
+  type ColorMatrix3
 } from './color-space'
 import { glueUrlFromWasmUrl } from './wasm'
 import { compensatedMediaTime, isStalePresentation, updateTimingCompensation } from './timing'
@@ -217,6 +223,9 @@ let preparedBufferCanvas: OffscreenCanvas | null = null
 let preparedBufferCtx: OffscreenCanvasRenderingContext2D | null = null
 let akariSubHandle = 0
 let subtitleColorSpace: SubtitleColorSpace = null
+let videoColorSpace: WebYCbCrColorSpace | null = null
+let applyColorMatrixInWorker = true
+let activeColorMatrix: ColorMatrix3 | null = null
 let canvasColorSpace: CanvasColorSpace = 'srgb'
 let hdrCanvas = false
 let wasmSimd = false
@@ -267,6 +276,36 @@ const applyCanvasColorSpace = (space?: CanvasColorSpace, hdr?: boolean): void =>
     changed = true
   }
   if (changed) resetSoftwareCanvasContexts()
+}
+
+const updateActiveColorMatrix = (): boolean => {
+  const candidate =
+    applyColorMatrixInWorker && subtitleColorSpace && videoColorSpace && subtitleColorSpace !== videoColorSpace
+      ? getColorMatrix3(subtitleColorSpace, videoColorSpace)
+      : null
+  const next = candidate && !isIdentityColorMatrix(candidate) ? candidate : null
+  const changed = activeColorMatrix !== next
+  activeColorMatrix = next
+  return changed
+}
+
+const applyVideoColorConversion = (
+  nextVideoColorSpace?: string | null,
+  nextApplyInWorker?: boolean,
+  triggerRender: boolean = false
+): void => {
+  if (nextVideoColorSpace !== undefined) {
+    videoColorSpace = normalizeVideoColorSpace(nextVideoColorSpace)
+  }
+  if (nextApplyInWorker !== undefined) {
+    applyColorMatrixInWorker = !!nextApplyInWorker
+  }
+  if (updateActiveColorMatrix()) {
+    markNextRenderForced()
+    if (triggerRender && akariSubHandle && !rawAssGpuRenderer && self.width > 0 && self.height > 0) {
+      render(getRenderClockTime(), 1)
+    }
+  }
 }
 
 interface AkariSubApi {
@@ -1972,6 +2011,7 @@ const publishPartialTrack = (text: string): boolean => {
   rebuildCueTimes()
   firstTrackEventStartTime = getFirstEventStartTime()
   subtitleColorSpace = libassYCbCrMap[requireApi().getTrackColorSpace(requireHandle())]
+  updateActiveColorMatrix()
   markNextRenderForced()
   postMessage({ target: 'verifyColorSpace', subtitleColorSpace })
   return true
@@ -2148,6 +2188,7 @@ const finishTrackLoad = (requestId?: number): void => {
   rebuildCueTimes()
   firstTrackEventStartTime = getFirstEventStartTime()
   subtitleColorSpace = libassYCbCrMap[api.getTrackColorSpace(handle)]
+  updateActiveColorMatrix()
   markNextRenderForced()
   postMessage({ target: 'verifyColorSpace', subtitleColorSpace })
   postMessage({ target: 'trackReady', requestId })
@@ -2158,7 +2199,11 @@ self.setTrack = ({ content }: { content: string | Uint8Array | ArrayBuffer }): v
 self.setEncryptedTrack = ({ content }: { content: EncryptedSubtitleContent }): Promise<void> =>
   trackLifecycle.setEncrypted(content)
 
-self.getColorSpace = (): void => {
+self.getColorSpace = (data?: {
+  videoColorSpace?: string | null
+  applyColorMatrixInWorker?: boolean
+}): void => {
+  applyVideoColorConversion(data?.videoColorSpace, data?.applyColorMatrixInWorker, true)
   postMessage({ target: 'verifyColorSpace', subtitleColorSpace })
 }
 
@@ -2167,6 +2212,8 @@ self.freeTrack = (): void => {
   trackLifecycle.invalidate()
   firstTrackEventStartTime = null
   protectedTrackContent = false
+  subtitleColorSpace = null
+  updateActiveColorMatrix()
   const api = requireApi()
   const handle = requireHandle()
   api.removeTrack(handle)
@@ -2724,11 +2771,13 @@ const render = (
     }
 
     const useAsyncBitmapPath = asyncRender && prepareId == null
+    const colorMatrix = activeColorMatrix
 
     if (useAsyncBitmapPath) {
       const promises = frameBitmapPromises
       promises.length = written
       const bitmapOptionsEnabled = asyncRenderOptions
+      const colorConverted = colorMatrix != null
 
       for (let i = 0; i < written; ++i) {
         const metaOffset = i * RRC_IMG_STRIDE
@@ -2747,6 +2796,9 @@ const render = (
           // by a view into a larger buffer; give them a standalone copy.
           rawData = rawData.slice()
         }
+        if (colorMatrix) {
+          applyColorMatrixToRgba(rawData, colorMatrix)
+        }
 
         const imageData = createSubtitleImageData(rawData, item.w, item.h)
 
@@ -2763,7 +2815,17 @@ const render = (
             images[i].image = bitmaps[i]
           }
           if (debug) times.JSBitmapGenerationTime = Date.now() - (times.JSRenderTime || 0)
-          paintImages({ images, buffers: bitmaps, times, requestId, renderEpoch, prepareId, time, presentationId })
+          paintImages({
+            images,
+            buffers: bitmaps,
+            times,
+            requestId,
+            renderEpoch,
+            prepareId,
+            time,
+            presentationId,
+            colorConverted
+          })
           return
         }
 
@@ -2822,12 +2884,25 @@ const render = (
           const byteLength = item.w * item.h * 4
           const copiedData = copyTarget.subarray(copyOffset, copyOffset + byteLength)
           copiedData.set(self.HEAPU8C.subarray(imagePtr, imagePtr + byteLength))
+          if (colorMatrix) {
+            applyColorMatrixToRgba(copiedData, colorMatrix)
+          }
           item.image = copiedData
           copyOffset += byteLength
         }
         images[i] = item
       }
-      paintImages({ images, buffers, times, requestId, renderEpoch, prepareId, time, presentationId })
+      paintImages({
+        images,
+        buffers,
+        times,
+        requestId,
+        renderEpoch,
+        prepareId,
+        time,
+        presentationId,
+        colorConverted: copyTarget != null && colorMatrix != null
+      })
     }
   } else {
     // Not drawn, but the pack result is current: upload it with the next draw.
@@ -3098,7 +3173,8 @@ const paintImages = ({
   renderEpoch,
   prepareId,
   time,
-  presentationId
+  presentationId,
+  colorConverted = false
 }: {
   times: RenderTimes
   images: RenderResultItem[]
@@ -3108,6 +3184,7 @@ const paintImages = ({
   prepareId?: number
   time?: number
   presentationId?: number
+  colorConverted?: boolean
 }): void => {
   metrics.pendingRenders--
 
@@ -3133,6 +3210,7 @@ const paintImages = ({
     target: 'render',
     asyncRender,
     preblended: blendMode === 'wasm',
+    colorConverted,
     images,
     times,
     width,
@@ -3165,6 +3243,7 @@ const paintImages = ({
         }
       }
     } else {
+      const colorMatrix = activeColorMatrix
       for (let i = 0; i < imageCount; i++) {
         const img = images[i]
         if (img.image) {
@@ -3174,6 +3253,9 @@ const paintImages = ({
           const pointer = img.image as number
           const byteLength = imgW * imgH * 4
           const rawData = self.HEAPU8C.subarray(pointer, pointer + byteLength)
+          if (colorMatrix) {
+            applyColorMatrixToRgba(rawData, colorMatrix)
+          }
 
           if (blendMode === 'wasm') {
             // WASM blend planes are flattened and disjoint, so direct writes
@@ -3253,6 +3335,12 @@ self.init = async (data: any): Promise<void> => {
   hasBitmapBug = data.hasBitmapBug
   cueTracking = resolveCueTracking(data.cueTracking)
   applyCanvasColorSpace(data.canvasColorSpace, data.hdr)
+  if (data.videoColorSpace !== undefined) {
+    videoColorSpace = normalizeVideoColorSpace(data.videoColorSpace)
+  }
+  if (data.applyColorMatrixInWorker !== undefined) {
+    applyColorMatrixInWorker = !!data.applyColorMatrixInWorker
+  }
   wasmSimd = !!data.wasmSimd
   wasmThreads = !!data.wasmThreads
   fullTrackWarmupEnabled = !!data.fullTrackWarmup
@@ -3660,6 +3748,7 @@ self.init = async (data: any): Promise<void> => {
     rebuildCueTimes()
     firstTrackEventStartTime = getFirstEventStartTime()
     subtitleColorSpace = libassYCbCrMap[requireApi().getTrackColorSpace(requireHandle())]
+    updateActiveColorMatrix()
     requireApi().setDropAnimations(requireHandle(), data.dropAllAnimations || 0)
     requireApi().setAdaptiveBlendLayouts(requireHandle(), data.adaptiveBlendLayouts ? 1 : 0)
     blockingFullTrackWarmup = data.blockingFullTrackWarmup
@@ -3926,6 +4015,7 @@ self.video = ({
   isPaused,
   rate: newRate,
   renderAhead,
+  colorSpace,
   canvasColorSpace: nextColorSpace,
   hdr
 }: {
@@ -3933,10 +4023,14 @@ self.video = ({
   isPaused?: boolean
   rate?: number
   renderAhead?: number
+  colorSpace?: string | null
   canvasColorSpace?: CanvasColorSpace
   hdr?: boolean
 }): void => {
   applyCanvasColorSpace(nextColorSpace, hdr)
+  if (colorSpace !== undefined) {
+    applyVideoColorConversion(colorSpace, undefined, false)
+  }
   if (renderAhead != null && Number.isFinite(renderAhead)) configuredRenderAheadSeconds = renderAhead
   if (currentTime != null) setCurrentTime(currentTime)
   if (isPaused != null) setIsPaused(isPaused)

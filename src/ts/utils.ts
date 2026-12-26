@@ -4,6 +4,8 @@ export {
   libassYCbCrMap,
   getColorSpaceFilterUrl,
   getColorMatrix3,
+  applyColorMatrixToRgba,
+  isIdentityColorMatrix,
   IDENTITY_COLOR_MATRIX
 } from './color-space'
 export type { CanvasColorSpace, VideoColorProfile, VideoPrimaries, VideoTransfer, ColorMatrix3 } from './color-space'
