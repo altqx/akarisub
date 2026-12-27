@@ -10,47 +10,48 @@ Regenerate it with `bun run license:third-party` after dependency, submodule, fo
 
 | Component | Version/source | License | Use |
 | --- | --- | --- | --- |
-| Brotli | v1.2.0-145-g8e10eeb (lib/brotli) | MIT | Compiled into the WebAssembly worker for Brotli-compressed font data. |
-| Expat | R_2_8_2 (lib/expat) | MIT | Compiled into the WebAssembly worker as an XML parser dependency. |
-| FreeType | VER-2-14-3-81-g9e9d3b73f (lib/freetype) | FreeType License | Compiled into the WebAssembly worker for font loading and rasterization. |
-| FriBidi | v1.0.16-5-g069a7e3 (lib/fribidi) | LGPL-2.1-or-later | Compiled into the WebAssembly worker for bidirectional text support. |
+| Brotli | go/brotli/v1.2.1 (lib/brotli) | MIT | Compiled into the WebAssembly worker for Brotli-compressed font data. |
+| Expat | R_2_9_0 (lib/expat) | MIT | Compiled into the WebAssembly worker as an XML parser dependency. |
+| FreeType | VER-2-14-2 (lib/freetype) | FreeType License | Compiled into the WebAssembly worker for font loading and rasterization. |
+| FriBidi | v1.0.18 (lib/fribidi) | LGPL-2.1-or-later | Compiled into the WebAssembly worker for bidirectional text support. |
 | fontconfig | 2.18.3 (lib/fontconfig) | HPND-style license with additional notices | Compiled into the WebAssembly worker for font fallback and matching. |
-| HarfBuzz | 14.3.0 (lib/harfbuzz) | Old MIT | Compiled into the WebAssembly worker for text shaping. |
-| libass | 3fef2c1 (lib/libass) | ISC | Compiled into the WebAssembly worker for ASS/SSA subtitle rendering. |
-| Liberation Sans | assets/default.woff2 (assets/default.woff2) | OFL-1.1 | Bundled fallback font asset used by default renderer options. |
+| HarfBuzz | 14.5.1 (lib/harfbuzz) | Old MIT | Compiled into the WebAssembly worker for text shaping. |
+| libass | 0.17.5-161-ga052027 (lib/libass) | ISC | Compiled into the WebAssembly worker for ASS/SSA subtitle rendering. |
+| Liberation Sans | assets/default.woff2 | OFL-1.1 | Bundled fallback font asset used by default renderer options. |
 | Emscripten runtime | 6.0.6 (pkg/akarisub.js) | MIT OR NCSA | Generated JavaScript runtime wrapper used by the WebAssembly worker. |
 
 ## Bun/npm Packages
 
 | Package | Version | License | Source |
 | --- | --- | --- | --- |
-| `@types/bun` | 1.4.0 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped.git |
-| `@types/emscripten` | 1.41.5 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped.git |
+| `@types/bun` | 1.5.0 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped.git |
+| `@types/emscripten` | 1.41.6 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped.git |
 | `@types/node` | 25.0.9 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped.git |
-| `@typescript/typescript-aix-ppc64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-darwin-arm64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-darwin-x64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-freebsd-arm64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-freebsd-x64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-linux-arm` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-linux-arm64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-linux-loong64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-linux-mips64el` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-linux-ppc64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-linux-riscv64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-linux-s390x` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-linux-x64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-netbsd-arm64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-netbsd-x64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-openbsd-arm64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-openbsd-x64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-sunos-x64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-win32-arm64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@typescript/typescript-win32-x64` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
-| `@webgpu/types` | 0.1.72 | BSD-3-Clause | gpuweb/types |
-| `bun-types` | 1.4.0 | MIT | https://github.com/oven-sh/bun |
-| `prettier` | 3.9.6 | MIT | prettier/prettier |
-| `typescript` | 7.0.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-aix-ppc64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-android-arm64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-darwin-arm64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-darwin-x64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-freebsd-arm64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-freebsd-x64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-linux-arm` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-linux-arm64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-linux-loong64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-linux-mips64el` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-linux-ppc64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-linux-riscv64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-linux-s390x` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-linux-x64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-netbsd-arm64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-netbsd-x64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-openbsd-arm64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-openbsd-x64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-sunos-x64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-win32-arm64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@typescript/typescript-win32-x64` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
+| `@webgpu/types` | 0.1.74 | BSD-3-Clause | git+https://github.com/gpuweb/types.git |
+| `bun-types` | 1.5.0 | MIT | https://github.com/oven-sh/bun |
+| `prettier` | 3.10.3 | MIT | prettier/prettier |
+| `typescript` | 7.1.2 | Apache-2.0 | https://github.com/microsoft/TypeScript.git |
 | `undici-types` | 7.16.0 | MIT | git+https://github.com/nodejs/undici.git |
 
 ## License Texts
@@ -283,11 +284,11 @@ Legal Terms
 
 License source: lib/fribidi/COPYING
 
-		  GNU LESSER GENERAL PUBLIC LICENSE
-		       Version 2.1, February 1999
+                  GNU LESSER GENERAL PUBLIC LICENSE
+                       Version 2.1, February 1999
 
  Copyright (C) 1991, 1999 Free Software Foundation, Inc.
-     51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+ <https://fsf.org/>
  Everyone is permitted to copy and distribute verbatim copies
  of this license document, but changing it is not allowed.
 
@@ -295,7 +296,7 @@ License source: lib/fribidi/COPYING
  as the successor of the GNU Library Public License, version 2, hence
  the version number 2.1.]
 
-			    Preamble
+                            Preamble
 
   The licenses for most software are designed to take away your
 freedom to share and change it.  By contrast, the GNU General Public
@@ -397,7 +398,7 @@ modification follow.  Pay close attention to the difference between a
 former contains code derived from the library, whereas the latter must
 be combined with the library in order to run.
 
-		  GNU LESSER GENERAL PUBLIC LICENSE
+                  GNU LESSER GENERAL PUBLIC LICENSE
    TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION
 
   0. This License Agreement applies to any software library or other
@@ -717,7 +718,7 @@ decision will be guided by the two goals of preserving the free status
 of all derivatives of our free software and of promoting the sharing
 and reuse of software generally.
 
-			    NO WARRANTY
+                            NO WARRANTY
 
   15. BECAUSE THE LIBRARY IS LICENSED FREE OF CHARGE, THERE IS NO
 WARRANTY FOR THE LIBRARY, TO THE EXTENT PERMITTED BY APPLICABLE LAW.
@@ -740,7 +741,7 @@ FAILURE OF THE LIBRARY TO OPERATE WITH ANY OTHER SOFTWARE), EVEN IF
 SUCH HOLDER OR OTHER PARTY HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH
 DAMAGES.
 
-		     END OF TERMS AND CONDITIONS
+                     END OF TERMS AND CONDITIONS
 
            How to Apply These Terms to Your New Libraries
 
@@ -769,8 +770,7 @@ convey the exclusion of warranty; and each file should have at least the
     Lesser General Public License for more details.
 
     You should have received a copy of the GNU Lesser General Public
-    License along with this library; if not, write to the Free Software
-    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+    License along with this library; if not, see <https://www.gnu.org/licenses/>.
 
 Also add information on how to contact you by electronic and paper mail.
 
@@ -781,8 +781,8 @@ necessary.  Here is a sample; alter the names:
   Yoyodyne, Inc., hereby disclaims all copyright interest in the
   library `Frob' (a library for tweaking knobs) written by James Random Hacker.
 
-  <signature of Ty Coon>, 1 April 1990
-  Ty Coon, President of Vice
+  <signature of Moe Ghoul>, 1 April 1990
+  Moe Ghoul, President of Vice
 
 That's all there is to it!
 
@@ -1288,7 +1288,9 @@ License source: node_modules/@types/node/LICENSE
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
-### @typescript/typescript-aix-ppc64 npm package
+### typescript npm package
+
+Applies to: typescript npm package, @typescript/typescript-aix-ppc64 npm package, @typescript/typescript-android-arm64 npm package, @typescript/typescript-darwin-arm64 npm package, @typescript/typescript-darwin-x64 npm package, @typescript/typescript-freebsd-arm64 npm package, @typescript/typescript-freebsd-x64 npm package, @typescript/typescript-linux-arm npm package, @typescript/typescript-linux-arm64 npm package, @typescript/typescript-linux-loong64 npm package, @typescript/typescript-linux-mips64el npm package, @typescript/typescript-linux-ppc64 npm package, @typescript/typescript-linux-riscv64 npm package, @typescript/typescript-linux-s390x npm package, @typescript/typescript-netbsd-arm64 npm package, @typescript/typescript-netbsd-x64 npm package, @typescript/typescript-openbsd-arm64 npm package, @typescript/typescript-openbsd-x64 npm package, @typescript/typescript-sunos-x64 npm package, @typescript/typescript-win32-arm64 npm package, @typescript/typescript-win32-x64 npm package
 
 License source: node_modules/typescript/LICENSE
 

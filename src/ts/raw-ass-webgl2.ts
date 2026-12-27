@@ -192,20 +192,27 @@ function compileRawAssShader(gl: WebGL2RenderingContext, type: number, source: s
 
 function linkRawAssProgram(gl: WebGL2RenderingContext, vertexSource: string, fragmentSource: string): WebGLProgram {
   const vert = compileRawAssShader(gl, gl.VERTEX_SHADER, vertexSource)
-  const frag = compileRawAssShader(gl, gl.FRAGMENT_SHADER, fragmentSource)
-  const program = gl.createProgram()
-  if (!program) throw new Error('Failed to create WebGL2 program')
-  gl.attachShader(program, vert)
-  gl.attachShader(program, frag)
-  gl.linkProgram(program)
-  gl.deleteShader(vert)
-  gl.deleteShader(frag)
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    const info = gl.getProgramInfoLog(program)
-    gl.deleteProgram(program)
-    throw new Error(`Raw ASS WebGL2 program link failed: ${info}`)
+  let frag: WebGLShader | null = null
+  let program: WebGLProgram | null = null
+  try {
+    frag = compileRawAssShader(gl, gl.FRAGMENT_SHADER, fragmentSource)
+    program = gl.createProgram()
+    if (!program) throw new Error('Failed to create WebGL2 program')
+    gl.attachShader(program, vert)
+    gl.attachShader(program, frag)
+    gl.linkProgram(program)
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      const info = gl.getProgramInfoLog(program)
+      throw new Error(`Raw ASS WebGL2 program link failed: ${info}`)
+    }
+    return program
+  } catch (error) {
+    if (program) gl.deleteProgram(program)
+    throw error
+  } finally {
+    gl.deleteShader(vert)
+    if (frag) gl.deleteShader(frag)
   }
-  return program
 }
 
 /**
@@ -298,6 +305,8 @@ export class RawASSImageWebGL2Renderer {
       try {
         this._setupGL(this._lastWidth, this._lastHeight)
       } catch (error) {
+        this._contextLost = true
+        this._markAtlasDirty()
         console.error('[AkariSub] Raw ASS WebGL2 context restore failed:', error)
         return
       }
@@ -421,10 +430,13 @@ export class RawASSImageWebGL2Renderer {
     this._altAtlasTexLayers = 0
     this._atlasInstanceCapacity = 0
     this._markAtlasDirty()
+    let program: WebGLProgram | null = null
+    let vao: WebGLVertexArrayObject | null = null
+    let buffer: WebGLBuffer | null = null
     try {
-      const program = linkRawAssProgram(gl, RAW_ASS_ATLAS_VERTEX_SHADER, RAW_ASS_ATLAS_FRAGMENT_SHADER)
-      const vao = gl.createVertexArray()
-      const buffer = gl.createBuffer()
+      program = linkRawAssProgram(gl, RAW_ASS_ATLAS_VERTEX_SHADER, RAW_ASS_ATLAS_FRAGMENT_SHADER)
+      vao = gl.createVertexArray()
+      buffer = gl.createBuffer()
       if (!vao || !buffer) throw new Error('Failed to create WebGL2 atlas buffers')
       const colorMatrixLoc = gl.getUniformLocation(program, 'u_colorMatrix')
       gl.useProgram(program)
@@ -455,6 +467,9 @@ export class RawASSImageWebGL2Renderer {
       this._atlasResolutionLoc = gl.getUniformLocation(program, 'u_resolution')
       this._atlasColorMatrixLoc = colorMatrixLoc
     } catch (error) {
+      if (program) gl.deleteProgram(program)
+      if (vao) gl.deleteVertexArray(vao)
+      if (buffer) gl.deleteBuffer(buffer)
       console.warn('[AkariSub] Raw ASS WebGL2 atlas path unavailable:', error)
     }
   }
@@ -713,16 +728,23 @@ export class RawASSImageWebGL2Renderer {
 
   /** Returns the layers one batch may use; 0 when one mask layer exceeds the GPU budget. */
   private _ensureTextureArray(maxW: number, maxH: number, count: number): number {
-    const newW = Math.max(this._texWidth, maxW)
-    const newH = Math.max(this._texHeight, maxH)
-    const cap = textureArrayLayerCap(newW, newH, 1, RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS)
-    if (cap === 0) return 0
-    const c = Math.min(count, cap)
-    if (maxW <= this._texWidth && maxH <= this._texHeight && c <= this._texLayers) {
-      return Math.min(cap, this._texLayers)
+    const frameCap = textureArrayLayerCap(maxW, maxH, 1, RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS)
+    if (frameCap === 0) return 0
+
+    const unionW = Math.max(this._texWidth, maxW)
+    const unionH = Math.max(this._texHeight, maxH)
+    const unionCap = textureArrayLayerCap(unionW, unionH, 1, RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS)
+    if (unionCap === 0) {
+      this._allocateTextureArray(maxW, maxH, Math.min(count, frameCap))
+      return Math.min(frameCap, this._texLayers)
     }
-    this._allocateTextureArray(newW, newH, Math.max(this._texLayers, c))
-    return Math.min(cap, this._texLayers)
+
+    const c = Math.min(count, unionCap)
+    if (maxW <= this._texWidth && maxH <= this._texHeight && c <= this._texLayers) {
+      return Math.min(unionCap, this._texLayers)
+    }
+    this._allocateTextureArray(unionW, unionH, Math.max(this._texLayers, c))
+    return Math.min(unionCap, this._texLayers)
   }
 
   updateSize(width: number, height: number): void {

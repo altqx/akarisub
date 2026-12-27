@@ -84,7 +84,13 @@ export class GPURecovery {
   }
 
   begin(renderer: GPURenderer, reason: RendererRecoveryReason): boolean {
-    if (this.destroyed || this.host.current() !== renderer || this.operation) return false
+    if (this.destroyed || this.host.current() !== renderer) return false
+    if (this.operation) {
+      if (this.operation.restoring) {
+        this.fail(renderer, new Error(`GPU ${reason} occurred during recovery replay`))
+      }
+      return false
+    }
     this.operation = { renderer, reason, restoring: false }
     this.generation++
     this.host.begin(reason)
@@ -101,17 +107,20 @@ export class GPURecovery {
     const current = () => !this.destroyed && generation === this.generation && this.operation != null
     let replacement: GPURenderer | null = null
     try {
-      renderer.destroy()
+      this.safeDestroy(renderer)
       replacement = create()
       await initialize(replacement, current)
       if (!current()) {
-        replacement.destroy()
+        this.safeDestroy(replacement)
+        replacement = null
         return
       }
-      this.host.use(replacement)
-      await this.restore(replacement)
+      const adopted = replacement
+      this.host.use(adopted)
+      replacement = null
+      await this.restore(adopted)
     } catch (error) {
-      if (replacement && this.host.current() !== replacement) replacement.destroy()
+      if (replacement && this.host.current() !== replacement) this.safeDestroy(replacement)
       if (current()) this.fail(renderer, error)
     }
   }
@@ -134,8 +143,8 @@ export class GPURecovery {
     try {
       await this.host.replay(renderer)
       if (this.destroyed || generation !== this.generation || this.host.current() !== renderer) return
-      this.operation = null
       this.host.recovered(operation.reason)
+      if (generation === this.generation) this.operation = null
     } catch (error) {
       if (generation === this.generation) this.fail(renderer, error)
     }
@@ -146,19 +155,11 @@ export class GPURecovery {
     if (this.destroyed || !operation) return
     if (this.host.current() !== renderer && operation.renderer !== renderer) return
     this.clearTimer()
-    try {
-      renderer.destroy()
-    } catch {
-      /* Lost devices can reject cleanup. */
-    }
+    this.safeDestroy(renderer)
     // A failed replacement must not leave a second live renderer behind.
     const current = this.host.current()
     if (current && current !== renderer && current !== operation.renderer) {
-      try {
-        current.destroy()
-      } catch {
-        /* Lost replacement. */
-      }
+      this.safeDestroy(current)
     }
     this.host.use(null)
     this.operation = null
@@ -174,6 +175,14 @@ export class GPURecovery {
     const snapshot = this.retained
     this.retained = null
     if (snapshot) this.host.discard(snapshot)
+  }
+
+  private safeDestroy(renderer: GPURenderer): void {
+    try {
+      renderer.destroy()
+    } catch {
+      /* Lost or aborted devices can reject cleanup. */
+    }
   }
 
   private clearTimer(): void {

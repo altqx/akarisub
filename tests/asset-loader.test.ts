@@ -234,7 +234,7 @@ describe('fetchBoundedAsset (default streaming GET)', () => {
           })
         }) as typeof fetch
       })
-    ).rejects.toThrow('Subtitle files are limited to 32 MiB')
+    ).rejects.toThrow('Subtitle files are limited to 32 bytes')
     expect(calls).toBe(1)
   })
 
@@ -251,7 +251,7 @@ describe('fetchBoundedAsset (default streaming GET)', () => {
           return new Response(file, { status: 200 })
         }) as typeof fetch
       })
-    ).rejects.toThrow('Subtitle files are limited to 32 MiB')
+    ).rejects.toThrow('Subtitle files are limited to 16 bytes')
     expect(calls).toBe(1)
   })
 
@@ -383,7 +383,7 @@ describe('fetchBoundedAsset (default streaming GET)', () => {
             emittedChunks.push(chunk)
           }
         })
-      ).rejects.toThrow('Subtitle files are limited to 32 MiB')
+      ).rejects.toThrow('Subtitle files are limited to 100 bytes')
 
       expect(calls).toBe(1)
       expect(cancelled).toBe(true)
@@ -1006,7 +1006,7 @@ describe('fetchBoundedAsset (explicit preferRange mode)', () => {
             headers: { 'content-range': 'bytes 0-7/64' }
           })) as typeof fetch
       })
-    ).rejects.toThrow('Subtitle files are limited to 32 MiB')
+    ).rejects.toThrow('Subtitle files are limited to 32 bytes')
   })
 
   test('continues unknown-total ranges until the server returns 416', async () => {

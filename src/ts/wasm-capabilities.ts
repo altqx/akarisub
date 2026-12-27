@@ -59,11 +59,11 @@ export function selectWasmBinary(options: WasmBinaryOptions): WasmBinarySelectio
   const simd = supportsWasmSimd()
   const threads = supportsWasmThreads()
 
-  if (threads && options.mtWasmUrl) {
+  if (simd && threads && options.mtWasmUrl) {
     return {
       wasmUrl: options.mtWasmUrl,
       glueUrl: options.mtGlueUrl,
-      simd,
+      simd: true,
       threads: true
     }
   }

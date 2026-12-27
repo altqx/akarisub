@@ -110,7 +110,7 @@ static const size_t MAX_RENDER_PIXELS = 32 * 1024 * 1024;
 static const size_t MAX_RENDER_BUFFER_BYTES = 256 * 1024 * 1024;
 // A blend part needs RGBA float scratch (16 bytes/pixel) plus 4 bytes of output.
 static const size_t MAX_BLEND_PART_PIXELS =
-    MAX_RENDER_BUFFER_BYTES / (4 * sizeof(float));
+    MAX_RENDER_BUFFER_BYTES / (4 * sizeof(float) + sizeof(unsigned int));
 static const size_t MAX_RETAINED_BLEND_SCRATCH_BYTES = 64 * 1024 * 1024;
 static const size_t MAX_RETAINED_BLEND_SCRATCH_BYTES_CEILING = 140 * 1024 * 1024;
 static const int OVERSIZED_SCRATCH_IDLE_FRAMES = 60;
@@ -169,6 +169,14 @@ static inline long long eventEndMs(const ASS_Event *evt) {
   return start + dur;
 }
 
+static inline int clampToInt(long long value) {
+  if (value > std::numeric_limits<int>::max())
+    return std::numeric_limits<int>::max();
+  if (value < std::numeric_limits<int>::min())
+    return std::numeric_limits<int>::min();
+  return static_cast<int>(value);
+}
+
 // libass accepts integer milliseconds and treats event ranges as
 // Start <= now < Start + Duration. JavaScript seconds that came from an exact
 // integer millisecond can land one floating-point step below that integer after
@@ -177,6 +185,28 @@ static inline long long eventEndMs(const ASS_Event *evt) {
 // Keep the full 64-bit range expected by ass_render_frame instead of narrowing
 // long media timelines to int.
 static long long toLibassTimestampMs(double seconds) {
+  // Inspect IEEE-754 bits directly so NaN/Inf handling is not optimized away
+  // under -ffast-math (-ffinite-math-only).
+  uint64_t bits = 0;
+  static_assert(sizeof(bits) == sizeof(seconds), "IEEE-754 double expected");
+  memcpy(&bits, &seconds, sizeof(bits));
+  if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL) {
+    if ((bits & 0x000fffffffffffffULL) != 0)
+      return 0;
+    return (bits & 0x8000000000000000ULL) != 0
+               ? std::numeric_limits<long long>::min()
+               : std::numeric_limits<long long>::max();
+  }
+
+  const double max_timestamp =
+      static_cast<double>(std::numeric_limits<long long>::max());
+  const double min_timestamp =
+      static_cast<double>(std::numeric_limits<long long>::min());
+  if (seconds >= max_timestamp / 1000.0)
+    return std::numeric_limits<long long>::max();
+  if (seconds <= min_timestamp / 1000.0)
+    return std::numeric_limits<long long>::min();
+
   const double raw_milliseconds = seconds * 1000.0;
   const double nearest_millisecond = std::round(raw_milliseconds);
   const double magnitude =
@@ -187,10 +217,6 @@ static long long toLibassTimestampMs(double seconds) {
       std::abs(raw_milliseconds - nearest_millisecond) <= round_off_tolerance
           ? nearest_millisecond
           : std::floor(raw_milliseconds);
-  const double max_timestamp =
-      static_cast<double>(std::numeric_limits<long long>::max());
-  const double min_timestamp =
-      static_cast<double>(std::numeric_limits<long long>::min());
 
   if (milliseconds >= max_timestamp)
     return std::numeric_limits<long long>::max();
@@ -201,9 +227,9 @@ static long long toLibassTimestampMs(double seconds) {
 
 typedef struct RenderResult {
 public:
-  int x, y, w, h;
-  size_t image;
-  RenderResult *next;
+  int x = 0, y = 0, w = 0, h = 0;
+  size_t image = 0;
+  RenderResult *next = NULL;
 } RenderResult;
 
 // maximum blend regions among adaptive layouts below (4x4)
@@ -211,7 +237,7 @@ public:
 struct RenderBlendStorage {
   RenderResult next;
   ReusableBuffer buf;
-  bool taken;
+  bool taken = false;
 };
 
 #define MIN(x, y) (((x) < (y)) ? (x) : (y))
@@ -999,7 +1025,7 @@ private:
 public:
   ASS_Track *track;
 
-  int trackColorSpace;
+  int trackColorSpace = YCBCR_DEFAULT;
   int changed = 0;
   int count = 0;
   int time = 0;
@@ -1115,6 +1141,13 @@ public:
     invalidateStaticFrame();
     if (index >= 0 && index < event_animated_size)
       event_animated[index] = 0;
+    if (!track || index < 0 || index >= track->n_events)
+      return;
+    if (drop_animations) {
+      _is_event_animated(track->events + index, true);
+    } else if (index < scanned_events) {
+      scanned_events = index;
+    }
   }
 
   void setLogLevel(int level) { log_level = level; }
@@ -1136,9 +1169,14 @@ public:
   void setBlendThreads(int value) {
     if (value < 1)
       value = 1;
-    if (value > MAX_BLEND_STORAGES)
-      value = MAX_BLEND_STORAGES;
-#if !AKARISUB_HAS_PTHREADS
+#if AKARISUB_HAS_PTHREADS
+    constexpr int maxThreads =
+        (PersistentPool::MAX_WORKERS + 1) < MAX_BLEND_STORAGES
+            ? (PersistentPool::MAX_WORKERS + 1)
+            : MAX_BLEND_STORAGES;
+    if (value > maxThreads)
+      value = maxThreads;
+#else
     value = 1;
 #endif
     blend_threads = value;
@@ -1173,8 +1211,11 @@ public:
   // scanned_events is an index into that array, so it has to be updated when
   // the list shrinks or later appends skip animation stripping.
   ASS_Image *renderFrame(double tm, int *changed_out, int force = 0) {
-    if (!track)
+    if (!track) {
+      if (changed_out)
+        *changed_out = 0;
       return NULL;
+    }
     const long long now_ms = toLibassTimestampMs(tm);
     if (force == 0 && static_valid && now_ms >= static_from_ms &&
         now_ms < static_until_ms) {
@@ -1240,6 +1281,9 @@ public:
     invalidateAllTrackCaches();
     releaseOversizedBlendScratch();
     prune_delay_ms = -1;
+    trackColorSpace = YCBCR_DEFAULT;
+    changed = 0;
+    count = 0;
     if (track != NULL) {
       ass_free_track(track);
       track = NULL;
@@ -1318,8 +1362,11 @@ public:
   RenderResult *processImages(ASS_Image *img) {
     RenderResult *renderResult = NULL;
     size_t bufferSize = 0;
-    if (!getBufferSize(img, &bufferSize) || bufferSize == 0) {
+    if (!getBufferSize(img, &bufferSize)) {
       fprintf(stderr, "AkariSub: render output exceeds safety limit\n");
+      return NULL;
+    }
+    if (bufferSize == 0) {
       return NULL;
     }
     char *rawbuffer = (char *)m_buffer.take(bufferSize);
@@ -1764,6 +1811,7 @@ public:
     if (!track) {
       fprintf(stderr, "AkariSub: Failed to allocate a track\n");
       scanned_events = 0;
+      trackColorSpace = YCBCR_DEFAULT;
       return false;
     }
     scanned_events = 0;
@@ -1894,7 +1942,13 @@ public:
     if (!ensureTrack())
       return -1;
     invalidateStaticFrame();
-    return ass_alloc_style(track);
+    int sid = ass_alloc_style(track);
+    if (sid >= 0) {
+      // ass_types.h requires Name and FontName to be non-NULL freeable strings.
+      track->styles[sid].Name = copyString("");
+      track->styles[sid].FontName = copyString("");
+    }
+    return sid;
   }
 
   void removeStyle(int sid) {
@@ -1910,6 +1964,27 @@ public:
     }
     memset(&track->styles[track->n_styles - 1], 0, sizeof(ASS_Style));
     track->n_styles--;
+
+    if (track->default_style > sid) {
+      track->default_style--;
+    } else if (track->default_style == sid) {
+      track->default_style = 0;
+    }
+    if (track->default_style < 0 || track->default_style >= track->n_styles) {
+      track->default_style = 0;
+    }
+
+    const int fallback_style = track->n_styles > 0 ? track->default_style : -1;
+    for (int i = 0; i < track->n_events; i++) {
+      if (track->events[i].Style > sid) {
+        track->events[i].Style--;
+      } else if (track->events[i].Style == sid) {
+        track->events[i].Style = fallback_style;
+      }
+    }
+#ifdef LIBASS_HAS_TRACK_SPLICE_EVENTS
+    ass_track_reset_layout_state(track);
+#endif
   }
 
   void removeAllEvents() { flushEvents(); }
@@ -2080,16 +2155,18 @@ public:
     }
 
     RenderResult *renderResult = NULL;
+    RenderResult *renderTail = NULL;
     for (int i = 0; i < jobCount; i++) {
       RenderResult *part = parts[i];
       if (part == NULL)
         continue;
-      if (renderResult) {
-        part->next = renderResult->next;
-        renderResult->next = part;
+      part->next = NULL;
+      if (renderTail) {
+        renderTail->next = part;
       } else {
         renderResult = part;
       }
+      renderTail = part;
       ++count;
     }
 
@@ -2388,6 +2465,7 @@ public:
     storage->next.w = width;
     storage->next.h = height;
     storage->next.image = (size_t)result;
+    storage->next.next = NULL;
 
     return &storage->next;
   }
@@ -2398,6 +2476,13 @@ public:
 
   void styleOverride(ASS_Style style) {
     invalidateStaticFrame();
+    // libass shallow-copies style->Name without duplicating or freeing it,
+    // and unconditionally calls strdup(style->FontName). Use a static literal
+    // for Name (matching ass_render.c) so it never dangles if the source style
+    // or track is freed, and ensure FontName is non-NULL.
+    style.Name = const_cast<char *>("OverrideStyle");
+    if (!style.FontName)
+      style.FontName = const_cast<char *>("");
     int set_force_flags =
         ASS_OVERRIDE_BIT_STYLE | ASS_OVERRIDE_BIT_SELECTIVE_FONT_SCALE;
 
@@ -2418,20 +2503,21 @@ public:
 
     const int n_events = track->n_events;
     long long min_start = track->events[0].Start;
-    long long max_end = 0;
+    long long max_end = eventEndMs(track->events);
 
     if (ensureEventBlocks()) {
       const int n_blocks =
           (n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
       min_start = event_blocks[0].min_start;
-      for (int b = 0; b < n_blocks; b++) {
+      max_end = event_blocks[0].max_end;
+      for (int b = 1; b < n_blocks; b++) {
         if (event_blocks[b].min_start < min_start)
           min_start = event_blocks[b].min_start;
         if (event_blocks[b].max_end > max_end)
           max_end = event_blocks[b].max_end;
       }
     } else {
-      for (int i = 0; i < n_events; i++) {
+      for (int i = 1; i < n_events; i++) {
         const ASS_Event *evt = track->events + i;
         const long long start = evt->Start;
         const long long end = eventEndMs(evt);
@@ -2442,8 +2528,8 @@ public:
       }
     }
 
-    out[0] = (int)min_start;
-    out[1] = (int)max_end;
+    out[0] = clampToInt(min_start);
+    out[1] = clampToInt(max_end);
     return 1;
   }
 
@@ -2458,7 +2544,8 @@ public:
     }
 
     const long long now = toLibassTimestampMs(tm);
-    long long next_start = -1;
+    bool has_next = false;
+    long long next_start = 0;
 
     if (ensureEventBlocks()) {
       const int n_blocks =
@@ -2468,8 +2555,10 @@ public:
         if (blk.max_end <= now)
           continue;
         if (blk.min_start > now) {
-          if (next_start < 0 || blk.min_start < next_start)
+          if (!has_next || blk.min_start < next_start) {
             next_start = blk.min_start;
+            has_next = true;
+          }
           continue;
         }
         const int start_i = b << EVENT_BLOCK_SHIFT;
@@ -2480,8 +2569,10 @@ public:
           const long long end = eventEndMs(evt);
           if (start <= now && now < end)
             return 0;
-          if (start > now && (next_start < 0 || start < next_start))
+          if (start > now && (!has_next || start < next_start)) {
             next_start = start;
+            has_next = true;
+          }
         }
       }
     } else {
@@ -2491,16 +2582,26 @@ public:
         const long long end = eventEndMs(evt);
         if (start <= now && now < end)
           return 0;
-        if (start > now && (next_start < 0 || start < next_start))
+        if (start > now && (!has_next || start < next_start)) {
           next_start = start;
+          has_next = true;
+        }
       }
     }
 
+    if (!has_next) {
+      out[0] = -1;
+      return 1;
+    }
+    // The ABI reserves negative out[0] (-1) to mean "no further events"
+    // (+Infinity), so decline to report a skip window when the next event
+    // starts at a negative timestamp rather than colliding with the sentinel.
+    if (next_start < 0)
+      return 0;
+
     // Clamp distant events to INT_MAX so the window ends there and the next
     // render re-evaluates, rather than skipping them forever.
-    out[0] = next_start < 0 ? -1
-                            : (next_start > 0x7fffffff ? 0x7fffffff
-                                                       : (int)next_start);
+    out[0] = next_start > 0x7fffffff ? 0x7fffffff : (int)next_start;
     return 1;
   }
 };
@@ -3143,10 +3244,17 @@ EMSCRIPTEN_KEEPALIVE void akarisub_style_set_str(AkariSub *instance, int index, 
 
   instance->invalidateStaticFrame();
   switch (field) {
-  case STYLE_NAME:
-    free(style->Name);
-    style->Name = copyString(src);
+  case STYLE_NAME: {
+    // Detach FontName and call ass_free_style() so libass frees the old Name
+    // and invalidates its style lookup hash and MRU cache via public ass.h API.
+    char *next_name = copyString(src);
+    char *saved_font_name = style->FontName;
+    style->FontName = NULL;
+    ass_free_style(instance->track, index);
+    style->Name = next_name;
+    style->FontName = saved_font_name;
     break;
+  }
   case STYLE_FONT_NAME:
     free(style->FontName);
     style->FontName = copyString(src);

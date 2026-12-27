@@ -12,27 +12,43 @@ const isRecord = (value: unknown): value is Record<string, unknown> => {
 export const parseStreamingTrackOptions = (input: unknown): StreamingTrackOptions => {
   if (input == null) return { format: 'ass' }
   if (isSubtitleBytes(input)) return { header: input, format: 'ass' }
-  if (!isRecord(input)) throw new Error('Invalid streaming track options')
+  if (!isRecord(input) || Array.isArray(input)) throw new Error('Invalid streaming track options')
 
-  const format: StreamingTrackFormat = input.format === 'matroska' ? 'matroska' : 'ass'
-  const header = input.header
-  if (header != null && !isSubtitleBytes(header)) {
-    throw new Error('Invalid streaming track options')
+  let format: StreamingTrackFormat = 'ass'
+  if (input.format !== undefined) {
+    if (input.format !== 'ass' && input.format !== 'matroska') {
+      throw new Error('Invalid streaming track options')
+    }
+    format = input.format
+  }
+
+  let header: StreamingTrackOptions['header']
+  if (input.header !== undefined) {
+    if (!isSubtitleBytes(input.header)) {
+      throw new Error('Invalid streaming track options')
+    }
+    header = input.header
   }
 
   let pruneDelay: number | null | undefined
   if (input.pruneDelay === null) pruneDelay = null
-  else if (input.pruneDelay != null) {
-    const value = Number(input.pruneDelay)
-    if (!Number.isFinite(value)) throw new Error('Invalid streaming track options')
-    pruneDelay = value
+  else if (input.pruneDelay !== undefined) {
+    if (typeof input.pruneDelay !== 'number' || !Number.isFinite(input.pruneDelay)) {
+      throw new Error('Invalid streaming track options')
+    }
+    pruneDelay = input.pruneDelay
   }
 
   let checkReadOrder: boolean | undefined
-  if (input.checkReadOrder != null) checkReadOrder = Boolean(input.checkReadOrder)
+  if (input.checkReadOrder !== undefined) {
+    if (typeof input.checkReadOrder !== 'boolean') {
+      throw new Error('Invalid streaming track options')
+    }
+    checkReadOrder = input.checkReadOrder
+  }
 
   return {
-    header: header as StreamingTrackOptions['header'],
+    header,
     format,
     pruneDelay,
     checkReadOrder

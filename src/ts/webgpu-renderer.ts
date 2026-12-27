@@ -107,7 +107,7 @@ fn fragmentMain(input: FragmentInput) -> @location(0) vec4f {
   }
   
   let color = textureLoad(texArray, texCoord, texIndex, 0);
-  let rgb = uniforms.colorMatrix * (color.rgb * color.a);
+  let rgb = clamp(uniforms.colorMatrix * color.rgb, vec3f(0.0), vec3f(1.0)) * color.a;
   
   return vec4f(rgb, color.a);
 }
@@ -117,7 +117,7 @@ const SOFTWARE_WEBGPU_ADAPTER_RE = /swiftshader|llvmpipe|lavapipe|basic render/i
 
 /** True when `navigator.gpu` is present. */
 export function isWebGPUSupported(): boolean {
-  return typeof navigator !== 'undefined' && 'gpu' in navigator
+  return typeof navigator !== 'undefined' && !!navigator.gpu
 }
 
 /** True when a WebGPU adapter is a CPU/software fallback rather than a hardware GPU. */
@@ -183,6 +183,7 @@ export class WebGPURenderer {
 
   private _canvas: HTMLCanvasElement | null = null
   private _initPromise: Promise<void> | null = null
+  private _initGeneration = 0
   private _initialized = false
 
   /** Invoked when the active GPU device becomes unusable. */
@@ -196,12 +197,19 @@ export class WebGPURenderer {
   /** Acquire a GPU device and compile the subtitle shaders. */
   async init(): Promise<void> {
     if (this._initPromise) return this._initPromise
-    this._initPromise = this._initDevice()
-    return this._initPromise
+    const generation = this._initGeneration
+    const promise = this._initDevice(generation).catch((error) => {
+      if (this._initPromise === promise) {
+        this._initPromise = null
+      }
+      throw error
+    })
+    this._initPromise = promise
+    return promise
   }
 
   /** @internal */
-  private async _initDevice(): Promise<void> {
+  private async _initDevice(generation: number): Promise<void> {
     if (!navigator.gpu) {
       throw new Error('WebGPU not supported')
     }
@@ -209,6 +217,10 @@ export class WebGPURenderer {
     const adapter = await navigator.gpu.requestAdapter({
       powerPreference: 'high-performance'
     })
+
+    if (generation !== this._initGeneration) {
+      throw new Error('WebGPURenderer destroyed during initialization')
+    }
 
     if (!adapter) {
       throw new Error('No WebGPU adapter found')
@@ -219,71 +231,101 @@ export class WebGPURenderer {
     }
 
     const device = await adapter.requestDevice()
+    if (generation !== this._initGeneration) {
+      device.destroy()
+      throw new Error('WebGPURenderer destroyed during initialization')
+    }
+
     this.adapter = adapter
     this.device = device
-    void device.lost.then((info) => {
-      if (this.device !== device) return
-      this._initialized = false
-      this.onDeviceLost?.(info)
-    })
-    this.format = navigator.gpu.getPreferredCanvasFormat()
+    try {
+      void device.lost.then((info) => {
+        if (this.device !== device) return
+        this._initialized = false
+        this.onDeviceLost?.(info)
+      })
+      this.format = navigator.gpu.getPreferredCanvasFormat()
 
-    const vertexModule = this.device.createShaderModule({ code: VERTEX_SHADER })
-    const fragmentModule = this.device.createShaderModule({ code: FRAGMENT_SHADER })
+      const vertexModule = this.device.createShaderModule({ code: VERTEX_SHADER })
+      const fragmentModule = this.device.createShaderModule({ code: FRAGMENT_SHADER })
 
-    this.uniformBuffer = this.device.createBuffer({
-      size: 64,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-    })
-    this.writeUniforms()
+      this.uniformBuffer = this.device.createBuffer({
+        size: 64,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      })
+      this.writeUniforms()
 
-    this.imageDataBuffer = this.device.createBuffer({
-      size: MAX_IMAGES_PER_BATCH * 8 * 4,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-    })
+      this.imageDataBuffer = this.device.createBuffer({
+        size: MAX_IMAGES_PER_BATCH * 8 * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      })
 
-    this.createTextureArray(256, 256, 32)
+      this.createTextureArray(256, 256, 32)
 
-    this.bindGroupLayout = this.device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-        {
-          binding: 1,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'read-only-storage' }
-        },
-        {
-          binding: 2,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' }
-        }
-      ]
-    })
-
-    const pipelineLayout = this.device.createPipelineLayout({
-      bindGroupLayouts: [this.bindGroupLayout]
-    })
-
-    this.pipeline = this.device.createRenderPipeline({
-      layout: pipelineLayout,
-      vertex: { module: vertexModule, entryPoint: 'vertexMain' },
-      fragment: {
-        module: fragmentModule,
-        entryPoint: 'fragmentMain',
-        targets: [
+      this.bindGroupLayout = this.device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
           {
-            format: this.format,
-            blend: {
-              color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-              alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }
-            }
+            binding: 1,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: 'read-only-storage' }
+          },
+          {
+            binding: 2,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' }
           }
         ]
-      },
-      primitive: { topology: 'triangle-list' }
-    })
+      })
 
-    this._initialized = true
+      const pipelineLayout = this.device.createPipelineLayout({
+        bindGroupLayouts: [this.bindGroupLayout]
+      })
+
+      this.pipeline = this.device.createRenderPipeline({
+        layout: pipelineLayout,
+        vertex: { module: vertexModule, entryPoint: 'vertexMain' },
+        fragment: {
+          module: fragmentModule,
+          entryPoint: 'fragmentMain',
+          targets: [
+            {
+              format: this.format,
+              blend: {
+                color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+                alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }
+              }
+            }
+          ]
+        },
+        primitive: { topology: 'triangle-list' }
+      })
+
+      this._initialized = true
+    } catch (error) {
+      this.cleanupPendingTextures()
+      this.textureArray?.destroy()
+      this.textureArray = null
+      this.textureArrayView = null
+      this.textureArrayWidth = 0
+      this.textureArrayHeight = 0
+      this.textureArraySize = 0
+      this.uniformBuffer?.destroy()
+      this.uniformBuffer = null
+      this.imageDataBuffer?.destroy()
+      this.imageDataBuffer = null
+      this.bindGroup = null
+      this.bindGroupDirty = true
+      this.pipeline = null
+      this.bindGroupLayout = null
+      if (this.device === device) {
+        this.device = null
+        this.adapter = null
+      }
+      device.destroy()
+      this._initialized = false
+      throw error
+    }
   }
 
   /** @internal */
@@ -417,22 +459,37 @@ export class WebGPURenderer {
 
   /** Bind `canvas` as the primary output and size the swap chain. */
   async setCanvas(canvas: HTMLCanvasElement, width: number, height: number): Promise<void> {
+    const generation = this._initGeneration
     await this.init()
 
-    if (!this.device) throw new Error('WebGPU device not initialized')
+    if (generation !== this._initGeneration || !this.device) {
+      throw new Error('WebGPU device not initialized')
+    }
     if (width <= 0 || height <= 0) return
 
-    this._canvas = canvas
+    const canvasChanged = this._canvas !== canvas
+    if (canvasChanged && this.context) {
+      try {
+        this.context.unconfigure()
+      } catch {
+        // Context can already be invalid after device loss.
+      }
+      this.context = null
+      this._canvas = null
+    }
+
     if (canvas.width !== width) canvas.width = width
     if (canvas.height !== height) canvas.height = height
 
     if (!this.context) {
-      this.context = canvas.getContext('webgpu')
-      if (!this.context) throw new Error('Could not get WebGPU context')
+      const nextContext = canvas.getContext('webgpu')
+      if (!nextContext) throw new Error('Could not get WebGPU context')
 
-      this.configureContext(this.context)
+      this.configureContext(nextContext)
+      this.context = nextContext
     }
 
+    this._canvas = canvas
     this.resolutionArray[0] = width
     this.resolutionArray[1] = height
     this.writeUniforms()
@@ -615,11 +672,11 @@ export class WebGPURenderer {
   }
 
   /** Composite {@linkcode RenderImage} planes onto the primary canvas. */
-  render(images: RenderImage[], _canvasWidth: number, _canvasHeight: number): boolean {
-    if (!this.device || !this.context || !this.pipeline) return false
+  render(images: RenderImage[], canvasWidth: number, canvasHeight: number): boolean {
+    if (!this.device || !this.context || !this.pipeline || !(canvasWidth > 0) || !(canvasHeight > 0)) return false
 
-    this.resolutionArray[0] = _canvasWidth
-    this.resolutionArray[1] = _canvasHeight
+    this.resolutionArray[0] = canvasWidth
+    this.resolutionArray[1] = canvasHeight
     this.writeUniforms()
 
     const len = images.length
@@ -843,7 +900,16 @@ export class WebGPURenderer {
 
   /** Release GPU resources and unconfigure all canvases. */
   destroy(): void {
+    this._initGeneration++
     this.cleanupPendingTextures()
+
+    if (this.context) {
+      try {
+        this.context.unconfigure()
+      } catch {
+        // Context can already be invalid after device loss.
+      }
+    }
 
     for (const context of this.stageContexts.values()) {
       try {
@@ -857,6 +923,9 @@ export class WebGPURenderer {
     this.textureArray?.destroy()
     this.textureArray = null
     this.textureArrayView = null
+    this.textureArrayWidth = 0
+    this.textureArrayHeight = 0
+    this.textureArraySize = 0
 
     this.uniformBuffer?.destroy()
     this.uniformBuffer = null
@@ -864,12 +933,20 @@ export class WebGPURenderer {
     this.imageDataBuffer = null
 
     this.bindGroup = null
+    this.bindGroupDirty = true
+    this.pipeline = null
+    this.bindGroupLayout = null
 
-    this.device?.destroy()
-    this.adapter = null
+    const device = this.device
     this.device = null
+    device?.destroy()
+    this.adapter = null
     this.context = null
     this._canvas = null
+    this.lastCanvasWidth = 0
+    this.lastCanvasHeight = 0
+    this.resolutionArray[0] = 0
+    this.resolutionArray[1] = 0
     this.externalUploadCanvas = null
     this.externalUploadContext = null
     this.warnedExternalUploadFallback = false

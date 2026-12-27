@@ -100,24 +100,30 @@ export function colorMatrix3ColumnMajor(matrix: ColorMatrix3): Float32Array {
 }
 
 /** Map from HTMLVideoElement / VideoFrame matrix names to {@linkcode WebYCbCrColorSpace}. */
-export const webYCbCrMap: Record<string, WebYCbCrColorSpace> = {
-  bt709: 'BT709',
-  bt601: 'BT601',
-  bt470bg: 'BT601',
-  smpte170m: 'BT601',
-  bt2020: 'BT2020',
-  'bt2020-ncl': 'BT2020',
-  'bt2020-cl': 'BT2020'
-}
+export const webYCbCrMap: Record<string, WebYCbCrColorSpace> = Object.assign(
+  Object.create(null) as Record<string, WebYCbCrColorSpace>,
+  {
+    bt709: 'BT709',
+    bt601: 'BT601',
+    bt470bg: 'BT601',
+    smpte170m: 'BT601',
+    bt2020: 'BT2020',
+    'bt2020-ncl': 'BT2020',
+    'bt2020-cl': 'BT2020'
+  }
+)
 
-const webPrimariesMap: Record<string, VideoPrimaries> = {
-  bt709: 'bt709',
-  bt2020: 'bt2020',
-  smpte432: 'smpte432',
-  smpte431: 'smpte432',
-  p3: 'smpte432',
-  'display-p3': 'smpte432'
-}
+const webPrimariesMap: Record<string, VideoPrimaries> = Object.assign(
+  Object.create(null) as Record<string, VideoPrimaries>,
+  {
+    bt709: 'bt709',
+    bt2020: 'bt2020',
+    smpte432: 'smpte432',
+    smpte431: 'smpte432',
+    p3: 'smpte432',
+    'display-p3': 'smpte432'
+  }
+)
 
 const hdrTransfers = new Set(['pq', 'hlg', 'smpte2084', 'arib-std-b67'])
 
@@ -222,18 +228,19 @@ function probeCanvasColorSpaces(): void {
   supportedCanvasPixelFormats = new Set<string>(['uint8'])
   hdrCanvasSupported = false
 
-  const probe = createProbeCanvas()
-  if (!probe) return
-
   const candidates: CanvasColorSpace[] = ['display-p3', 'rec2020']
   for (const colorSpace of candidates) {
+    // Each color space requires a fresh canvas because a 2D context ignores
+    // subsequent getContext('2d', options) calls once initialized.
+    const probe = createProbeCanvas()
+    if (!probe) return
     try {
       const ctx = probe.getContext('2d', { colorSpace, alpha: true } as CanvasRenderingContext2DSettings)
       const resolved =
         ctx && 'getContextAttributes' in ctx
           ? (ctx.getContextAttributes() as CanvasRenderingContext2DSettings & { colorSpace?: string }).colorSpace
           : undefined
-      if (ctx && (resolved === colorSpace || resolved == null)) {
+      if (ctx && resolved === colorSpace) {
         supportedCanvasColorSpaces.add(colorSpace)
       }
     } catch {
@@ -241,24 +248,27 @@ function probeCanvasColorSpaces(): void {
     }
   }
 
-  try {
+  const float16Attempts: Array<Record<string, unknown>> = [
+    { colorSpace: 'display-p3', colorType: 'float16', alpha: true },
+    { colorSpace: 'display-p3', pixelFormat: 'float16', alpha: true }
+  ]
+  for (const attempt of float16Attempts) {
     const canvas = createProbeCanvas()
     if (!canvas) return
-    const ctx = canvas.getContext('2d', {
-      colorSpace: 'display-p3',
-      pixelFormat: 'float16',
-      alpha: true
-    } as CanvasRenderingContext2DSettings)
-    const attrs =
-      ctx && 'getContextAttributes' in ctx
-        ? (ctx.getContextAttributes() as { pixelFormat?: string; colorType?: string })
-        : null
-    if (attrs?.pixelFormat === 'float16' || attrs?.colorType === 'float16') {
-      supportedCanvasPixelFormats.add('float16')
-      hdrCanvasSupported = true
+    try {
+      const ctx = canvas.getContext('2d', attempt as CanvasRenderingContext2DSettings)
+      const attrs =
+        ctx && 'getContextAttributes' in ctx
+          ? (ctx.getContextAttributes() as { pixelFormat?: string; colorType?: string })
+          : null
+      if (attrs?.colorType === 'float16' || attrs?.pixelFormat === 'float16') {
+        supportedCanvasPixelFormats.add('float16')
+        hdrCanvasSupported = true
+        break
+      }
+    } catch {
+      // float16 canvases are still behind a flag in some engines.
     }
-  } catch {
-    // float16 canvases are still behind a flag in some engines.
   }
 }
 
@@ -285,13 +295,13 @@ function pickSupportedCanvasColorSpace(preferred: CanvasColorSpace[]): CanvasCol
 /** Map WebCodecs / VideoFrame color-space fields onto AkariSub names. */
 export function mapVideoMatrix(matrix?: string | null): WebYCbCrColorSpace | null {
   if (!matrix) return null
-  return webYCbCrMap[matrix] ?? null
+  return Object.hasOwn(webYCbCrMap, matrix) ? webYCbCrMap[matrix] : null
 }
 
 /** Map WebCodecs primaries onto {@linkcode VideoPrimaries}. */
 export function mapVideoPrimaries(primaries?: string | null): VideoPrimaries {
   if (!primaries) return 'unknown'
-  return webPrimariesMap[primaries] ?? 'unknown'
+  return Object.hasOwn(webPrimariesMap, primaries) ? webPrimariesMap[primaries] : 'unknown'
 }
 
 /** Map WebCodecs transfer characteristics onto {@linkcode VideoTransfer}. */
@@ -364,12 +374,13 @@ export function canvas2dContextSettings(options: {
   willReadFrequently?: boolean
 }): CanvasRenderingContext2DSettings {
   probeCanvasColorSpaces()
-  const settings: CanvasRenderingContext2DSettings & { pixelFormat?: string } = {
+  const settings: CanvasRenderingContext2DSettings & { colorType?: 'unorm8' | 'float16'; pixelFormat?: string } = {
     alpha: options.alpha ?? true
   }
   if (options.willReadFrequently) settings.willReadFrequently = true
   if (options.colorSpace) assignCanvasColorSpace(settings, options.colorSpace)
   if (options.hdr && supportedCanvasPixelFormats?.has('float16')) {
+    settings.colorType = 'float16'
     settings.pixelFormat = 'float16'
     assignCanvasColorSpace(settings, options.colorSpace && options.colorSpace !== 'srgb' ? options.colorSpace : 'display-p3')
   }
@@ -426,13 +437,15 @@ export function createSubtitleImageData(
 export function webgpuCanvasConfiguration(options: {
   colorSpace: CanvasColorSpace
   hdr: boolean
-}): { colorSpace?: PredefinedColorSpace | 'rec2020'; toneMapping?: { mode: 'standard' | 'extended' } } {
+}): { colorSpace?: PredefinedColorSpace; toneMapping?: { mode: 'standard' | 'extended' } } {
   const config: {
-    colorSpace?: PredefinedColorSpace | 'rec2020'
+    colorSpace?: PredefinedColorSpace
     toneMapping?: { mode: 'standard' | 'extended' }
   } = {}
-  if (options.colorSpace !== 'srgb') {
-    config.colorSpace = options.colorSpace
+  // GPUCanvasConfiguration.colorSpace only accepts PredefinedColorSpace ('srgb' | 'display-p3');
+  // clamp 'rec2020' to 'display-p3' to avoid a WebIDL TypeError in GPUCanvasContext.configure().
+  if (options.colorSpace === 'display-p3' || options.colorSpace === 'rec2020') {
+    config.colorSpace = 'display-p3'
   }
   if (options.hdr) {
     config.toneMapping = { mode: 'extended' }
@@ -446,15 +459,27 @@ export function applyWebGL2ColorSpace(
   colorSpace: CanvasColorSpace
 ): void {
   const glColor: { drawingBufferColorSpace?: string; unpackColorSpace?: string } = gl
-  try {
-    if ('drawingBufferColorSpace' in gl) {
+  if ('drawingBufferColorSpace' in gl) {
+    try {
       glColor.drawingBufferColorSpace = colorSpace
+    } catch {
+      // Some WebGL implementations reject rec2020 even when the field exists;
+      // fall back to display-p3 before giving up on WCG.
+      if (colorSpace === 'rec2020') {
+        try {
+          glColor.drawingBufferColorSpace = 'display-p3'
+        } catch {
+          // Keep the context's existing drawingBufferColorSpace.
+        }
+      }
     }
-    if ('unpackColorSpace' in gl) {
+  }
+  if ('unpackColorSpace' in gl) {
+    try {
       glColor.unpackColorSpace = 'srgb'
+    } catch {
+      // Ignore if the implementation rejects setting unpackColorSpace.
     }
-  } catch {
-    // Some WebGL implementations reject rec2020 even when the field exists.
   }
 }
 

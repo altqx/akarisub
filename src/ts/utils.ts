@@ -54,8 +54,13 @@ export function getVideoPosition(
   videoWidth: number = video.videoWidth,
   videoHeight: number = video.videoHeight
 ): { width: number; height: number; x: number; y: number } {
+  const offsetWidth = Number.isFinite(video.offsetWidth) ? video.offsetWidth : 0
+  const offsetHeight = Number.isFinite(video.offsetHeight) ? video.offsetHeight : 0
+  if (!(videoWidth > 0 && videoHeight > 0 && Number.isFinite(videoWidth) && Number.isFinite(videoHeight))) {
+    return { width: offsetWidth, height: offsetHeight, x: 0, y: 0 }
+  }
+
   const videoRatio = videoWidth / videoHeight
-  const { offsetWidth, offsetHeight } = video
   const elementRatio = offsetWidth / offsetHeight
 
   let width = offsetWidth
@@ -115,7 +120,7 @@ export interface ASSSection {
   body: ASSBodyEntry[]
 }
 
-const EVENTS_HEADER_RE = /^\[events\]$/im
+const EVENTS_HEADER_RE = /^\uFEFF?[\t ]*\[events\][\t ]*$/im
 
 /** Return the character offset of the `[Events]` section header line, or `-1` if absent. */
 export function findEventsHeaderIndex(content: string): number {
@@ -126,11 +131,11 @@ export function findEventsHeaderIndex(content: string): number {
 /** Parse ASS/SSA text into named sections. Stops before `[Events]` when `stopAtEvents` is set. */
 export function parseAss(content: string, stopAtEvents: boolean = false): ASSSection[] {
   const sections: ASSSection[] = []
-  let source = content
+  let source = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content
   if (stopAtEvents) {
-    const eventsIdx = findEventsHeaderIndex(content)
+    const eventsIdx = findEventsHeaderIndex(source)
     if (eventsIdx !== -1) {
-      source = content.slice(0, eventsIdx)
+      source = source.slice(0, eventsIdx)
     }
   }
   const lines = source.split(/[\r\n]+/g)
@@ -142,10 +147,9 @@ export function parseAss(content: string, stopAtEvents: boolean = false): ASSSec
     const line = lines[i]
     if (!line || /^\s*$/.test(line)) continue
 
-    const firstChar = line[0]
-
-    if (firstChar === '[') {
-      const m = line.match(/^\[(.*)\]$/)
+    const trimmed = line.trim()
+    if (trimmed[0] === '[') {
+      const m = trimmed.match(/^\[(.*)\]$/)
       if (m) {
         if (stopAtEvents && m[1].toLowerCase() === 'events') {
           break
@@ -159,7 +163,7 @@ export function parseAss(content: string, stopAtEvents: boolean = false): ASSSec
 
     if (!currentSection) continue
 
-    if (firstChar === ';') {
+    if (line[0] === ';') {
       currentSection.body.push({
         type: 'comment',
         value: line.substring(1)
@@ -543,41 +547,75 @@ function formatValue(value: number, original?: string): string | number {
   return hasDecimal ? value.toFixed(2).replace(/\.?0+$/, '') : Math.round(value)
 }
 
+const DIALOGUE_LINE_RE = /^[\t ]*Dialogue:/i
+const FORMAT_LINE_RE = /^[\t ]*Format:(.*)$/i
+const DRAWING_MODE_TAG_RE = /\\p(\d*)(?=[\\}\s]|$)/g
+const DRAWING_COORD_PAIR_RE = /(-?\d{1,16}(?:\.\d{1,16})?)\s{1,16}(-?\d{1,16}(?:\.\d{1,16})?)/g
+const VECTOR_CLIP_SCALE_PREFIX_RE = /^(\s{0,16}\d{1,16}\s{0,16},\s{0,16})([\s\S]*)$/
+
+function resolveDialogueTextStart(line: string, commasBeforeText: number): number {
+  const colonIdx = line.indexOf(':')
+  if (colonIdx === -1) return -1
+  let pos = colonIdx + 1
+  for (let c = 0; c < commasBeforeText; c++) {
+    const comma = line.indexOf(',', pos)
+    if (comma === -1) return colonIdx + 1
+    pos = comma + 1
+  }
+  return pos
+}
+
 /**
- * Scale override tags in Events from detected source resolution to PlayRes.
- * Only scales tags within override blocks {...} in the Events section.
+ * Scale override tags and vector drawings in Events from detected source resolution to PlayRes.
+ * Only scales tags within `{...}` override blocks and vector drawings inside `{\p1}`..`{\p0}` on `Dialogue:` lines.
  */
 export function fixPlayRes(subContent: string): string {
   const eventsBounds = findEventsSectionBounds(subContent)
   if (!eventsBounds) return subContent
 
   const beforeEvents = stripEmbeddedAssetSections(subContent.slice(0, eventsBounds.start))
-  let playResXMatch = beforeEvents.match(/PlayResX:\s*(\d+)/i)
-  let playResYMatch = beforeEvents.match(/PlayResY:\s*(\d+)/i)
+  const playResXRe = /^\uFEFF?[\t ]*PlayResX:\s*(-?\d+)/im
+  const playResYRe = /^\uFEFF?[\t ]*PlayResY:\s*(-?\d+)/im
+  let playResXMatch = beforeEvents.match(playResXRe)
+  let playResYMatch = beforeEvents.match(playResYRe)
 
   if (!playResXMatch || !playResYMatch) {
     const afterEvents = stripEmbeddedAssetSections(subContent.slice(eventsBounds.end))
-    if (!playResXMatch) playResXMatch = afterEvents.match(/PlayResX:\s*(\d+)/i)
-    if (!playResYMatch) playResYMatch = afterEvents.match(/PlayResY:\s*(\d+)/i)
+    if (!playResXMatch) playResXMatch = afterEvents.match(playResXRe)
+    if (!playResYMatch) playResYMatch = afterEvents.match(playResYRe)
   }
 
-  const playResX = playResXMatch ? parseInt(playResXMatch[1], 10) : 1920
-  const playResY = playResYMatch ? parseInt(playResYMatch[1], 10) : 1080
+  // Match libass `ass_lazy_track_init`: PlayResX/PlayResY <= 0 are treated as undefined
+  // (defaulting to 384x288, or 4:3 / 1280x1024 when only one axis is positive).
+  let playResX = playResXMatch ? parseInt(playResXMatch[1], 10) : 0
+  let playResY = playResYMatch ? parseInt(playResYMatch[1], 10) : 0
+  if (playResX <= 0 && playResY <= 0) {
+    playResX = 384
+    playResY = 288
+  } else if (playResY <= 0) {
+    playResY = playResX === 1280 ? 1024 : Math.max(1, playResX - 1 - Math.floor((playResX - 1) / 4))
+  } else if (playResX <= 0) {
+    playResX = playResY === 1024 ? 1280 : Math.max(1, playResY + Math.floor(playResY / 3))
+  }
 
-  const posRegex = /\\pos\s*\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/g
-  const moveRegex = /\\move\s*\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)/g
-  const orgRegex = /\\org\s*\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/g
-  const clipRectRegex = /\\i?clip\s*\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/g
+  const posRegex = /\\pos\s*\(\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))\s*\)/g
+  const moveRegex =
+    /\\move\s*\(\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))/g
+  const orgRegex = /\\org\s*\(\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))\s*\)/g
+  const clipRectRegex =
+    /\\i?clip\s*\(\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))\s*\)/g
 
-  let eventsSection = subContent.slice(eventsBounds.start, eventsBounds.end)
+  const eventsSection = subContent.slice(eventsBounds.start, eventsBounds.end)
+  const parts = eventsSection.split(/(\r\n|\n|\r)/)
 
+  let commasBeforeText = 9
   let maxX = 0
   let maxY = 0
 
-  const findMax = (regex: RegExp, xIndices: number[], yIndices: number[]) => {
+  const scanBlockMax = (block: string, regex: RegExp, xIndices: number[], yIndices: number[]) => {
+    regex.lastIndex = 0
     let match: RegExpExecArray | null
-    const regexCopy = new RegExp(regex.source, 'g')
-    while ((match = regexCopy.exec(eventsSection)) !== null) {
+    while ((match = regex.exec(block)) !== null) {
       for (const i of xIndices) {
         if (match[i]) {
           const x = Math.abs(parseFloat(match[i]))
@@ -593,10 +631,34 @@ export function fixPlayRes(subContent: string): string {
     }
   }
 
-  findMax(posRegex, [1], [2])
-  findMax(moveRegex, [1, 3], [2, 4])
-  findMax(orgRegex, [1], [2])
-  findMax(clipRectRegex, [1, 3], [2, 4])
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i]
+    const formatMatch = FORMAT_LINE_RE.exec(line)
+    if (formatMatch) {
+      const fields = formatMatch[1].split(',').map((f) => f.trim().toLowerCase())
+      const textIdx = fields.indexOf('text')
+      if (textIdx !== -1) commasBeforeText = textIdx
+      continue
+    }
+    if (!DIALOGUE_LINE_RE.test(line)) continue
+
+    const textStart = resolveDialogueTextStart(line, commasBeforeText)
+    if (textStart === -1) continue
+
+    let pos = textStart
+    while (pos < line.length) {
+      const open = line.indexOf('{', pos)
+      if (open === -1) break
+      const close = line.indexOf('}', open + 1)
+      if (close === -1) break
+      const block = line.slice(open, close + 1)
+      scanBlockMax(block, posRegex, [1], [2])
+      scanBlockMax(block, moveRegex, [1, 3], [2, 4])
+      scanBlockMax(block, orgRegex, [1], [2])
+      scanBlockMax(block, clipRectRegex, [1, 3], [2, 4])
+      pos = close + 1
+    }
+  }
 
   if (maxX <= playResX && maxY <= playResY) return subContent
 
@@ -606,71 +668,122 @@ export function fixPlayRes(subContent: string): string {
 
   const val = Math.min(xnsize, ynsize)
   const val1 = Math.max(xnsize, ynsize)
-  const valFscx = 1.0
 
-  eventsSection = eventsSection.replace(
-    posRegex,
-    (_m, x, y) => `\\pos(${formatValue(parseFloat(x) * xnsize, x)},${formatValue(parseFloat(y) * ynsize, y)})`
+  const scaleDrawingCoords = (segment: string): string =>
+    segment.replace(DRAWING_COORD_PAIR_RE, (_m, x, y) => {
+      return `${formatValue(parseFloat(x) * xnsize, x)} ${formatValue(parseFloat(y) * ynsize, y)}`
+    })
+
+  const moveFullRegex =
+    /\\move\s*\(\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))(?:\s*,\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+)))?\s*\)/g
+  const clipRectReplaceRegex =
+    /\\(i?clip)\s*\(\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))\s*,\s*(-?(?:\d+\.?\d*|\.\d+))\s*\)/g
+  const vectorClipRegex = /\\(i?clip)\s{0,16}\(([^)]{1,16384})\)/g
+  const minTagRegexes = ['fsp', 'bord', 'shad', 'be', 'blur'].map(
+    (tag) => [tag, new RegExp(`\\\\${tag}(-?(?:\\d+\\.?\\d*|\\.\\d+))`, 'g')] as const
   )
 
-  eventsSection = eventsSection.replace(
-    /\\move\s*\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)(?:\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+))?\s*\)/g,
-    (_m, x1, y1, x2, y2, t1, t2) => {
+  const scaleOverrideBlock = (block: string): string => {
+    let out = block
+    out = out.replace(
+      posRegex,
+      (_m, x, y) => `\\pos(${formatValue(parseFloat(x) * xnsize, x)},${formatValue(parseFloat(y) * ynsize, y)})`
+    )
+    out = out.replace(moveFullRegex, (_m, x1, y1, x2, y2, t1, t2) => {
       const res = `\\move(${formatValue(parseFloat(x1) * xnsize, x1)},${formatValue(parseFloat(y1) * ynsize, y1)},${formatValue(parseFloat(x2) * xnsize, x2)},${formatValue(parseFloat(y2) * ynsize, y2)}`
       return t1 ? `${res},${t1},${t2})` : `${res})`
+    })
+    out = out.replace(
+      orgRegex,
+      (_m, x, y) => `\\org(${formatValue(parseFloat(x) * xnsize, x)},${formatValue(parseFloat(y) * ynsize, y)})`
+    )
+    out = out.replace(
+      clipRectReplaceRegex,
+      (_m, type, x1, y1, x2, y2) =>
+        `\\${type}(${formatValue(parseFloat(x1) * xnsize, x1)},${formatValue(parseFloat(y1) * ynsize, y1)},${formatValue(parseFloat(x2) * xnsize, x2)},${formatValue(parseFloat(y2) * ynsize, y2)})`
+    )
+    out = out.replace(
+      /\\fs(\d+\.?\d*|\.\d+)/g,
+      (_m, s) => `\\fs${formatValue(parseFloat(s) * val1, s)}`
+    )
+    out = out.replace(
+      /\\xbord(\d+\.?\d*|\.\d+)/g,
+      (_m, s) => `\\xbord${formatValue(parseFloat(s) * xnsize, s)}`
+    )
+    out = out.replace(
+      /\\ybord(\d+\.?\d*|\.\d+)/g,
+      (_m, s) => `\\ybord${formatValue(parseFloat(s) * ynsize, s)}`
+    )
+    out = out.replace(
+      /\\xshad(-?(?:\d+\.?\d*|\.\d+))/g,
+      (_m, s) => `\\xshad${formatValue(parseFloat(s) * xnsize, s)}`
+    )
+    out = out.replace(
+      /\\yshad(-?(?:\d+\.?\d*|\.\d+))/g,
+      (_m, s) => `\\yshad${formatValue(parseFloat(s) * ynsize, s)}`
+    )
+    for (const [tag, rgx] of minTagRegexes) {
+      out = out.replace(rgx, (_m, s) => `\\${tag}${formatValue(parseFloat(s) * val, s)}`)
     }
-  )
+    out = out.replace(vectorClipRegex, (match, type, inner: string) => {
+      if (!/[mM]/.test(inner)) return match
+      const scaledPrefix = VECTOR_CLIP_SCALE_PREFIX_RE.exec(inner)
+      if (scaledPrefix) {
+        return `\\${type}(${scaledPrefix[1]}${scaleDrawingCoords(scaledPrefix[2])})`
+      }
+      return `\\${type}(${scaleDrawingCoords(inner)})`
+    })
+    return out
+  }
 
-  eventsSection = eventsSection.replace(
-    orgRegex,
-    (_m, x, y) => `\\org(${formatValue(parseFloat(x) * xnsize, x)},${formatValue(parseFloat(y) * ynsize, y)})`
-  )
-
-  eventsSection = eventsSection.replace(
-    /\\(i?clip)\s*\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)/g,
-    (_m, type, x1, y1, x2, y2) =>
-      `\\${type}(${formatValue(parseFloat(x1) * xnsize, x1)},${formatValue(parseFloat(y1) * ynsize, y1)},${formatValue(parseFloat(x2) * xnsize, x2)},${formatValue(parseFloat(y2) * ynsize, y2)})`
-  )
-
-  eventsSection = eventsSection.replace(/\\fs([\d.]+)/g, (_m, s) => `\\fs${formatValue(parseFloat(s) * val1, s)}`)
-  eventsSection = eventsSection.replace(
-    /\\fscx([\d.]+)/g,
-    (_m, s) => `\\fscx${formatValue(parseFloat(s) * valFscx, s)}`
-  )
-  eventsSection = eventsSection.replace(
-    /\\xbord([\d.]+)/g,
-    (_m, s) => `\\xbord${formatValue(parseFloat(s) * xnsize, s)}`
-  )
-  eventsSection = eventsSection.replace(
-    /\\ybord([\d.]+)/g,
-    (_m, s) => `\\ybord${formatValue(parseFloat(s) * ynsize, s)}`
-  )
-  eventsSection = eventsSection.replace(
-    /\\xshad(-?[\d.]+)/g,
-    (_m, s) => `\\xshad${formatValue(parseFloat(s) * xnsize, s)}`
-  )
-  eventsSection = eventsSection.replace(
-    /\\yshad(-?[\d.]+)/g,
-    (_m, s) => `\\yshad${formatValue(parseFloat(s) * ynsize, s)}`
-  )
-
-  const minTags = ['fsp', 'bord', 'shad', 'be', 'blur']
-  minTags.forEach((tag) => {
-    const rgx = new RegExp(`\\\\${tag}(-?[\\d.]+)`, 'g')
-    eventsSection = eventsSection.replace(rgx, (_m, s) => `\\${tag}${formatValue(parseFloat(s) * val, s)}`)
-  })
-
-  // Every quantifier is bounded so an unterminated clip or drawing cannot make the scan quadratic.
-  eventsSection = eventsSection.replace(
-    /(\\i?clip\s{0,16}\((?=[^,)]{0,16384}?m[^)])[^)]{1,16384}\)|\\p[1-9][^}]{0,16384}?)(?=[\\}]|$)/g,
-    (match) => {
-      return match.replace(/(-?[\d.]{1,32})\s{1,16}(-?[\d.]{1,32})/g, (_m, x, y) => {
-        return `${formatValue(parseFloat(x) * xnsize, x)} ${formatValue(parseFloat(y) * ynsize, y)}`
-      })
+  commasBeforeText = 9
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i]
+    const formatMatch = FORMAT_LINE_RE.exec(line)
+    if (formatMatch) {
+      const fields = formatMatch[1].split(',').map((f) => f.trim().toLowerCase())
+      const textIdx = fields.indexOf('text')
+      if (textIdx !== -1) commasBeforeText = textIdx
+      continue
     }
-  )
+    if (!DIALOGUE_LINE_RE.test(line)) continue
 
-  return subContent.slice(0, eventsBounds.start) + eventsSection + subContent.slice(eventsBounds.end)
+    const textStart = resolveDialogueTextStart(line, commasBeforeText)
+    if (textStart === -1) continue
+
+    let out = line.slice(0, textStart)
+    let pos = textStart
+    let inDrawing = false
+    while (pos < line.length) {
+      const open = line.indexOf('{', pos)
+      if (open === -1) {
+        const tail = line.slice(pos)
+        out += inDrawing ? scaleDrawingCoords(tail) : tail
+        break
+      }
+      if (open > pos) {
+        const plain = line.slice(pos, open)
+        out += inDrawing ? scaleDrawingCoords(plain) : plain
+      }
+      const close = line.indexOf('}', open + 1)
+      if (close === -1) {
+        const tail = line.slice(open)
+        out += inDrawing ? scaleDrawingCoords(tail) : tail
+        break
+      }
+      const block = line.slice(open, close + 1)
+      out += scaleOverrideBlock(block)
+      DRAWING_MODE_TAG_RE.lastIndex = 0
+      let pMatch: RegExpExecArray | null
+      while ((pMatch = DRAWING_MODE_TAG_RE.exec(block)) !== null) {
+        inDrawing = pMatch[1].length > 0 && parseInt(pMatch[1], 10) > 0
+      }
+      pos = close + 1
+    }
+    parts[i] = out
+  }
+
+  return subContent.slice(0, eventsBounds.start) + parts.join('') + subContent.slice(eventsBounds.end)
 }
 
 let _hasAlphaBug: boolean | null = null
@@ -684,56 +797,76 @@ export async function testImageBugs(): Promise<{ hasAlphaBug: boolean; hasBitmap
 
   const canvas1 = document.createElement('canvas')
   const ctx1 = canvas1.getContext('2d', { willReadFrequently: true })
-  if (!ctx1) throw new Error('Canvas rendering not supported')
-
-  if (typeof ImageData.prototype.constructor === 'function') {
-    try {
-      new ImageData(new Uint8ClampedArray([0, 0, 0, 0]), 1, 1)
-    } catch {
-      console.log('Detected that ImageData is not constructable despite browser saying so')
-    }
+  if (!ctx1) {
+    canvas1.remove()
+    throw new Error('Canvas rendering not supported')
   }
 
   const canvas2 = document.createElement('canvas')
   const ctx2 = canvas2.getContext('2d', { willReadFrequently: true })
-  if (!ctx2) throw new Error('Canvas rendering not supported')
-
-  canvas1.width = canvas2.width = 1
-  canvas1.height = canvas2.height = 1
-  ctx1.clearRect(0, 0, 1, 1)
-  ctx2.clearRect(0, 0, 1, 1)
-
-  const prePut = ctx2.getImageData(0, 0, 1, 1).data
-  ctx1.putImageData(new ImageData(new Uint8ClampedArray([0, 255, 0, 0]), 1, 1), 0, 0)
-  ctx2.drawImage(canvas1, 0, 0)
-  const postPut = ctx2.getImageData(0, 0, 1, 1).data
-
-  _hasAlphaBug = prePut[1] !== postPut[1]
-  if (_hasAlphaBug) {
-    console.log('Detected a browser having issue with transparent pixels, applying workaround')
+  if (!ctx2) {
+    canvas1.remove()
+    canvas2.remove()
+    throw new Error('Canvas rendering not supported')
   }
 
-  if (typeof createImageBitmap !== 'undefined') {
-    const subarray = new Uint8ClampedArray([255, 0, 255, 0, 255]).subarray(1, 5)
-    ctx2.drawImage(await createImageBitmap(new ImageData(subarray, 1)), 0, 0)
-    const { data } = ctx2.getImageData(0, 0, 1, 1)
-    _hasBitmapBug = false
-
-    for (let i = 0; i < data.length; i++) {
-      if (Math.abs(subarray[i] - data[i]) > 15) {
-        _hasBitmapBug = true
-        console.log('Detected a browser having issue with partial bitmaps, applying workaround')
-        break
+  try {
+    let canConstructImageData = typeof ImageData === 'function'
+    if (canConstructImageData) {
+      try {
+        new ImageData(new Uint8ClampedArray([0, 0, 0, 0]), 1, 1)
+      } catch {
+        canConstructImageData = false
+        console.log('Detected that ImageData is not constructable despite browser saying so')
       }
     }
-  } else {
-    _hasBitmapBug = false
+
+    const createProbeImageData = (pixels: Uint8ClampedArray<ArrayBuffer>, width: number, height: number): ImageData => {
+      if (canConstructImageData) {
+        return new ImageData(pixels, width, height)
+      }
+      const imageData = ctx1.createImageData(width, height)
+      imageData.data.set(pixels)
+      return imageData
+    }
+
+    canvas1.width = canvas2.width = 1
+    canvas1.height = canvas2.height = 1
+    ctx1.clearRect(0, 0, 1, 1)
+    ctx2.clearRect(0, 0, 1, 1)
+
+    const prePut = ctx2.getImageData(0, 0, 1, 1).data
+    ctx1.putImageData(createProbeImageData(new Uint8ClampedArray([0, 255, 0, 0]), 1, 1), 0, 0)
+    ctx2.drawImage(canvas1, 0, 0)
+    const postPut = ctx2.getImageData(0, 0, 1, 1).data
+
+    _hasAlphaBug = prePut[1] !== postPut[1]
+    if (_hasAlphaBug) {
+      console.log('Detected a browser having issue with transparent pixels, applying workaround')
+    }
+
+    if (typeof createImageBitmap !== 'undefined') {
+      const subarray = new Uint8ClampedArray([255, 0, 255, 0, 255]).subarray(1, 5)
+      ctx2.drawImage(await createImageBitmap(createProbeImageData(subarray, 1, 1)), 0, 0)
+      const { data } = ctx2.getImageData(0, 0, 1, 1)
+      _hasBitmapBug = false
+
+      for (let i = 0; i < data.length; i++) {
+        if (Math.abs(subarray[i] - data[i]) > 15) {
+          _hasBitmapBug = true
+          console.log('Detected a browser having issue with partial bitmaps, applying workaround')
+          break
+        }
+      }
+    } else {
+      _hasBitmapBug = false
+    }
+
+    return { hasAlphaBug: _hasAlphaBug, hasBitmapBug: _hasBitmapBug }
+  } finally {
+    canvas1.remove()
+    canvas2.remove()
   }
-
-  canvas1.remove()
-  canvas2.remove()
-
-  return { hasAlphaBug: _hasAlphaBug, hasBitmapBug: _hasBitmapBug }
 }
 
 /** Run canvas feature tests. Currently the same as {@linkcode testImageBugs}. */

@@ -56,7 +56,6 @@ export class TrackLifecycle {
   async setEncrypted(content: EncryptedSubtitleContent): Promise<void> {
     this.ensureAlive()
     const generation = this.invalidate()
-    this.loader.protect(true)
     const decrypted = await this.loader.decrypt(content)
     try {
       if (this.destroyed || generation !== this.version) return
@@ -71,11 +70,13 @@ export class TrackLifecycle {
     const generation = this.invalidate()
     const controller = (this.active = new AbortController())
     const current = () => !this.destroyed && generation === this.version
-    this.loader.protect(false)
     let publishedPartial = false
     try {
       const loaded = await this.loader.load(url, controller.signal, current, (text) => {
-        if (current()) publishedPartial = this.loader.partial(text)
+        if (current() && this.loader.partial(text)) {
+          publishedPartial = true
+          this.loader.protect(false)
+        }
       })
       if (!current()) return
       const content = this.loader.prepare(loaded.content)
@@ -121,7 +122,7 @@ export class TrackLifecycle {
         content = await this.loader.decrypt(source.content)
       } else content = this.loader.prepare(source.content)
       if (!current()) throw canceled()
-      if (!fontsScanned) this.loader.scanFonts(content)
+      if (!encrypted && !fontsScanned) this.loader.scanFonts(content)
       await this.waitForFonts(controller.signal)
       if (!current()) throw canceled()
       this.loader.flushFonts()
