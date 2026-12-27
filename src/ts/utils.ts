@@ -1,15 +1,4 @@
 import type { ASSEvent } from './types'
-export {
-  webYCbCrMap,
-  colorMatrixConversionMap,
-  libassYCbCrMap,
-  getColorSpaceFilterUrl,
-  getColorMatrix3,
-  applyColorMatrixToRgba,
-  isIdentityColorMatrix,
-  IDENTITY_COLOR_MATRIX
-} from './color-space'
-export type { CanvasColorSpace, VideoColorProfile, VideoPrimaries, VideoTransfer, ColorMatrix3 } from './color-space'
 
 /** Canvas pixel size after device-pixel-ratio and prescale limits. */
 export function computeCanvasSize(
@@ -151,9 +140,6 @@ export function parseAss(content: string, stopAtEvents: boolean = false): ASSSec
     if (trimmed[0] === '[') {
       const m = trimmed.match(/^\[(.*)\]$/)
       if (m) {
-        if (stopAtEvents && m[1].toLowerCase() === 'events') {
-          break
-        }
         format = null
         currentSection = { name: m[1], body: [] }
         sections.push(currentSection)

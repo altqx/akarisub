@@ -256,10 +256,9 @@ describe('RawASSImageWebGL2Renderer lazy fallback and vertex-shader colorMatrix'
 })
 
 describe('custom canvas YCbCr mismatch and video rawAssImageGpu selection', () => {
-  test('custom canvas with rawAssImageGpu forwards colorMatrix instead of crashing in _detachOffscreen', () => {
+  test('custom canvas with rawAssImageGpu forwards colorMatrix on YCbCr mismatch', () => {
     const renderer = Object.create(AkariSub.prototype) as any
     const posted: Array<Record<string, unknown>> = []
-    let detachCalls = 0
     Object.assign(renderer, {
       _destroyed: false,
       _offscreenRender: true,
@@ -274,38 +273,15 @@ describe('custom canvas YCbCr mismatch and video rawAssImageGpu selection', () =
       _videoColorProfile: { matrix: 'BT709', primaries: 'bt709', transfer: 'sdr', canvasColorSpace: 'srgb', hdr: false },
       _worker: {
         postMessage: (msg: Record<string, unknown>) => posted.push(msg)
-      },
-      _detachOffscreen: () => {
-        detachCalls++
       }
     })
 
     expect(() => renderer._verifyColorSpace({ subtitleColorSpace: 'BT601', videoColorSpace: 'BT709' })).not.toThrow()
-    expect(detachCalls).toBe(0)
     expect(posted).toEqual([{ target: 'colorMatrix', matrix: getColorMatrix3('BT601', 'BT709') }])
 
     // Switching to matching color space resets worker colorMatrix back to null (identity).
     renderer._verifyColorSpace({ subtitleColorSpace: 'BT709', videoColorSpace: 'BT709' })
     expect(posted.at(-1)).toEqual({ target: 'colorMatrix', matrix: null })
-  })
-
-  test('_detachOffscreen is a safe no-op on caller-owned canvases without _canvasParent', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    let removeCalled = false
-    Object.assign(renderer, {
-      _offscreenRender: true,
-      _ctx: false,
-      _canvasParent: undefined,
-      _canvas: {
-        remove: () => {
-          removeCalled = true
-        }
-      }
-    })
-
-    expect(() => renderer._detachOffscreen()).not.toThrow()
-    expect(removeCalled).toBe(false)
-    expect(renderer._ctx).toBe(false)
   })
 
   test('workerRenderer message updates rendererType and isUsingGPURenderer for worker raw-ASS GPU', () => {

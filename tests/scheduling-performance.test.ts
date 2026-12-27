@@ -48,13 +48,13 @@ describe('Fix 1: RAF force flag, targetFps throttling, and O(1) fallback schedul
     expect(delays[1]).toBeLessThanOrEqual(1000 / 24 + 2.1)
   })
 
-  test('RAF callback never passes DOMHighResTimeStamp as truthy force and honors targetFps', () => {
+  test('RAF callback never passes DOMHighResTimeStamp to onRender and honors targetFps', () => {
     let now = 0
     let paused = false
     let forced = false
     let nextRafId = 1
     const pendingRafs = new Map<number, (ts?: number) => void>()
-    const renders: Array<{ now: number; force: boolean | number }> = []
+    const renders: Array<{ now: number; argCount: number }> = []
 
     const scheduler = createWorkerRenderScheduler({
       usingNativeRaf: true,
@@ -72,8 +72,8 @@ describe('Fix 1: RAF force flag, targetFps throttling, and O(1) fallback schedul
       isOnDemand: () => false,
       hasForcedRender: () => forced,
       canRenderPaused: () => true,
-      onRender: (force) => {
-        renders.push({ now, force })
+      onRender: (...args: unknown[]) => {
+        renders.push({ now, argCount: args.length })
         forced = false
       }
     })
@@ -89,8 +89,8 @@ describe('Fix 1: RAF force flag, targetFps throttling, and O(1) fallback schedul
       }
     }
 
-    // Never forced by timestamp!
-    expect(renders.every((r) => r.force === false)).toBe(true)
+    // Never receives DOMHighResTimeStamp!
+    expect(renders.every((r) => r.argCount === 0)).toBe(true)
     // Throttled to ~24fps on 60Hz display (not 60 renders!)
     expect(renders.length).toBeGreaterThanOrEqual(23)
     expect(renders.length).toBeLessThanOrEqual(26)
@@ -646,7 +646,7 @@ describe('PR #20 risk-hardening edge cases', () => {
     let rafSeq = 1
     const timers = new Map<number, () => void>()
     const rafs = new Map<number, (ts?: number) => void>()
-    const renders: Array<{ time: number; force: boolean | number }> = []
+    const renders: number[] = []
 
     const scheduler = createWorkerRenderScheduler({
       usingNativeRaf: true,
@@ -664,7 +664,9 @@ describe('PR #20 risk-hardening edge cases', () => {
       isOnDemand: () => false,
       hasForcedRender: () => false,
       canRenderPaused: () => true,
-      onRender: (force) => renders.push({ time: currentTime, force }),
+      onRender: () => {
+        renders.push(currentTime)
+      },
       scheduleTimer: (cb) => {
         const id = timerId++
         timers.set(id, cb)
@@ -688,11 +690,11 @@ describe('PR #20 risk-hardening edge cases', () => {
     expect(timers.size).toBe(0)
     expect(renders).toEqual([])
 
-    // Very first RAF tick renders immediately at 42.5 with force=false
+    // Very first RAF tick renders immediately at 42.5
     const entries = [...rafs.entries()]
     rafs.clear()
     for (const [, cb] of entries) cb(516.67)
-    expect(renders).toEqual([{ time: 42.5, force: false }])
+    expect(renders).toEqual([42.5])
   })
 
   test('RAF throttling handles targetFps <= 0, NaN, > refreshRate, backwards clock, and seek reset without stalling', () => {

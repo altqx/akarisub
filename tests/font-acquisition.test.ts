@@ -20,7 +20,7 @@ describe('createFontAcquisition', () => {
         current--
         return new Uint8Array(64)
       },
-      admitFont: () => true
+      admitFontBytes: (bytes) => bytes.byteLength
     })
 
     const results = await Promise.all(
@@ -44,9 +44,9 @@ describe('createFontAcquisition', () => {
         await sleep(10)
         return new Uint8Array(128)
       },
-      admitFont: () => {
+      admitFontBytes: (bytes) => {
         admissions++
-        return true
+        return bytes.byteLength
       }
     })
 
@@ -86,9 +86,9 @@ describe('createFontAcquisition', () => {
           resolvers.set(url, resolve)
         })
       },
-      admitFont: (bytes) => {
+      admitFontBytes: (bytes) => {
         admittedUrls.push(`size:${bytes.byteLength}`)
-        return true
+        return bytes.byteLength
       },
       onError: () => {}
     })
@@ -135,7 +135,7 @@ describe('createFontAcquisition', () => {
     const acq = createFontAcquisition({
       maxRuntimeBytes: 100,
       fetchFont: async () => new Uint8Array(80),
-      admitFont: () => true,
+      admitFontBytes: (bytes) => bytes.byteLength,
       onError: (err) => errors.push(err)
     })
 
@@ -155,7 +155,7 @@ describe('createFontAcquisition', () => {
         if (attempts === 1) throw new TypeError('offline')
         return new Uint8Array(64)
       },
-      admitFont: () => true,
+      admitFontBytes: (bytes) => bytes.byteLength,
       onError: () => {}
     })
 
@@ -176,7 +176,7 @@ describe('createFontAcquisition', () => {
         rejectAttempts++
         return new Uint8Array(32)
       },
-      admitFont: () => rejectAttempts > 1,
+      admitFontBytes: (bytes) => (rejectAttempts > 1 ? bytes.byteLength : 0),
       onError: () => {}
     })
     const bad = await new Promise<boolean>((r) => acq2.fetch('https://cdn.example/bad.woff2', true, r))
@@ -200,9 +200,9 @@ describe('createFontAcquisition', () => {
           fetchCount++
           return fetchBoundedAsset(url, { maxBytes: 1024, timeoutMs: 1000, signal })
         },
-        admitFont: (bytes) => {
+        admitFontBytes: (bytes) => {
           admitted.push(bytes)
-          return true
+          return bytes.byteLength
         }
       })
 

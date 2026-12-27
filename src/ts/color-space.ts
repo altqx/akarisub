@@ -171,7 +171,6 @@ export const libassYCbCrMap: (SubtitleColorSpace | null)[] = [
 ]
 
 let supportedCanvasColorSpaces: Set<CanvasColorSpace> | null = null
-let supportedCanvasPixelFormats: Set<string> | null = null
 let hdrCanvasSupported: boolean | null = null
 
 function parseColorMatrix3(values: string): ColorMatrix3 | null {
@@ -225,7 +224,6 @@ function createProbeCanvas(): HTMLCanvasElement | OffscreenCanvas | null {
 function probeCanvasColorSpaces(): void {
   if (supportedCanvasColorSpaces) return
   supportedCanvasColorSpaces = new Set<CanvasColorSpace>(['srgb'])
-  supportedCanvasPixelFormats = new Set<string>(['uint8'])
   hdrCanvasSupported = false
 
   const candidates: CanvasColorSpace[] = ['display-p3', 'rec2020']
@@ -262,7 +260,6 @@ function probeCanvasColorSpaces(): void {
           ? (ctx.getContextAttributes() as { pixelFormat?: string; colorType?: string })
           : null
       if (attrs?.colorType === 'float16' || attrs?.pixelFormat === 'float16') {
-        supportedCanvasPixelFormats.add('float16')
         hdrCanvasSupported = true
         break
       }
@@ -270,12 +267,6 @@ function probeCanvasColorSpaces(): void {
       // float16 canvases are still behind a flag in some engines.
     }
   }
-}
-
-/** Canvas color spaces this document can actually construct. */
-export function getSupportedCanvasColorSpaces(): readonly CanvasColorSpace[] {
-  probeCanvasColorSpaces()
-  return [...supportedCanvasColorSpaces!]
 }
 
 /** True when a float16 / HDR 2D canvas can be created. */
@@ -312,7 +303,7 @@ export function mapVideoTransfer(transfer?: string | null): VideoTransfer {
 }
 
 function preferredCanvasSpaces(primaries: VideoPrimaries, hdr: boolean): CanvasColorSpace[] {
-  if (primaries === 'bt2020') return hdr ? ['rec2020', 'display-p3', 'srgb'] : ['rec2020', 'display-p3', 'srgb']
+  if (primaries === 'bt2020') return ['rec2020', 'display-p3', 'srgb']
   if (primaries === 'smpte432') return ['display-p3', 'srgb']
   if (hdr) return ['display-p3', 'srgb']
   return ['srgb']
@@ -348,17 +339,13 @@ export function profileFromVideoFrameColorSpace(
   }
 }
 
-const SDR_PROFILE: VideoColorProfile = {
+/** SDR sRGB profile used before the first video frame is inspected. */
+export const DEFAULT_VIDEO_COLOR_PROFILE: Readonly<VideoColorProfile> = {
   matrix: null,
   primaries: 'unknown',
   transfer: 'sdr',
   canvasColorSpace: 'srgb',
   hdr: false
-}
-
-/** SDR sRGB profile used before the first video frame is inspected. */
-export function defaultVideoColorProfile(): VideoColorProfile {
-  return SDR_PROFILE
 }
 
 /** DOM libs still omit `rec2020` from `PredefinedColorSpace`; assign it as a string. */
@@ -379,7 +366,7 @@ export function canvas2dContextSettings(options: {
   }
   if (options.willReadFrequently) settings.willReadFrequently = true
   if (options.colorSpace) assignCanvasColorSpace(settings, options.colorSpace)
-  if (options.hdr && supportedCanvasPixelFormats?.has('float16')) {
+  if (options.hdr && hdrCanvasSupported) {
     settings.colorType = 'float16'
     settings.pixelFormat = 'float16'
     assignCanvasColorSpace(settings, options.colorSpace && options.colorSpace !== 'srgb' ? options.colorSpace : 'display-p3')
@@ -403,7 +390,6 @@ export function subtitleImageDataSettings(): ImageDataSettings | undefined {
   return subtitleImageDataSettingsCache || undefined
 }
 
-/** Create sRGB-tagged ImageData so WCG canvases convert from authored ASS RGB. */
 export function imageDataCompatiblePixels(
   data: Uint8ClampedArray,
   scratch?: Uint8ClampedArray<ArrayBuffer>
@@ -412,7 +398,7 @@ export function imageDataCompatiblePixels(
   // constructor requires an owned ArrayBuffer. Copy only that path; regular
   // decoded planes retain their existing zero-copy behavior.
   if (typeof SharedArrayBuffer !== 'undefined' && data.buffer instanceof SharedArrayBuffer) {
-    if (scratch && scratch.buffer instanceof ArrayBuffer && scratch.byteLength >= data.byteLength) {
+    if (scratch && scratch.byteLength >= data.byteLength) {
       const target = scratch.byteLength === data.byteLength ? scratch : scratch.subarray(0, data.byteLength)
       target.set(data)
       return target
@@ -422,6 +408,7 @@ export function imageDataCompatiblePixels(
   return data as Uint8ClampedArray<ArrayBuffer>
 }
 
+/** Create sRGB-tagged ImageData so WCG canvases convert from authored ASS RGB. */
 export function createSubtitleImageData(
   data: Uint8ClampedArray,
   width: number,

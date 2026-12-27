@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
   CodepointIndex,
-  codepointsOverlapRanges,
   collectUnicodeScripts,
   collectUnicodeScriptsFromAss,
   expandScriptAlias,
@@ -17,8 +16,7 @@ import {
   fontFamilyHasSubsets,
   matchFontSubsets,
   normalizeFontFamilySource,
-  subsetIdentity,
-  subsetMatchesNeed
+  subsetIdentity
 } from '../src/ts/font-subsets'
 
 describe('unicode-range parsing', () => {
@@ -185,13 +183,15 @@ describe('font subset matching', () => {
     ])
   })
 
-  test('unconstrained sources always match and codepointsOverlapRanges respects skipAssOverrides', () => {
-    expect(subsetMatchesNeed({ src: '/full.woff2' }, new Set(['latn']))).toBe(true)
-    expect(codepointsOverlapRanges('{\\fnArial}字幕', [[0x0041, 0x005a]], false)).toBe(true)
-    expect(codepointsOverlapRanges('{\\fnArial}字幕', [[0x0041, 0x005a]], true)).toBe(false)
-    expect(subsetMatchesNeed({ src: '/ascii.woff2', unicodeRange: 'U+0041-005A' }, new Set(), '{\\fnArial}字幕')).toBe(
-      false
-    )
+  test('unconstrained sources always match and CodepointIndex respects skipAssOverrides', () => {
+    expect(matchFontSubsets('full', [{ src: '/full.woff2' }], new Set(['latn'])).map((m) => m.subset.src)).toEqual([
+      '/full.woff2'
+    ])
+    expect(CodepointIndex.fromText('{\\fnArial}字幕').overlapsRanges([[0x0041, 0x005a]])).toBe(true)
+    expect(CodepointIndex.fromAss('{\\fnArial}字幕').overlapsRanges([[0x0041, 0x005a]])).toBe(false)
+    expect(
+      matchFontSubsets('ascii', [{ src: '/ascii.woff2', unicodeRange: 'U+0041-005A' }], new Set(), '{\\fnArial}字幕')
+    ).toEqual([])
   })
 })
 

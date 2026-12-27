@@ -2,17 +2,6 @@ export interface ClosableBitmap {
   close(): void
 }
 
-export type BitmapFailureAction =
-  { kind: 'retryWithoutOptions' } | { kind: 'finishDemand' } | { kind: 'failPreparedFrame'; prepareId: number }
-
-export const bitmapFailureAction = (
-  bitmapOptionsEnabled: boolean,
-  prepareId: number | null | undefined
-): BitmapFailureAction => {
-  if (bitmapOptionsEnabled) return { kind: 'retryWithoutOptions' }
-  return prepareId == null ? { kind: 'finishDemand' } : { kind: 'failPreparedFrame', prepareId }
-}
-
 export const collectSettledBitmaps = <T extends ClosableBitmap>(
   results: readonly PromiseSettledResult<T>[]
 ): T[] | null => {

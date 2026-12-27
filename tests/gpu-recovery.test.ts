@@ -354,6 +354,9 @@ describe('GPU startup race & base activation fast-path', () => {
 
       Object.assign(renderer, {
         _destroyed: false,
+        _renderEpoch: 0,
+        _pendingDemandTimes: [],
+        _demandTimings: new Map(),
         _pendingGPURender: {
           images: [{ image: bm1, x: 0, y: 0, w: 10, h: 10 }],
           asyncRender: true,
@@ -363,7 +366,9 @@ describe('GPU startup race & base activation fast-path', () => {
           colorSpace: null
         },
         _supersedePendingTrackActivation: () => {},
-        _sendMutatingMessage: () => {}
+        _clearPreparedFrames: () => {},
+        _syncVideoClock: () => {},
+        sendMessage: () => Promise.resolve()
       })
 
       renderer.freeTrack()
@@ -380,7 +385,6 @@ describe('GPU startup race & base activation fast-path', () => {
       }
       Object.assign(renderer, {
         _gpuRecoveryOwner: { destroy: () => {} },
-        _clearPreparedFrames: () => {},
         _gpuSnapshotPool: [],
         _pendingWorkerRejectors: new Set(),
         _removeListeners: () => {},

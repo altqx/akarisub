@@ -18,6 +18,6 @@
     "noEmit": false,
     "types": ["emscripten"]
   },
-  "include": ["src/wrapper.ts", "src/index.ts", "src/ts/worker.ts"],
+  "include": ["src/index.ts", "src/ts/worker.ts"],
   "exclude": ["node_modules", "pkg", "dist", "src/**/*.test.ts"]
 }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { bitmapFailureAction, collectSettledBitmaps } from '../src/ts/bitmap-settlements'
+import { collectSettledBitmaps } from '../src/ts/bitmap-settlements'
 
 interface TestBitmap {
   id: number
@@ -12,12 +12,6 @@ const bitmap = (id: number, closed: number[]): TestBitmap => ({
 })
 
 describe('bitmap settlements', () => {
-  test('fails a prepared frame instead of snapshotting stale canvas content', () => {
-    expect(bitmapFailureAction(false, 17)).toEqual({ kind: 'failPreparedFrame', prepareId: 17 })
-    expect(bitmapFailureAction(false, undefined)).toEqual({ kind: 'finishDemand' })
-    expect(bitmapFailureAction(true, 17)).toEqual({ kind: 'retryWithoutOptions' })
-  })
-
   test('preserves fulfilled bitmaps in their original order', () => {
     const closed: number[] = []
     const first = bitmap(1, closed)

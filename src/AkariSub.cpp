@@ -44,8 +44,9 @@ public:
     lessen_counter = 0;
   }
 
-  // Returned memory is uninitialized; callers must overwrite it fully.
-  void *take(size_t new_size) {
+  // Returned memory is uninitialized unless zero is true; callers reusing a
+  // zeroed buffer must clear any regions they modified back to zero before returning.
+  void *take(size_t new_size, bool zero = false) {
     if (size >= new_size) {
       if (size >= 1.3 * new_size) {
         lessen_counter++;
@@ -58,7 +59,7 @@ public:
     }
 
     free(buffer);
-    buffer = malloc(new_size);
+    buffer = zero ? calloc(1, new_size) : malloc(new_size);
     if (buffer) {
       size = new_size;
     } else
@@ -67,29 +68,7 @@ public:
     return buffer;
   }
 
-  // Returned memory is zero-initialized on allocation; callers that reuse
-  // the buffer must clear any regions they modified back to zero before returning.
-  void *takeZeroed(size_t new_size) {
-    if (size >= new_size) {
-      if (size >= 1.3 * new_size) {
-        lessen_counter++;
-      } else {
-        lessen_counter = 0;
-      }
-      if (lessen_counter < 128) {
-        return buffer;
-      }
-    }
-
-    free(buffer);
-    buffer = calloc(1, new_size);
-    if (buffer) {
-      size = new_size;
-    } else
-      size = 0;
-    lessen_counter = 0;
-    return buffer;
-  }
+  void *takeZeroed(size_t new_size) { return take(new_size, true); }
 };
 
 void msg_callback(int level, const char *fmt, va_list va, void *data) {
@@ -268,30 +247,13 @@ public:
     }
   }
 
-  bool intersets(const BoundingBox &other) const {
+  bool intersects(const BoundingBox &other) const {
     return !(other.min_x > max_x || other.max_x < min_x ||
              other.min_y > max_y || other.max_y < min_y);
   }
 
-  // Blur overlap: expand both boxes by margin before testing intersection.
-  bool intersetsWithMargin(const BoundingBox &other, int margin) const {
-    return !(other.min_x > max_x + margin || other.max_x < min_x - margin ||
-             other.min_y > max_y + margin || other.max_y < min_y - margin);
-  }
-
   bool tryMerge(BoundingBox &other) {
-    if (!intersets(other))
-      return false;
-
-    min_x = MIN(min_x, other.min_x);
-    min_y = MIN(min_y, other.min_y);
-    max_x = MAX(max_x, other.max_x);
-    max_y = MAX(max_y, other.max_y);
-    return true;
-  }
-
-  bool tryMergeWithMargin(BoundingBox &other, int margin) {
-    if (!intersetsWithMargin(other, margin))
+    if (!intersects(other))
       return false;
 
     min_x = MIN(min_x, other.min_x);
@@ -751,8 +713,6 @@ private:
   int canvas_w;
   int canvas_h;
 
-  int status;
-
   const char *defaultFont;
   std::string fallbackFonts; // comma-separated list of fallback font families
   bool useFontconfigProvider;
@@ -959,6 +919,28 @@ private:
     long long until_ms = std::numeric_limits<long long>::max();
 
     if (n_events > 0) {
+      auto scanRange = [&](int start_i, int end_i) -> bool {
+        for (int i = start_i; i < end_i; i++) {
+          const ASS_Event *evt = track->events + i;
+          const long long start = evt->Start;
+          const long long end = eventEndMs(evt);
+          if (start <= now_ms && now_ms < end) {
+            if (isEventAnimated(i))
+              return false;
+            if (start > from_ms)
+              from_ms = start;
+            if (end < until_ms)
+              until_ms = end;
+          } else if (start > now_ms) {
+            if (start < until_ms)
+              until_ms = start;
+          } else if (evt->Duration > 0 && end > from_ms) {
+            from_ms = end;
+          }
+        }
+        return true;
+      };
+
       if (ensureEventBlocks()) {
         const int n_blocks =
             (n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
@@ -976,44 +958,11 @@ private:
           }
           const int start_i = b << EVENT_BLOCK_SHIFT;
           const int end_i = MIN(start_i + EVENT_BLOCK_SIZE, n_events);
-          for (int i = start_i; i < end_i; i++) {
-            const ASS_Event *evt = track->events + i;
-            const long long start = evt->Start;
-            const long long end = eventEndMs(evt);
-            if (start <= now_ms && now_ms < end) {
-              if (isEventAnimated(i))
-                return;
-              if (start > from_ms)
-                from_ms = start;
-              if (end < until_ms)
-                until_ms = end;
-            } else if (start > now_ms) {
-              if (start < until_ms)
-                until_ms = start;
-            } else if (evt->Duration > 0 && end > from_ms) {
-              from_ms = end;
-            }
-          }
+          if (!scanRange(start_i, end_i))
+            return;
         }
-      } else {
-        for (int i = 0; i < n_events; i++) {
-          const ASS_Event *evt = track->events + i;
-          const long long start = evt->Start;
-          const long long end = eventEndMs(evt);
-          if (start <= now_ms && now_ms < end) {
-            if (isEventAnimated(i))
-              return;
-            if (start > from_ms)
-              from_ms = start;
-            if (end < until_ms)
-              until_ms = end;
-          } else if (start > now_ms) {
-            if (start < until_ms)
-              until_ms = start;
-          } else if (evt->Duration > 0 && end > from_ms) {
-            from_ms = end;
-          }
-        }
+      } else if (!scanRange(0, n_events)) {
+        return;
       }
     }
 
@@ -1030,7 +979,6 @@ public:
   int count = 0;
   int time = 0;
   AkariSub(int canvas_w, int canvas_h, const std::string &df, bool debug) {
-    status = 0;
     ass_library = NULL;
     ass_renderer = NULL;
     ft_library = nullptr;
@@ -1088,14 +1036,9 @@ public:
     resizeCanvas(canvas_w, canvas_h, canvas_w, canvas_h);
 
     reloadFonts();
-    m_buffer.clear();
   }
 
-  ~AkariSub() {
-    quitLibrary();
-    free((void *)defaultFont);
-    defaultFont = NULL;
-  }
+  ~AkariSub() { quitLibrary(); }
 
   void invalidateStaticFrame() {
     static_valid = false;
@@ -1149,8 +1092,6 @@ public:
       scanned_events = index;
     }
   }
-
-  void setLogLevel(int level) { log_level = level; }
 
   void setDropAnimations(int value) {
     drop_animations = !!value;
@@ -1302,42 +1243,10 @@ public:
       oversized_scratch_idle_frames = 0;
     }
   }
-  bool getBufferSize(ASS_Image *img, size_t *outSize) {
-    size_t size = 0;
-    size_t pixels = 0;
-    size_t images = 0;
-    for (ASS_Image *tmp = img; tmp; tmp = tmp->next) {
-      if (tmp->w <= 0 || tmp->h <= 0) {
-        continue;
-      }
-      if (++images > MAX_RENDER_IMAGES)
-        return false;
-      const size_t width = static_cast<size_t>(tmp->w);
-      const size_t height = static_cast<size_t>(tmp->h);
-      if (width > std::numeric_limits<size_t>::max() / height)
-        return false;
-      const size_t imagePixels = width * height;
-      if (imagePixels > MAX_RENDER_PIXELS ||
-          pixels > MAX_RENDER_PIXELS - imagePixels)
-        return false;
-      pixels += imagePixels;
-      if (imagePixels >
-          (std::numeric_limits<size_t>::max() - sizeof(RenderResult)) /
-              sizeof(uint32_t))
-        return false;
-      const size_t imageBytes = imagePixels * sizeof(uint32_t) +
-                                sizeof(RenderResult);
-      if (imageBytes > MAX_RENDER_BUFFER_BYTES ||
-          size > MAX_RENDER_BUFFER_BYTES - imageBytes)
-        return false;
-      size += imageBytes;
-    }
-    *outSize = size;
-    return true;
-  }
   // Shared admission check for every compositor path: bounded image count and
   // total pixels, with overflow-safe arithmetic.
-  static bool validateImageList(ASS_Image *img) {
+  static bool validateImageList(ASS_Image *img, size_t *outPixels = NULL,
+                                size_t *outImages = NULL) {
     size_t pixels = 0;
     size_t images = 0;
     for (ASS_Image *tmp = img; tmp; tmp = tmp->next) {
@@ -1357,6 +1266,23 @@ public:
         return false;
       pixels += imagePixels;
     }
+    if (outPixels)
+      *outPixels = pixels;
+    if (outImages)
+      *outImages = images;
+    return true;
+  }
+  static bool getBufferSize(ASS_Image *img, size_t *outSize) {
+    size_t pixels = 0;
+    size_t images = 0;
+    if (!validateImageList(img, &pixels, &images))
+      return false;
+    if (pixels > MAX_RENDER_BUFFER_BYTES / sizeof(uint32_t))
+      return false;
+    const size_t pixelBytes = pixels * sizeof(uint32_t);
+    if (images > (MAX_RENDER_BUFFER_BYTES - pixelBytes) / sizeof(RenderResult))
+      return false;
+    *outSize = pixelBytes + images * sizeof(RenderResult);
     return true;
   }
   RenderResult *processImages(ASS_Image *img) {
@@ -1513,28 +1439,6 @@ public:
     return processImages(imgs);
   }
 
-  ASS_Image *renderRaw(double tm, int force) {
-    time = 0;
-    count = 0;
-
-    ASS_Image *imgs = renderFrame(tm, &changed, force);
-    if (imgs == NULL || (changed == 0 && !force))
-      return NULL;
-
-    if (debug)
-      time = emscripten_get_now();
-
-    for (ASS_Image *cur = imgs; cur != NULL; cur = cur->next) {
-      if (cur->w == 0 || cur->h == 0)
-        continue;
-      if ((255 - (cur->color & 0xFF)) == 0)
-        continue;
-      ++count;
-    }
-
-    return imgs;
-  }
-
   // Renders the frame for the raw GPU paths and always returns the current
   // image list, also when libass reports it unchanged.
   ASS_Image *renderRawFrame(double tm, int force = 0) {
@@ -1544,13 +1448,6 @@ public:
     ASS_Image *imgs = renderFrame(tm, &changed, force);
     if (debug)
       time = emscripten_get_now();
-    return imgs;
-  }
-
-  ASS_Image *renderRawForCollect(double tm, int force) {
-    ASS_Image *imgs = renderRawFrame(tm, force);
-    if (imgs == NULL || (changed == 0 && !force))
-      return NULL;
     return imgs;
   }
 
@@ -1654,19 +1551,6 @@ public:
   void setFallbackFonts(const std::string &fonts) {
     fallbackFonts = fonts;
     reloadFonts();
-  }
-
-  void addFallbackFont(const std::string &font) {
-    invalidateStaticFrame();
-    if (!fallbackFonts.empty()) {
-      fallbackFonts += ",";
-    }
-    fallbackFonts += font;
-    // Note: don't reload fonts here, call reloadFonts() manually after adding all
-  }
-
-  std::string getFallbackFonts() const {
-    return fallbackFonts;
   }
 
   void setUseFontconfigProvider(int enabled) {
@@ -1795,11 +1679,6 @@ public:
     free(embedded_data);
 #endif
     return static_cast<int>(embedded_size);
-  }
-
-  void setMargin(int top, int bottom, int left, int right) {
-    invalidateStaticFrame();
-    ass_set_margins(ass_renderer, top, bottom, left, right);
   }
 
   bool ensureTrack() {
@@ -1987,8 +1866,6 @@ public:
 #endif
   }
 
-  void removeAllEvents() { flushEvents(); }
-
   void setMemoryLimits(int glyph_limit, int bitmap_cache_limit) {
     invalidateStaticFrame();
     if (log_level >= 3) {
@@ -2030,7 +1907,6 @@ public:
     const BlendLayout layouts[] = {{1, 2}, {2, 2}, {2, 1}, {1, 4}, {4, 1},
                                    {2, 4}, {4, 2}, {4, 4}, {1, 1}};
     constexpr int LAYOUT_COUNT = sizeof(layouts) / sizeof(layouts[0]);
-    const int BLUR_MERGE_MARGIN = 0;
     const size_t PLANE_OVERHEAD_PIXELS = 4096;
     BoundingBox layoutBoxes[LAYOUT_COUNT][MAX_BLEND_STORAGES];
     int bestLayout = -1;
@@ -2070,7 +1946,7 @@ public:
           for (int box2 = box1 + 1; box2 < boxCount; box2++) {
             if (candidate[box2].empty())
               continue;
-            if (candidate[box1].tryMergeWithMargin(candidate[box2], BLUR_MERGE_MARGIN)) {
+            if (candidate[box1].tryMerge(candidate[box2])) {
               candidate[box2].clear();
               merged = true;
             }
@@ -2177,6 +2053,24 @@ public:
     noteBlendScratchUsage(maxPartScratchBytes);
 
     return renderResult;
+  }
+
+  static inline int skipZeroMask(const unsigned char *bitmap_row, int x,
+                                 int render_w) {
+    while (x + 16 <= render_w &&
+           !wasm_v128_any_true(wasm_v128_load(bitmap_row + x))) {
+      x += 16;
+    }
+    if (x < render_w && bitmap_row[x] == 0) {
+      if (x + 4 <= render_w) {
+        uint32_t mask4;
+        memcpy(&mask4, bitmap_row + x, sizeof(mask4));
+        if (mask4 == 0)
+          return x + 4;
+      }
+      ++x;
+    }
+    return x;
   }
 
   RenderResult *renderBlendPart(const BoundingBox &rect, ASS_Image *img,
@@ -2327,21 +2221,7 @@ public:
           for (int x = 0; x < render_w;) {
             unsigned char mask = bitmap_row[x];
             if (mask == 0) {
-              while (x + 16 <= render_w &&
-                     !wasm_v128_any_true(wasm_v128_load(bitmap_row + x))) {
-                x += 16;
-              }
-              if (x < render_w && bitmap_row[x] == 0) {
-                if (x + 4 <= render_w) {
-                  uint32_t mask4;
-                  memcpy(&mask4, bitmap_row + x, sizeof(mask4));
-                  if (mask4 == 0) {
-                    x += 4;
-                    continue;
-                  }
-                }
-                ++x;
-              }
+              x = skipZeroMask(bitmap_row, x, render_w);
               continue; // Early exit for transparent pixels
             }
 
@@ -2373,21 +2253,7 @@ public:
           for (int x = 0; x < render_w;) {
             unsigned char mask = bitmap_row[x];
             if (mask == 0) {
-              while (x + 16 <= render_w &&
-                     !wasm_v128_any_true(wasm_v128_load(bitmap_row + x))) {
-                x += 16;
-              }
-              if (x < render_w && bitmap_row[x] == 0) {
-                if (x + 4 <= render_w) {
-                  uint32_t mask4;
-                  memcpy(&mask4, bitmap_row + x, sizeof(mask4));
-                  if (mask4 == 0) {
-                    x += 4;
-                    continue;
-                  }
-                }
-                ++x;
-              }
+              x = skipZeroMask(bitmap_row, x, render_w);
               continue; // Early exit for transparent pixels
             }
 
@@ -2470,10 +2336,6 @@ public:
     return &storage->next;
   }
 
-  ASS_Event *getEvent(int i) { return &track->events[i]; }
-
-  ASS_Style *getStyle(int i) { return &track->styles[i]; }
-
   void styleOverride(ASS_Style style) {
     invalidateStaticFrame();
     // libass shallow-copies style->Name without duplicating or freeing it,
@@ -2547,6 +2409,21 @@ public:
     bool has_next = false;
     long long next_start = 0;
 
+    auto scanRange = [&](int start_i, int end_i) -> bool {
+      for (int i = start_i; i < end_i; i++) {
+        const ASS_Event *evt = track->events + i;
+        const long long start = evt->Start;
+        const long long end = eventEndMs(evt);
+        if (start <= now && now < end)
+          return false;
+        if (start > now && (!has_next || start < next_start)) {
+          next_start = start;
+          has_next = true;
+        }
+      }
+      return true;
+    };
+
     if (ensureEventBlocks()) {
       const int n_blocks =
           (n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
@@ -2563,30 +2440,11 @@ public:
         }
         const int start_i = b << EVENT_BLOCK_SHIFT;
         const int end_i = MIN(start_i + EVENT_BLOCK_SIZE, n_events);
-        for (int i = start_i; i < end_i; i++) {
-          const ASS_Event *evt = track->events + i;
-          const long long start = evt->Start;
-          const long long end = eventEndMs(evt);
-          if (start <= now && now < end)
-            return 0;
-          if (start > now && (!has_next || start < next_start)) {
-            next_start = start;
-            has_next = true;
-          }
-        }
-      }
-    } else {
-      for (int i = 0; i < n_events; i++) {
-        const ASS_Event *evt = track->events + i;
-        const long long start = evt->Start;
-        const long long end = eventEndMs(evt);
-        if (start <= now && now < end)
+        if (!scanRange(start_i, end_i))
           return 0;
-        if (start > now && (!has_next || start < next_start)) {
-          next_start = start;
-          has_next = true;
-        }
       }
+    } else if (!scanRange(0, n_events)) {
+      return 0;
     }
 
     if (!has_next) {
@@ -2682,10 +2540,8 @@ EMSCRIPTEN_KEEPALIVE void akarisub_destroy(AkariSub *instance) {
 }
 
 EMSCRIPTEN_KEEPALIVE void akarisub_set_log_level(AkariSub *instance, int level) {
-  if (instance)
-    instance->setLogLevel(level);
-  else
-    log_level = level;
+  (void)instance;
+  log_level = level;
 }
 
 EMSCRIPTEN_KEEPALIVE void akarisub_set_drop_animations(AkariSub *instance, int value) {
@@ -2839,18 +2695,6 @@ EMSCRIPTEN_KEEPALIVE void akarisub_style_override_index(AkariSub *instance, int 
 EMSCRIPTEN_KEEPALIVE void akarisub_disable_style_override(AkariSub *instance) {
   if (instance)
     instance->disableStyleOverride();
-}
-
-EMSCRIPTEN_KEEPALIVE int akarisub_get_changed(AkariSub *instance) {
-  return instance ? instance->changed : 0;
-}
-
-EMSCRIPTEN_KEEPALIVE int akarisub_get_count(AkariSub *instance) {
-  return instance ? instance->count : 0;
-}
-
-EMSCRIPTEN_KEEPALIVE int akarisub_get_time(AkariSub *instance) {
-  return instance ? instance->time : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE int akarisub_get_track_color_space(AkariSub *instance) {
@@ -3277,17 +3121,10 @@ EMSCRIPTEN_KEEPALIVE int akarisub_get_empty_window(AkariSub *instance, double tm
   return instance ? instance->getEmptyWindow(tm, out) : 0;
 }
 
-// Combined render + collect: render, then collect results into `out` buffer in one WASM call.
-// Returns the number of images written. Also writes header metadata at out[0..2]:
-//   out[0] = changed, out[1] = count, out[2] = render_time
-// Image data starts at out[3], with 5 ints per image: x, y, w, h, image_ptr
-EMSCRIPTEN_KEEPALIVE int akarisub_render_blend_collect(
-    AkariSub *instance, double tm, int force, int *out, int max_items) {
-  if (!instance || !out || max_items < 3)
-    return 0;
-
-  RenderResult *result = instance->renderBlend(tm, force);
-
+// Writes RenderResult header metadata at out[0..2] (changed, count, render_time)
+// and image rows starting at out[3] (5 ints per image: x, y, w, h, image_ptr).
+static int collect_render_result(AkariSub *instance, RenderResult *result,
+                                 int *out, int max_items) {
   out[0] = instance->changed;
   out[1] = instance->count;
   out[2] = instance->time;
@@ -3316,39 +3153,20 @@ EMSCRIPTEN_KEEPALIVE int akarisub_render_blend_collect(
   return written;
 }
 
+EMSCRIPTEN_KEEPALIVE int akarisub_render_blend_collect(
+    AkariSub *instance, double tm, int force, int *out, int max_items) {
+  if (!instance || !out || max_items < 3)
+    return 0;
+  return collect_render_result(instance, instance->renderBlend(tm, force), out,
+                               max_items);
+}
+
 EMSCRIPTEN_KEEPALIVE int akarisub_render_image_collect(
     AkariSub *instance, double tm, int force, int *out, int max_items) {
   if (!instance || !out || max_items < 3)
     return 0;
-
-  RenderResult *result = instance->renderImage(tm, force);
-
-  out[0] = instance->changed;
-  out[1] = instance->count;
-  out[2] = instance->time;
-
-  if (!result || instance->count == 0)
-    return 0;
-
-  int *img_out = out + 3;
-  int written = 0;
-  int img_max = (max_items - 3) / 5;
-  if (img_max > instance->count)
-    img_max = instance->count;
-
-  RenderResult *cur = result;
-  while (cur && written < img_max) {
-    int base = written * 5;
-    img_out[base + 0] = cur->x;
-    img_out[base + 1] = cur->y;
-    img_out[base + 2] = cur->w;
-    img_out[base + 3] = cur->h;
-    img_out[base + 4] = (int)(uintptr_t)cur->image;
-    cur = cur->next;
-    written++;
-  }
-
-  return written;
+  return collect_render_result(instance, instance->renderImage(tm, force), out,
+                               max_items);
 }
 
 // Writes raw ASS_Image rows for the browser GPU compositor, 8 ints per image:
@@ -3387,18 +3205,18 @@ EMSCRIPTEN_KEEPALIVE int akarisub_render_raw_collect(
   if (!instance || !out || max_items < 3)
     return 0;
 
-  ASS_Image *img = instance->renderRawForCollect(tm, force);
-  if (img && !AkariSub::validateImageList(img)) {
-    fprintf(stderr, "AkariSub: raw render output exceeds safety limit\n");
-    img = NULL;
-  }
-
+  ASS_Image *img = instance->renderRawFrame(tm, force);
   out[0] = instance->changed;
   out[1] = 0;
   out[2] = instance->time;
 
   if (!img || (instance->changed == 0 && !force))
     return 0;
+
+  if (!AkariSub::validateImageList(img)) {
+    fprintf(stderr, "AkariSub: raw render output exceeds safety limit\n");
+    return 0;
+  }
 
   int written = write_raw_image_rows(img, out + 3, (max_items - 3) / 8);
   instance->count = written;

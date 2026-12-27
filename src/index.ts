@@ -19,8 +19,8 @@
  * @module
  */
 
-export { default } from './wrapper'
-export { default as AkariSub } from './wrapper'
+export { default } from './ts/akarisub'
+export { default as AkariSub } from './ts/akarisub'
 
 export type {
   ASSEvent,
@@ -62,6 +62,14 @@ export {
   webYCbCrMap,
   colorMatrixConversionMap,
   libassYCbCrMap,
+  getColorSpaceFilterUrl,
+  getColorMatrix3,
+  applyColorMatrixToRgba,
+  isIdentityColorMatrix,
+  colorMatrix3ColumnMajor
+} from './ts/color-space'
+
+export {
   computeCanvasSize,
   getVideoPosition,
   fixAlpha,
@@ -71,23 +79,16 @@ export {
   testImageBugs,
   runFeatureTests,
   getAlphaBug,
-  getBitmapBug,
-  getColorSpaceFilterUrl,
-  getColorMatrix3,
-  applyColorMatrixToRgba,
-  isIdentityColorMatrix,
-  colorMatrix3ColumnMajor,
-  getWasmUrl,
-  getWasmGlueUrl,
-  getMtWasmUrl,
-  getMtWasmGlueUrl,
-  getDefaultFontUrl,
-  supportsWasmSimd,
-  supportsWasmThreads,
-  WebGPURenderer,
-  isWebGPUSupported,
-  WebGL2Renderer,
-  isWebGL2Supported,
+  getBitmapBug
+} from './ts/utils'
+
+export { getWasmUrl, getWasmGlueUrl, getMtWasmUrl, getMtWasmGlueUrl, getDefaultFontUrl } from './ts/wasm'
+export { supportsWasmSimd, supportsWasmThreads } from './ts/wasm-capabilities'
+
+export { WebGPURenderer, isWebGPUSupported } from './ts/webgpu-renderer'
+export { WebGL2Renderer, isWebGL2Supported } from './ts/webgl2-renderer'
+
+export {
   VIDEO_FRAME_TIMESTAMP_SECONDS,
   frameTimelineFromTimestamps,
   frameTimelineFromVideoFrames,
@@ -96,7 +97,7 @@ export {
   videoFrameCallbackMetadata,
   videoFrameColorSpace,
   videoFrameMediaTime
-} from './wrapper'
+} from './ts/video-frame'
 
 export {
   CodepointIndex,

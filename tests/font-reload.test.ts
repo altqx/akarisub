@@ -6,14 +6,14 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(
 describe('createFontReloadScheduler', () => {
   test('flush with nothing pending does not reload', () => {
     let reloads = 0
-    const scheduler = createFontReloadScheduler(() => reloads++, 5)
+    const scheduler = createFontReloadScheduler(() => reloads++, { delayMs: 5 })
     scheduler.flush()
     expect(reloads).toBe(0)
   })
 
   test('coalesces repeated schedules into one reload', async () => {
     let reloads = 0
-    const scheduler = createFontReloadScheduler(() => reloads++, 5)
+    const scheduler = createFontReloadScheduler(() => reloads++, { delayMs: 5 })
     scheduler.schedule()
     scheduler.schedule()
     scheduler.schedule()
@@ -24,7 +24,7 @@ describe('createFontReloadScheduler', () => {
 
   test('flush runs the pending reload synchronously and cancels the timer', async () => {
     let reloads = 0
-    const scheduler = createFontReloadScheduler(() => reloads++, 5)
+    const scheduler = createFontReloadScheduler(() => reloads++, { delayMs: 5 })
     scheduler.schedule()
     scheduler.flush()
     expect(reloads).toBe(1)
@@ -34,7 +34,7 @@ describe('createFontReloadScheduler', () => {
 
   test('schedules again after a flush', async () => {
     let reloads = 0
-    const scheduler = createFontReloadScheduler(() => reloads++, 5)
+    const scheduler = createFontReloadScheduler(() => reloads++, { delayMs: 5 })
     scheduler.schedule()
     scheduler.flush()
     scheduler.schedule()
@@ -44,7 +44,7 @@ describe('createFontReloadScheduler', () => {
 
   test('cancel suppresses a pending reload', async () => {
     let reloads = 0
-    const scheduler = createFontReloadScheduler(() => reloads++, 10)
+    const scheduler = createFontReloadScheduler(() => reloads++, { delayMs: 10 })
     scheduler.schedule()
     scheduler.cancel()
     await wait(30)

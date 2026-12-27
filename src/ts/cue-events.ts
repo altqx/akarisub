@@ -1,11 +1,8 @@
+import { isSubtitleBytes } from './streaming'
 import type { CueEvent, EncryptedSubtitleContent, PerformanceWarning, PreloadTrackSource } from './types'
 
 /** One 60 Hz refresh. Frames slower than this are reported as `slow-frame`. */
 export const SLOW_FRAME_MS = 16
-
-export const isCueActiveAt = (startMs: number, durationMs: number, nowMs: number): boolean => {
-  return startMs <= nowMs && nowMs < startMs + durationMs
-}
 
 export interface CueTimeWindow {
   fromMs: number
@@ -119,17 +116,7 @@ export class CueIntervalIndex {
     }
 
     this.ensureCapacity(clampedCount, oldCount)
-    let maxEnd = oldCount > 0 ? this.prefixMaxEnd[oldCount - 1] : Number.NEGATIVE_INFINITY
-    for (let i = oldCount; i < clampedCount; i++) {
-      const s = cueTimes[i * 2]
-      const d = cueTimes[i * 2 + 1]
-      const e = d > 0 ? s + d : s
-      this.starts[i] = s
-      this.ends[i] = e
-      this.origIndices[i] = i
-      if (e > maxEnd) maxEnd = e
-      this.prefixMaxEnd[i] = maxEnd
-    }
+    this.fillSequential(oldCount, clampedCount)
   }
 
   /** Mark the index dirty after an in-place mutation of the backing `cueTimes` buffer. */
@@ -248,13 +235,30 @@ export class CueIntervalIndex {
     this.prefixMaxEnd = nextPrefixMaxEnd
   }
 
+  private fillSequential(from: number, to: number): void {
+    const source = this.source
+    const starts = this.starts
+    const ends = this.ends
+    const origIndices = this.origIndices
+    const prefixMaxEnd = this.prefixMaxEnd
+    let maxEnd = from > 0 ? prefixMaxEnd[from - 1] : Number.NEGATIVE_INFINITY
+    for (let i = from; i < to; i++) {
+      const s = source[i * 2]
+      const d = source[i * 2 + 1]
+      const e = d > 0 ? s + d : s
+      starts[i] = s
+      ends[i] = e
+      origIndices[i] = i
+      if (e > maxEnd) maxEnd = e
+      prefixMaxEnd[i] = maxEnd
+    }
+  }
+
   private ensureBuilt(): void {
     if (!this.dirty) return
     this.dirty = false
 
     const count = this.count
-    if (count === 0) return
-
     const source = this.source
     if (this.starts.length < count || (this.starts.length > count * 4 && this.starts.length > 1024)) {
       this.starts = new Int32Array(count)
@@ -262,11 +266,6 @@ export class CueIntervalIndex {
       this.origIndices = new Int32Array(count)
       this.prefixMaxEnd = new Float64Array(count)
     }
-
-    const starts = this.starts
-    const ends = this.ends
-    const origIndices = this.origIndices
-    const prefixMaxEnd = this.prefixMaxEnd
 
     let isSorted = true
     let prevStart = source[0]
@@ -280,19 +279,14 @@ export class CueIntervalIndex {
     }
 
     if (isSorted) {
-      let maxEnd = Number.NEGATIVE_INFINITY
-      for (let i = 0; i < count; i++) {
-        const s = source[i * 2]
-        const d = source[i * 2 + 1]
-        const e = d > 0 ? s + d : s
-        starts[i] = s
-        ends[i] = e
-        origIndices[i] = i
-        if (e > maxEnd) maxEnd = e
-        prefixMaxEnd[i] = maxEnd
-      }
+      this.fillSequential(0, count)
       return
     }
+
+    const starts = this.starts
+    const ends = this.ends
+    const origIndices = this.origIndices
+    const prefixMaxEnd = this.prefixMaxEnd
 
     if (count <= 64) {
       for (let i = 0; i < count; i++) {
@@ -304,72 +298,60 @@ export class CueIntervalIndex {
         }
         origIndices[j + 1] = i
       }
-      let maxEnd = Number.NEGATIVE_INFINITY
+    } else {
+      // Stable O(N) 8-bit LSD radix sort over signed 32-bit start timestamps.
+      let srcKeys = new Uint32Array(count)
+      let srcOrder = new Int32Array(count)
+      let dstKeys = new Uint32Array(count)
+      let dstOrder = new Int32Array(count)
       for (let i = 0; i < count; i++) {
-        const idx = origIndices[i]
-        const s = source[idx * 2]
-        const d = source[idx * 2 + 1]
-        const e = d > 0 ? s + d : s
-        starts[i] = s
-        ends[i] = e
-        if (e > maxEnd) maxEnd = e
-        prefixMaxEnd[i] = maxEnd
+        srcKeys[i] = (source[i * 2] ^ 0x80000000) >>> 0
+        srcOrder[i] = i
       }
-      return
-    }
 
-    // Stable O(N) 8-bit LSD radix sort over signed 32-bit start timestamps.
-    let srcKeys = new Uint32Array(count)
-    let srcOrder = new Int32Array(count)
-    let dstKeys = new Uint32Array(count)
-    let dstOrder = new Int32Array(count)
-    for (let i = 0; i < count; i++) {
-      srcKeys[i] = (source[i * 2] ^ 0x80000000) >>> 0
-      srcOrder[i] = i
-    }
+      const counts = new Int32Array(256)
+      for (let shift = 0; shift < 32; shift += 8) {
+        counts.fill(0)
+        let allSame = true
+        const firstBucket = (srcKeys[0] >>> shift) & 0xff
+        for (let i = 0; i < count; i++) {
+          const b = (srcKeys[i] >>> shift) & 0xff
+          counts[b]++
+          if (b !== firstBucket) allSame = false
+        }
+        if (allSame) continue
 
-    const counts = new Int32Array(256)
-    for (let shift = 0; shift < 32; shift += 8) {
-      counts.fill(0)
-      let allSame = true
-      const firstBucket = (srcKeys[0] >>> shift) & 0xff
-      for (let i = 0; i < count; i++) {
-        const b = (srcKeys[i] >>> shift) & 0xff
-        counts[b]++
-        if (b !== firstBucket) allSame = false
+        let offset = 0
+        for (let b = 0; b < 256; b++) {
+          const c = counts[b]
+          counts[b] = offset
+          offset += c
+        }
+        for (let i = 0; i < count; i++) {
+          const k = srcKeys[i]
+          const b = (k >>> shift) & 0xff
+          const pos = counts[b]++
+          dstKeys[pos] = k
+          dstOrder[pos] = srcOrder[i]
+        }
+        const tmpKeys = srcKeys
+        srcKeys = dstKeys
+        dstKeys = tmpKeys
+        const tmpOrder = srcOrder
+        srcOrder = dstOrder
+        dstOrder = tmpOrder
       }
-      if (allSame) continue
-
-      let offset = 0
-      for (let b = 0; b < 256; b++) {
-        const c = counts[b]
-        counts[b] = offset
-        offset += c
-      }
-      for (let i = 0; i < count; i++) {
-        const k = srcKeys[i]
-        const b = (k >>> shift) & 0xff
-        const pos = counts[b]++
-        dstKeys[pos] = k
-        dstOrder[pos] = srcOrder[i]
-      }
-      const tmpKeys = srcKeys
-      srcKeys = dstKeys
-      dstKeys = tmpKeys
-      const tmpOrder = srcOrder
-      srcOrder = dstOrder
-      dstOrder = tmpOrder
+      origIndices.set(srcOrder)
     }
 
     let maxEnd = Number.NEGATIVE_INFINITY
     for (let i = 0; i < count; i++) {
-      const idx = srcOrder[i]
+      const idx = origIndices[i]
       const s = source[idx * 2]
       const d = source[idx * 2 + 1]
       const e = d > 0 ? s + d : s
       starts[i] = s
       ends[i] = e
-      origIndices[i] = idx
       if (e > maxEnd) maxEnd = e
       prefixMaxEnd[i] = maxEnd
     }
@@ -437,30 +419,40 @@ export const classifyPerformanceWarnings = (sample: {
 }
 
 const isEncryptedSubtitleContent = (value: unknown): value is EncryptedSubtitleContent => {
-  return value != null && typeof value === 'object' && 'contentKey' in value
-}
-
-const hasKind = (value: object): value is { kind: unknown } => {
-  return 'kind' in value
+  if (value == null || typeof value !== 'object') return false
+  if (!('contentKey' in value) || value.contentKey == null || typeof value.contentKey !== 'object') return false
+  if (
+    !('resourceDigest' in value) ||
+    !ArrayBuffer.isView(value.resourceDigest) ||
+    value.resourceDigest instanceof DataView
+  ) {
+    return false
+  }
+  const encrypted = 'encrypted' in value ? value.encrypted : undefined
+  const encryptedChunks = 'encryptedChunks' in value ? value.encryptedChunks : undefined
+  const hasEncrypted = encrypted instanceof ArrayBuffer
+  const hasChunks = Array.isArray(encryptedChunks) && encryptedChunks.every((chunk) => chunk instanceof ArrayBuffer)
+  if (hasEncrypted === hasChunks) return false
+  if (encrypted !== undefined && !hasEncrypted) return false
+  if (encryptedChunks !== undefined && !hasChunks) return false
+  if ('chunkCount' in value && value.chunkCount !== undefined && typeof value.chunkCount !== 'number') return false
+  return true
 }
 
 export const parsePreloadTrackSource = (input: unknown): PreloadTrackSource => {
-  if (typeof input === 'string' || input instanceof Uint8Array || input instanceof ArrayBuffer) {
+  if (isSubtitleBytes(input)) {
     return { kind: 'content', content: input }
   }
 
-  if (input == null || typeof input !== 'object' || !hasKind(input)) {
+  if (input == null || typeof input !== 'object' || !('kind' in input)) {
     throw new Error('Invalid preload track source')
   }
 
   if (input.kind === 'url' && 'url' in input && typeof input.url === 'string' && input.url.length > 0) {
     return { kind: 'url', url: input.url }
   }
-  if (input.kind === 'content' && 'content' in input) {
-    const content = input.content
-    if (typeof content === 'string' || content instanceof Uint8Array || content instanceof ArrayBuffer) {
-      return { kind: 'content', content }
-    }
+  if (input.kind === 'content' && 'content' in input && isSubtitleBytes(input.content)) {
+    return { kind: 'content', content: input.content }
   }
   if (input.kind === 'encrypted' && 'content' in input && isEncryptedSubtitleContent(input.content)) {
     return { kind: 'encrypted', content: input.content }

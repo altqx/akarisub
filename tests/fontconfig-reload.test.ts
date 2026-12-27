@@ -1,12 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import {
-  admitAndPersistFontBytes,
-  runPrewarmRender,
-  type FontAdmissionRuntime,
-  type PrewarmRenderApi
-} from '../src/ts/font-admission'
+import { admitAndPersistFontBytes, type FontAdmissionRuntime } from '../src/ts/font-admission'
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
 const wasmGluePath = `${repoRoot}/pkg/akarisub.js`
@@ -29,37 +24,22 @@ const FONTS_CONF = `<?xml version="1.0"?>
 </fontconfig>
 `
 
-describe('font admission & prewarm JS helpers (backwards-compatibility & budgets)', () => {
+describe('font admission JS helper (budgets & cleanup)', () => {
   const makeMockRuntime = (overrides: {
-    hasAddFontFile?: boolean
-    addFontResult?: number
     addFontFileResult?: (size: number, maxRetainedBytes: number) => number
     mallocFails?: boolean
     cStringFails?: boolean
   }) => {
     const freed: number[] = []
-    const createdPaths: Array<{ parent: string; path: string }> = []
-    const createdFiles: Array<{ parent: string; name: string; bytes: number }> = []
-    const addFontCalls: number[] = []
     const addFontFileCalls: Array<{ size: number; maxRetainedBytes: number }> = []
     let nextPtr = 1024
 
     const runtime: FontAdmissionRuntime = {
       api: {
-        addFont: (_handle, _namePtr, _dataPtr, dataSize) => {
-          addFontCalls.push(dataSize)
-          return overrides.addFontResult ?? 1
-        },
-        ...(overrides.hasAddFontFile !== false
-          ? {
-              addFontFile: (_handle, _namePtr, _dirPtr, _dataPtr, dataSize, maxRetainedBytes) => {
-                addFontFileCalls.push({ size: dataSize, maxRetainedBytes })
-                return overrides.addFontFileResult
-                  ? overrides.addFontFileResult(dataSize, maxRetainedBytes)
-                  : dataSize
-              }
-            }
-          : {})
+        addFontFile: (_handle, _namePtr, _dirPtr, _dataPtr, dataSize, maxRetainedBytes) => {
+          addFontFileCalls.push({ size: dataSize, maxRetainedBytes })
+          return overrides.addFontFileResult ? overrides.addFontFileResult(dataSize, maxRetainedBytes) : dataSize
+        }
       },
       handle: 1,
       malloc: () => (overrides.mallocFails ? 0 : nextPtr++),
@@ -67,21 +47,14 @@ describe('font admission & prewarm JS helpers (backwards-compatibility & budgets
         freed.push(ptr)
       },
       writeBytes: () => {},
-      withCString: (_input, cb) => cb(overrides.cStringFails ? 0 : nextPtr++),
-      createPath: (parent, path) => {
-        createdPaths.push({ parent, path })
-      },
-      createDataFile: (parent, name, data) => {
-        createdFiles.push({ parent, name, bytes: data.byteLength })
-      }
+      withCString: (_input, cb) => cb(overrides.cStringFails ? 0 : nextPtr++)
     }
 
-    return { runtime, freed, createdPaths, createdFiles, addFontCalls, addFontFileCalls }
+    return { runtime, freed, addFontFileCalls }
   }
 
   test('uses addFontFile and accounts exact retained SFNT bytes against remaining budget', () => {
     const mock = makeMockRuntime({
-      hasAddFontFile: true,
       addFontFileResult: (size, maxRetained) => {
         const expanded = size * 3
         return expanded <= maxRetained ? expanded : size
@@ -102,7 +75,7 @@ describe('font admission & prewarm JS helpers (backwards-compatibility & budgets
       32 * 1024 * 1024,
       maxRuntimeBudget - runtimeFontBytes
     )
-    expect(r1).toEqual({ accepted: true, retainedBytes: 600, persisted: true })
+    expect(r1).toEqual({ accepted: true, retainedBytes: 600 })
     runtimeFontBytes += r1.retainedBytes
     expect(runtimeFontBytes).toBe(600)
 
@@ -116,7 +89,7 @@ describe('font admission & prewarm JS helpers (backwards-compatibility & budgets
       32 * 1024 * 1024,
       maxRuntimeBudget - runtimeFontBytes
     )
-    expect(r2).toEqual({ accepted: true, retainedBytes: 200, persisted: true })
+    expect(r2).toEqual({ accepted: true, retainedBytes: 200 })
     runtimeFontBytes += r2.retainedBytes
     expect(runtimeFontBytes).toBe(800)
 
@@ -130,52 +103,13 @@ describe('font admission & prewarm JS helpers (backwards-compatibility & budgets
       32 * 1024 * 1024,
       maxRuntimeBudget - runtimeFontBytes
     )
-    expect(r3).toEqual({ accepted: false, retainedBytes: 0, persisted: false })
+    expect(r3).toEqual({ accepted: false, retainedBytes: 0 })
     expect(mock.addFontFileCalls).toHaveLength(2)
-    expect(mock.createdPaths).toHaveLength(0)
-    expect(mock.createdFiles).toHaveLength(0)
     expect(runtimeFontBytes).toBeLessThanOrEqual(maxRuntimeBudget)
   })
 
-  test('falls back to addFont + FS_createPath/FS_createDataFile when addFontFile is absent (older WASM)', () => {
-    const mock = makeMockRuntime({ hasAddFontFile: false, addFontResult: 1 })
-    const bytes = new Uint8Array(128)
-
-    const result = admitAndPersistFontBytes(
-      mock.runtime,
-      bytes,
-      '/fonts/fallback',
-      'f-0',
-      'fallback-0',
-      32 * 1024 * 1024,
-      1024
-    )
-
-    expect(result).toEqual({ accepted: true, retainedBytes: 128, persisted: true })
-    expect(mock.addFontCalls).toEqual([128])
-    expect(mock.createdPaths).toEqual([{ parent: '/fonts/fallback', path: 'f-0' }])
-    expect(mock.createdFiles).toEqual([{ parent: '/fonts/fallback/f-0', name: 'font', bytes: 128 }])
-  })
-
-  test('older WASM fallback does not create MEMFS subdir/file when addFont rejects bytes', () => {
-    const mock = makeMockRuntime({ hasAddFontFile: false, addFontResult: 0 })
-    const result = admitAndPersistFontBytes(
-      mock.runtime,
-      new Uint8Array(64),
-      '/fonts/fallback',
-      'f-0',
-      'fallback-0',
-      32 * 1024 * 1024,
-      1024
-    )
-
-    expect(result).toEqual({ accepted: false, retainedBytes: 0, persisted: false })
-    expect(mock.createdPaths).toHaveLength(0)
-    expect(mock.createdFiles).toHaveLength(0)
-  })
-
   test('frees allocated WASM buffer if C-string allocation fails before native handoff', () => {
-    const mock = makeMockRuntime({ hasAddFontFile: true, cStringFails: true })
+    const mock = makeMockRuntime({ cStringFails: true })
     const result = admitAndPersistFontBytes(
       mock.runtime,
       new Uint8Array(64),
@@ -186,46 +120,9 @@ describe('font admission & prewarm JS helpers (backwards-compatibility & budgets
       1024
     )
 
-    expect(result).toEqual({ accepted: false, retainedBytes: 0, persisted: false })
+    expect(result).toEqual({ accepted: false, retainedBytes: 0 })
     expect(mock.addFontFileCalls).toHaveLength(0)
     expect(mock.freed).toHaveLength(1)
-  })
-
-  test('runPrewarmRender uses renderRawCollect when available and falls back cleanly on older WASM', () => {
-    const calls: string[] = []
-    const modernApi: PrewarmRenderApi = {
-      renderRawCollect: (_h, _t, _f, _ptr, maxItems) => {
-        calls.push(`raw:${maxItems}`)
-        return 0
-      },
-      renderBlendCollect: () => {
-        calls.push('blend')
-        return 0
-      },
-      renderImageCollect: () => {
-        calls.push('image')
-        return 0
-      }
-    }
-
-    runPrewarmRender(modernApi, 1, 0.5, 'wasm', 100, 1283, 3)
-    runPrewarmRender(modernApi, 1, 0.5, 'js', 100, 1283, 3)
-
-    const legacyApi: PrewarmRenderApi = {
-      renderBlendCollect: (_h, _t, _f, _ptr, cap) => {
-        calls.push(`blend:${cap}`)
-        return 0
-      },
-      renderImageCollect: (_h, _t, _f, _ptr, cap) => {
-        calls.push(`image:${cap}`)
-        return 0
-      }
-    }
-
-    runPrewarmRender(legacyApi, 1, 0.5, 'wasm', 100, 1283, 3)
-    runPrewarmRender(legacyApi, 1, 0.5, 'js', 100, 1283, 3)
-
-    expect(calls).toEqual(['raw:3', 'raw:3', 'blend:1283', 'image:1283'])
   })
 })
 
@@ -276,16 +173,13 @@ describe.skipIf(!hasBuiltWasm)('real WASM font admission, budget safety & Fontco
 
     const runtime: FontAdmissionRuntime = {
       api: {
-        addFont: Module._akarisub_add_font,
         addFontFile: Module._akarisub_add_font_file
       },
       handle,
       malloc: Module._malloc,
       free: Module._free,
       writeBytes: (bytes, ptr) => heapU8().set(bytes, ptr),
-      withCString: withCStr,
-      createPath: Module.FS_createPath,
-      createDataFile: Module.FS_createDataFile
+      withCString: withCStr
     }
 
     const dirExists = (dirPath: string): boolean => {
@@ -320,7 +214,7 @@ describe.skipIf(!hasBuiltWasm)('real WASM font admission, budget safety & Fontco
       for (const [label, bytes] of invalidFonts) {
         const sub = `f-bad-${label}`
         const res = admitAndPersistFontBytes(h.runtime, bytes, '/fonts/fallback', sub, label, 32 * 1024 * 1024, 0)
-        expect(res).toEqual({ accepted: false, retainedBytes: 0, persisted: false })
+        expect(res).toEqual({ accepted: false, retainedBytes: 0 })
         expect(h.dirExists(`/fonts/fallback/${sub}`)).toBe(false)
       }
 
@@ -376,7 +270,6 @@ describe.skipIf(!hasBuiltWasm)('real WASM font admission, budget safety & Fontco
         8 * 1024 * 1024
       )
       expect(expanded.accepted).toBe(true)
-      expect(expanded.persisted).toBe(true)
       expect(expanded.retainedBytes).toBeGreaterThan(defaultWoff2.byteLength)
       expect(expanded.retainedBytes).toBeLessThanOrEqual(8 * 1024 * 1024)
       expect(h.dirExists('/fonts/fallback/f-expanded')).toBe(true)
@@ -396,8 +289,7 @@ describe.skipIf(!hasBuiltWasm)('real WASM font admission, budget safety & Fontco
       )
       expect(compressedFallback).toEqual({
         accepted: true,
-        retainedBytes: defaultWoff2.byteLength,
-        persisted: true
+        retainedBytes: defaultWoff2.byteLength
       })
 
       // Budget smaller than compressed WOFF2: rejected with zero orphan dir.
@@ -410,7 +302,7 @@ describe.skipIf(!hasBuiltWasm)('real WASM font admission, budget safety & Fontco
         32 * 1024 * 1024,
         defaultWoff2.byteLength - 1
       )
-      expect(tooTight).toEqual({ accepted: false, retainedBytes: 0, persisted: false })
+      expect(tooTight).toEqual({ accepted: false, retainedBytes: 0 })
       expect(h.dirExists('/fonts/fallback/f-over')).toBe(false)
 
       // Aggregate budget loop: repeated WOFF2 admissions can never exceed maxBudget.

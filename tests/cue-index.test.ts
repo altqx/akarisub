@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { CueIntervalIndex, isCueActiveAt, type CueTimeWindow } from '../src/ts/cue-events'
+import { CueIntervalIndex, type CueTimeWindow } from '../src/ts/cue-events'
 
 interface RawCue {
   start: number
@@ -18,7 +18,7 @@ const packCues = (cues: readonly RawCue[]): Int32Array => {
 const naiveActive = (cues: readonly RawCue[], nowMs: number): number[] => {
   const out: number[] = []
   for (let i = 0; i < cues.length; i++) {
-    if (isCueActiveAt(cues[i].start, cues[i].duration, nowMs)) out.push(i)
+    if (cues[i].start <= nowMs && nowMs < cues[i].start + cues[i].duration) out.push(i)
   }
   return out
 }

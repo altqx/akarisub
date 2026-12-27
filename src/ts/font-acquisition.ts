@@ -5,8 +5,7 @@ export const DEFAULT_MAX_RUNTIME_FONT_BYTES = 256 * 1024 * 1024
 
 export interface FontAcquisitionDeps {
   fetchFont: (url: string, signal: AbortSignal) => Promise<Uint8Array>
-  admitFont: (bytes: Uint8Array, isFallback: boolean) => boolean
-  admitFontBytes?: (bytes: Uint8Array, isFallback: boolean, remainingBudget: number) => number
+  admitFontBytes: (bytes: Uint8Array, isFallback: boolean, remainingBudget: number) => number
   onBatchIdle?: () => void
   maxConcurrent?: number
   maxRuntimeBytes?: number
@@ -14,13 +13,11 @@ export interface FontAcquisitionDeps {
 }
 
 interface InFlightEntry {
-  url: string
   isFallback: boolean
   waiters: Array<(success: boolean) => void>
 }
 
 export interface FontAcquisitionController {
-  readonly generation: number
   readonly activeFetches: number
   readonly queuedFetches: number
   readonly runtimeBytes: number
@@ -48,7 +45,6 @@ export const createFontAcquisition = (deps: FontAcquisitionDeps): FontAcquisitio
   const loadedFontUrls = new Map<string, boolean>()
   const inFlightFontUrls = new Map<string, InFlightEntry>()
   const queuedFetches: Array<() => void> = []
-  const activeReleases = new Set<() => void>()
 
   let currentGeneration = 0
   let activeCount = 0
@@ -74,8 +70,6 @@ export const createFontAcquisition = (deps: FontAcquisitionDeps): FontAcquisitio
 
     // Release all active concurrency slots immediately so the next track isn't
     // throttled behind slow or unresponsive fetches from the superseded track.
-    for (const release of activeReleases) release()
-    activeReleases.clear()
     activeCount = 0
 
     const staleEntries = [...inFlightFontUrls.values()]
@@ -101,7 +95,6 @@ export const createFontAcquisition = (deps: FontAcquisitionDeps): FontAcquisitio
     }
 
     const entry: InFlightEntry = {
-      url,
       isFallback,
       waiters: settled ? [settled] : []
     }
@@ -114,11 +107,7 @@ export const createFontAcquisition = (deps: FontAcquisitionDeps): FontAcquisitio
       if (generation !== currentGeneration) return
 
       activeCount++
-      let released = false
       const releaseSlot = (): void => {
-        if (released) return
-        released = true
-        activeReleases.delete(releaseSlot)
         if (generation === currentGeneration) {
           activeCount = Math.max(0, activeCount - 1)
           const next = queuedFetches.shift()
@@ -126,7 +115,6 @@ export const createFontAcquisition = (deps: FontAcquisitionDeps): FontAcquisitio
           else if (activeCount === 0) deps.onBatchIdle?.()
         }
       }
-      activeReleases.add(releaseSlot)
 
       void deps
         .fetchFont(url, signal)
@@ -147,13 +135,8 @@ export const createFontAcquisition = (deps: FontAcquisitionDeps): FontAcquisitio
           let success = false
           let charged = 0
           try {
-            if (deps.admitFontBytes) {
-              charged = deps.admitFontBytes(fontData, entry.isFallback, remainingBudget)
-              success = charged > 0
-            } else {
-              charged = fontData.byteLength
-              success = deps.admitFont(fontData, entry.isFallback)
-            }
+            charged = deps.admitFontBytes(fontData, entry.isFallback, remainingBudget)
+            success = charged > 0
           } catch (error) {
             onError(error, url)
             settleWaiters(entry.waiters, false)
@@ -186,9 +169,6 @@ export const createFontAcquisition = (deps: FontAcquisitionDeps): FontAcquisitio
   }
 
   return {
-    get generation() {
-      return currentGeneration
-    },
     get activeFetches() {
       return activeCount
     },

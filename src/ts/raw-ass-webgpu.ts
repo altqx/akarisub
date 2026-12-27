@@ -1,6 +1,6 @@
 /// <reference types="@webgpu/types" />
 
-import { MAX_GPU_TEXTURE_ARRAY_BYTES, textureArrayLayerCap } from './gpu-budget'
+import { isSoftwareWebGPUAdapter, textureArrayLayerCap, writeColorMatrix3Wgsl } from './gpu-budget'
 import {
   IDENTITY_COLOR_MATRIX,
   webgpuCanvasConfiguration,
@@ -8,6 +8,7 @@ import {
   type ColorMatrix3
 } from './color-space'
 import {
+  AtlasTexturePool,
   GPUUploadSource,
   RAW_ASS_ATLAS_INSTANCE_BYTES,
   RAW_ASS_ATLAS_INSTANCE_INTS,
@@ -15,7 +16,6 @@ import {
   atlasInstancePixels,
   atlasLayerLimit,
   atlasPackLimits,
-  growAtlasTexture,
   growInstanceCapacity,
   rawAssByteUnitTable,
   writeLayerInstance,
@@ -120,21 +120,6 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4f {
 export const isWorkerWebGPUSupported = (): boolean =>
   typeof navigator !== 'undefined' && !!(navigator as Navigator & { gpu?: GPU }).gpu
 
-const SOFTWARE_WEBGPU_ADAPTER_RE = /swiftshader|llvmpipe|lavapipe|basic render/i
-
-const isSoftwareWebGPUAdapter = (adapter: GPUAdapter): boolean => {
-  const adapterWithFallback = adapter as GPUAdapter & {
-    isFallbackAdapter?: boolean
-    info?: GPUAdapterInfo & { isFallbackAdapter?: boolean }
-  }
-  const info = adapterWithFallback.info
-  if (adapterWithFallback.isFallbackAdapter === true || info?.isFallbackAdapter === true) {
-    return true
-  }
-  const summary = `${info?.architecture ?? ''} ${info?.description ?? ''} ${info?.device ?? ''}`
-  return SOFTWARE_WEBGPU_ADAPTER_RE.test(summary)
-}
-
 /** Adapter and device, or null when the browser has no usable hardware adapter. */
 const acquireDevice = async (): Promise<{ adapter: GPUAdapter; device: GPUDevice } | null> => {
   const gpu = (navigator as Navigator & { gpu?: GPU }).gpu
@@ -223,19 +208,10 @@ export class RawASSImageWebGPURenderer {
   private _format: GPUTextureFormat = 'bgra8unorm'
   private _pipeline: GPURenderPipeline | null = null
   private _bindGroupLayout: GPUBindGroupLayout | null = null
-  private _bindGroup: GPUBindGroup | null = null
   private _uniformBuffer: GPUBuffer | null = null
   private _instanceBuffer: GPUBuffer | null = null
   private _instanceCapacity = 0
-  private _texture: GPUTexture | null = null
-  private _texWidth = 0
-  private _texHeight = 0
-  private _texLayers = 0
-  private _altTexture: GPUTexture | null = null
-  private _altBindGroup: GPUBindGroup | null = null
-  private _altTexWidth = 0
-  private _altTexHeight = 0
-  private _altTexLayers = 0
+  private readonly _atlasPool = new AtlasTexturePool<{ texture: GPUTexture; bindGroup: GPUBindGroup }>()
   private _maxTextureSize = 0
   private _maxArrayLayers = 0
   private _resolution = new Float32Array(2)
@@ -345,20 +321,11 @@ export class RawASSImageWebGPURenderer {
   private async _setupDevice(device: GPUDevice): Promise<void> {
     this._device = device
     this._pipeline = null
-    this._bindGroup = null
-    this._texture = null
-    this._texWidth = 0
-    this._texHeight = 0
-    this._texLayers = 0
-    this._altTexture = null
-    this._altBindGroup = null
-    this._altTexWidth = 0
-    this._altTexHeight = 0
-    this._altTexLayers = 0
+    this._atlasPool.reset()
     this._instanceBuffer = null
     this._instanceCapacity = 0
     this._resolutionWritten = false
-    this._markAtlasDirty()
+    this.invalidateAtlas()
     this._deviceCreatedAt = performance.now()
     this._maxTextureSize = device.limits.maxTextureDimension2D
     this._maxArrayLayers = device.limits.maxTextureArrayLayers
@@ -451,22 +418,13 @@ export class RawASSImageWebGPURenderer {
     this._device = null
     this._pipeline = null
     this._bindGroupLayout = null
-    this._bindGroup = null
-    this._texture = null
-    this._texWidth = 0
-    this._texHeight = 0
-    this._texLayers = 0
-    this._altTexture = null
-    this._altBindGroup = null
-    this._altTexWidth = 0
-    this._altTexHeight = 0
-    this._altTexLayers = 0
+    this._atlasPool.reset()
     this._instanceBuffer = null
     this._instanceCapacity = 0
     this._uniformBuffer = null
     this._resolutionWritten = false
     this.atlasStats.contextLosses++
-    this._markAtlasDirty()
+    this.invalidateAtlas()
     this.onContextLost?.()
     this._earlyLosses = performance.now() - this._deviceCreatedAt < EARLY_LOSS_MS ? this._earlyLosses + 1 : 0
     if (this._earlyLosses >= MAX_EARLY_LOSSES) {
@@ -526,11 +484,6 @@ export class RawASSImageWebGPURenderer {
     this.onFailed?.()
   }
 
-  private _markAtlasDirty(): void {
-    this._pixelsDirty = true
-    this._instancesDirty = true
-  }
-
   get contextLost(): boolean {
     return this._lost || !this._device
   }
@@ -549,7 +502,8 @@ export class RawASSImageWebGPURenderer {
   }
 
   invalidateAtlas(): void {
-    this._markAtlasDirty()
+    this._pixelsDirty = true
+    this._instancesDirty = true
   }
 
   updateSize(width: number, height: number): void {
@@ -576,112 +530,40 @@ export class RawASSImageWebGPURenderer {
 
   private _writeColorMatrix(): void {
     if (!this._device || !this._uniformBuffer) return
-    const m = this._colorMatrix
-    const u = this._colorMatrixData
-    // WGSL mat3x3<f32> is column-major with 16-byte column stride.
-    u[0] = m[0]
-    u[1] = m[3]
-    u[2] = m[6]
-    u[3] = 0
-    u[4] = m[1]
-    u[5] = m[4]
-    u[6] = m[7]
-    u[7] = 0
-    u[8] = m[2]
-    u[9] = m[5]
-    u[10] = m[8]
-    u[11] = 0
-    this._device.queue.writeBuffer(this._uniformBuffer, COLOR_MATRIX_OFFSET, u)
+    writeColorMatrix3Wgsl(this._colorMatrixData, 0, this._colorMatrix)
+    this._device.queue.writeBuffer(this._uniformBuffer, COLOR_MATRIX_OFFSET, this._colorMatrixData)
   }
 
   /** Grow-only R8 array texture holding at least width x height x layers. */
   private _ensureTexture(width: number, height: number, layers: number): void {
     const device = this._device!
-    if (this._texture && width <= this._texWidth && height <= this._texHeight && layers <= this._texLayers) {
-      return
-    }
-    if (
-      this._altTexture &&
-      width <= this._altTexWidth &&
-      height <= this._altTexHeight &&
-      layers <= this._altTexLayers
-    ) {
-      const prevTex = this._texture
-      const prevBg = this._bindGroup
-      const prevW = this._texWidth
-      const prevH = this._texHeight
-      const prevL = this._texLayers
-      this._texture = this._altTexture
-      this._bindGroup = this._altBindGroup
-      this._texWidth = this._altTexWidth
-      this._texHeight = this._altTexHeight
-      this._texLayers = this._altTexLayers
-      this._altTexture = prevTex
-      this._altBindGroup = prevBg
-      this._altTexWidth = prevW
-      this._altTexHeight = prevH
-      this._altTexLayers = prevL
-      this._pixelsDirty = true
-      return
-    }
-    const current = this._texture ? { width: this._texWidth, height: this._texHeight, layers: this._texLayers } : null
-    const next = growAtlasTexture(
-      current,
-      { width, height, layers },
+    const result = this._atlasPool.ensure(
+      width,
+      height,
+      layers,
       atlasLayerLimit(this._maxArrayLayers),
-      this._maxTextureSize
+      this._maxTextureSize,
+      (next) => {
+        // dimension '2d' with depthOrArrayLayers > 1 is an array texture; the
+        // binding views it as 2d-array even with a single layer.
+        const texture = device.createTexture({
+          size: { width: next.width, height: next.height, depthOrArrayLayers: next.layers },
+          format: 'r8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+        })
+        const bindGroup = device.createBindGroup({
+          layout: this._bindGroupLayout!,
+          entries: [
+            { binding: 0, resource: { buffer: this._uniformBuffer! } },
+            { binding: 1, resource: texture.createView({ dimension: '2d-array' }) }
+          ]
+        })
+        return { texture, bindGroup }
+      },
+      ({ texture }) => texture.destroy()
     )
-    if (!next) return
-
-    const nextBytes = next.width * next.height * next.layers
-    const currentBytes = current ? current.width * current.height * current.layers : 0
-    const shrunk =
-      current !== null &&
-      (next.width < current.width || next.height < current.height || next.layers < current.layers)
-    if (shrunk && this._texture && currentBytes + nextBytes <= MAX_GPU_TEXTURE_ARRAY_BYTES) {
-      // Retain the previous incompatible extent as an alternate slot so
-      // alternating large-page and multi-page frames swap in O(1) without
-      // per-frame GPU texture reallocation, while staying within budget.
-      this._altTexture?.destroy()
-      this._altTexture = this._texture
-      this._altBindGroup = this._bindGroup
-      this._altTexWidth = this._texWidth
-      this._altTexHeight = this._texHeight
-      this._altTexLayers = this._texLayers
-    } else {
-      this._texture?.destroy()
-      if (this._altTexture) {
-        const altBytes = this._altTexWidth * this._altTexHeight * this._altTexLayers
-        if (altBytes + nextBytes > MAX_GPU_TEXTURE_ARRAY_BYTES) {
-          this._altTexture.destroy()
-          this._altTexture = null
-          this._altBindGroup = null
-          this._altTexWidth = 0
-          this._altTexHeight = 0
-          this._altTexLayers = 0
-        }
-      }
-    }
-
-    // dimension '2d' with depthOrArrayLayers > 1 is an array texture; the
-    // binding views it as 2d-array even with a single layer.
-    this._texture = device.createTexture({
-      size: { width: next.width, height: next.height, depthOrArrayLayers: next.layers },
-      format: 'r8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
-    })
-    this._texWidth = next.width
-    this._texHeight = next.height
-    this._texLayers = next.layers
-    this._bindGroup = device.createBindGroup({
-      layout: this._bindGroupLayout!,
-      entries: [
-        { binding: 0, resource: { buffer: this._uniformBuffer! } },
-        { binding: 1, resource: this._texture.createView({ dimension: '2d-array' }) }
-      ]
-    })
-    this._pixelsDirty = true
-    this.atlasStats.textureAllocations++
+    if (result !== 'reused') this._pixelsDirty = true
+    if (result === 'allocated') this.atlasStats.textureAllocations++
   }
 
   private _ensureInstanceBuffer(bytes: number): void {
@@ -720,7 +602,7 @@ export class RawASSImageWebGPURenderer {
     })
     if (count > 0) {
       pass.setPipeline(this._pipeline!)
-      pass.setBindGroup(0, this._bindGroup!)
+      pass.setBindGroup(0, this._atlasPool.primary!.resource.bindGroup)
       pass.setVertexBuffer(0, this._instanceBuffer!)
       pass.draw(6, count)
     }
@@ -750,7 +632,7 @@ export class RawASSImageWebGPURenderer {
       this._ensureTexture(frame.pageWidth, frame.pageHeight, frame.pages)
       if (frame.pixelsChanged || this._pixelsDirty) {
         // Pages are one tightly packed width x height x n_pages R8 volume.
-        const texture = this._texture!
+        const texture = this._atlasPool.primary!.resource.texture
         this.uploads.upload(
           heap.buffer,
           frame.bufferPtr,
@@ -795,7 +677,7 @@ export class RawASSImageWebGPURenderer {
     const device = this._requireReady()
     this.updateSize(width, height)
     // The texture layers and instance buffer are reused below.
-    this._markAtlasDirty()
+    this.invalidateAtlas()
 
     let maxW = 0
     let maxH = 0
@@ -818,14 +700,15 @@ export class RawASSImageWebGPURenderer {
     const layerCap = textureArrayLayerCap(maxW, maxH, 1, atlasLayerLimit(this._maxArrayLayers))
     if (layerCap === 0) throw new Error('Raw ASS masks exceed the GPU texture budget')
     this._ensureTexture(maxW, maxH, Math.min(validImages, layerCap))
-    const batchCap = Math.min(this._texLayers, validImages)
+    const slot = this._atlasPool.primary!
+    const batchCap = Math.min(slot.layers, validImages)
     this._ensureInstanceBuffer(batchCap * RAW_ASS_ATLAS_INSTANCE_BYTES)
     if (this._layerInstances.length < batchCap * RAW_ASS_ATLAS_INSTANCE_INTS) {
       this._layerInstances = new Int32Array(batchCap * RAW_ASS_ATLAS_INSTANCE_INTS)
     }
     this._writeResolution(width, height)
 
-    const texture = this._texture!
+    const texture = slot.resource.texture
     const buffer = this._instanceBuffer!
     let imageIndex = 0
     let pixels = 0
@@ -861,7 +744,6 @@ export class RawASSImageWebGPURenderer {
       this._submitPass(first, count)
       first = false
     }
-    if (first) this._submitPass(true, 0)
     return pixels
   }
 
@@ -934,28 +816,17 @@ export class RawASSImageWebGPURenderer {
     } catch {
       /* A lost device can reject cleanup. */
     }
-    this._texture?.destroy()
-    this._altTexture?.destroy()
+    this._atlasPool.destroy(({ texture }) => texture.destroy())
     this._instanceBuffer?.destroy()
     this._uniformBuffer?.destroy()
     device?.destroy()
     this.uploads.destroy()
     this._adapter = null
-    this._texture = null
-    this._texWidth = 0
-    this._texHeight = 0
-    this._texLayers = 0
-    this._altTexture = null
-    this._altBindGroup = null
-    this._altTexWidth = 0
-    this._altTexHeight = 0
-    this._altTexLayers = 0
     this._instanceBuffer = null
     this._instanceCapacity = 0
     this._uniformBuffer = null
     this._pipeline = null
     this._bindGroupLayout = null
-    this._bindGroup = null
     this._resolutionWritten = false
     this._context = null
     this._canvas = null

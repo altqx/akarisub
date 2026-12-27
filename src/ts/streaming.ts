@@ -1,6 +1,6 @@
 import type { StreamingTrackFormat, StreamingTrackOptions } from './types'
 
-const isSubtitleBytes = (value: unknown): value is string | Uint8Array | ArrayBuffer => {
+export const isSubtitleBytes = (value: unknown): value is string | Uint8Array | ArrayBuffer => {
   return typeof value === 'string' || value instanceof Uint8Array || value instanceof ArrayBuffer
 }
 

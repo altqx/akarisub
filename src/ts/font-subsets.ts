@@ -2,14 +2,11 @@ import type { FontBytes, FontFamilySource, FontSubsetSource } from './types'
 import {
   CodepointIndex,
   collectUnicodeScriptsFromAss,
-  codepointsOverlapRanges,
   parseUnicodeRange,
   scriptAliasesOverlap,
   type UnicodeRange
 } from './unicode-scripts'
 import { findEventsHeaderIndex } from './utils'
-
-export type { FontFamilySource, FontSubsetSource }
 
 export type AvailableFontsMap = Record<string, FontFamilySource>
 
@@ -187,34 +184,6 @@ export type FontSubsetMatch = {
 
 const subsetHasConstraints = (subset: FontSubsetSource): boolean => {
   return subset.unicodeRange != null || (subset.scripts != null && subset.scripts.length > 0)
-}
-
-/**
- * A subset with no range/script constraints is the whole font and always
- * loads. Constrained slices load when they overlap `neededScripts` or
- * `text` (or a pre-built `CodepointIndex`).
- */
-export const subsetMatchesNeed = (
-  subset: FontSubsetSource,
-  neededScripts: ReadonlySet<string>,
-  text?: string | CodepointIndex
-): boolean => {
-  if (!subsetHasConstraints(subset)) return true
-
-  if (scriptAliasesOverlap(neededScripts, subset.scripts)) return true
-
-  if (subset.unicodeRange) {
-    const ranges = parseUnicodeRange(subset.unicodeRange)
-    if (text instanceof CodepointIndex) {
-      if (text.overlapsRanges(ranges)) return true
-    } else if (text) {
-      if (codepointsOverlapRanges(text, ranges, true)) return true
-    } else if (unicodeRangesCoverScripts(ranges, neededScripts)) {
-      return true
-    }
-  }
-
-  return false
 }
 
 const SCRIPT_PROBE_CODEPOINTS: Record<string, number> = {

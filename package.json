@@ -21,7 +21,6 @@
   "files": [
     "dist",
     "pkg",
-    "src/wrapper.ts",
     "assets",
     "THIRD_PARTY_NOTICES.md"
   ],
