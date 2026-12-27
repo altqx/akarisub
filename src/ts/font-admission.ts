@@ -68,12 +68,11 @@ export const admitAndPersistFontBytes = (
     return { accepted: false, retainedBytes: 0, persisted: false }
   }
 
-  runtime.writeBytes(uint8, ptr)
-
   let handedToNative = false
   let retainedBytes = 0
   let persisted = false
   try {
+    runtime.writeBytes(uint8, ptr)
     if (runtime.api.addFontFile) {
       const addFontFile = runtime.api.addFontFile
       retainedBytes = runtime.withCString(fontName, (namePtr) =>

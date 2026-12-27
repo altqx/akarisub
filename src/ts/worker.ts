@@ -305,7 +305,10 @@ const applyCanvasColorSpace = (space?: CanvasColorSpace, hdr?: boolean): void =>
     hdrCanvas = hdr
     changed = true
   }
-  if (changed) resetSoftwareCanvasContexts()
+  if (changed) {
+    resetSoftwareCanvasContexts()
+    markNextRenderForced()
+  }
 }
 
 const updateActiveColorMatrix = (): boolean => {
@@ -544,17 +547,26 @@ const ensureAtlasHeaderBuffer = (): number => {
 const readAtlasHeader = (): RawASSAtlasHeader =>
   decodeAtlasHeader(new Int32Array(self.wasmMemory.buffer, atlasHeaderPtr, RAW_ASS_ATLAS_HEADER_INTS))
 
-let rawAssHeapView: Uint8Array | null = null
+let cachedHeapU8: Uint8Array | null = null
+let cachedHeapU8C: Uint8ClampedArray | null = null
+const currentHeapBuffer = (): ArrayBufferLike => self.wasmMemory?.buffer ?? self.HEAPU8.buffer
 /**
- * A byte view of the whole WASM heap as it is now, for the raw GPU uploads.
- * self.HEAPU8 is only re-synced when memory grows on this thread; in the -mt
- * build a blend pthread can grow it too, and only wasmMemory.buffer is
- * current then.
+ * Byte views of the whole WASM heap as it is now.
+ * self.HEAPU8 / self.HEAPU8C are only re-synced when memory grows on this
+ * thread; in the -mt build a blend or libass pthread can grow it too, and
+ * only wasmMemory.buffer is current then.
  */
 const currentHeapU8 = (): Uint8Array => {
-  const buffer = self.wasmMemory.buffer
-  let view = rawAssHeapView
-  if (!view || view.buffer !== buffer) view = rawAssHeapView = new Uint8Array(buffer)
+  const buffer = currentHeapBuffer()
+  let view = cachedHeapU8
+  if (!view || view.buffer !== buffer) view = cachedHeapU8 = new Uint8Array(buffer)
+  return view
+}
+
+const currentHeapU8C = (): Uint8ClampedArray => {
+  const buffer = currentHeapBuffer()
+  let view = cachedHeapU8C
+  if (!view || view.buffer !== buffer) view = cachedHeapU8C = new Uint8ClampedArray(buffer)
   return view
 }
 
@@ -835,18 +847,19 @@ const allocString = (input: string): number => {
   if (len === 0) {
     const ptr = _Module._malloc(1)
     if (!ptr) return 0
-    self.HEAPU8[ptr] = 0
+    currentHeapU8()[ptr] = 0
     return ptr
   }
 
   // TextEncoder.encodeInto rejects SharedArrayBuffer-backed views (pthread builds).
-  const isSharedHeap = typeof SharedArrayBuffer !== 'undefined' && self.HEAPU8.buffer instanceof SharedArrayBuffer
+  const isSharedHeap = typeof SharedArrayBuffer !== 'undefined' && currentHeapBuffer() instanceof SharedArrayBuffer
   if (isSharedHeap || typeof TEXT_ENCODER.encodeInto !== 'function') {
     const bytes = encodeString(input)
     const ptr = _Module._malloc(bytes.length + 1)
     if (!ptr) return 0
-    self.HEAPU8.set(bytes, ptr)
-    self.HEAPU8[ptr + bytes.length] = 0
+    const heap = currentHeapU8()
+    heap.set(bytes, ptr)
+    heap[ptr + bytes.length] = 0
     return ptr
   }
 
@@ -857,9 +870,10 @@ const allocString = (input: string): number => {
   const ptr = _Module._malloc(initialCap + 1)
   if (!ptr) return 0
 
-  const first = TEXT_ENCODER.encodeInto(input, self.HEAPU8.subarray(ptr, ptr + initialCap))
+  let heap = currentHeapU8()
+  const first = TEXT_ENCODER.encodeInto(input, heap.subarray(ptr, ptr + initialCap))
   if (first.read === len) {
-    self.HEAPU8[ptr + first.written] = 0
+    heap[ptr + first.written] = 0
     return ptr
   }
 
@@ -871,22 +885,25 @@ const allocString = (input: string): number => {
     return 0
   }
 
-  self.HEAPU8.copyWithin(grownPtr, ptr, ptr + first.written)
+  heap = currentHeapU8()
+  heap.copyWithin(grownPtr, ptr, ptr + first.written)
   _Module._free(ptr)
   const rest = TEXT_ENCODER.encodeInto(
     input.slice(first.read),
-    self.HEAPU8.subarray(grownPtr + first.written, grownPtr + finalCap)
+    heap.subarray(grownPtr + first.written, grownPtr + finalCap)
   )
-  self.HEAPU8[grownPtr + first.written + rest.written] = 0
+  heap[grownPtr + first.written + rest.written] = 0
   return grownPtr
 }
 
 const readCString = (ptr: number): string => {
   if (!ptr) return ''
-  let end = ptr
-  const heap = self.HEAPU8
-  while (heap[end] !== 0) end++
-  const bytes = heap.subarray(ptr, end)
+  const heap = currentHeapU8()
+  const start = ptr >>> 0
+  if (start >= heap.length) return ''
+  let end = start
+  while (end < heap.length && heap[end] !== 0) end++
+  const bytes = heap.subarray(start, end)
   // TextDecoder rejects SharedArrayBuffer-backed views in browsers.
   const decodable =
     typeof SharedArrayBuffer !== 'undefined' && bytes.buffer instanceof SharedArrayBuffer
@@ -919,11 +936,12 @@ const withCBytes = <T>(input: Uint8Array, callback: (ptr: number) => T, sensitiv
   if (!ptr) throw new Error('Failed to allocate subtitle content')
 
   try {
-    self.HEAPU8.set(input, ptr)
-    self.HEAPU8[ptr + input.length] = 0
+    const heap = currentHeapU8()
+    heap.set(input, ptr)
+    heap[ptr + input.length] = 0
     return callback(ptr)
   } finally {
-    if (sensitive) self.HEAPU8.fill(0, ptr, ptr + input.length + 1)
+    if (sensitive) currentHeapU8().fill(0, ptr, ptr + input.length + 1)
     _Module._free(ptr)
   }
 }
@@ -1288,7 +1306,7 @@ const admitAndPersistFont = (
       handle: akariSubHandle,
       malloc: _Module._malloc,
       free: _Module._free,
-      writeBytes: (bytes, ptr) => self.HEAPU8.set(bytes, ptr),
+      writeBytes: (bytes, ptr) => currentHeapU8().set(bytes, ptr),
       withCString,
       createPath: _Module.FS_createPath,
       createDataFile: _Module.FS_createDataFile
@@ -1376,6 +1394,7 @@ const publishPartialTrack = (text: string): boolean => {
   resetCueState(lastCurrentTime)
 
   let content = text
+  if (clampPos) content = fixPlayRes(content)
   if (dropAllBlur) content = dropBlur(content)
   createTrackFromString(content)
   syncTotalEventsMetric()
@@ -1582,7 +1601,7 @@ const loadSubtitleUrl = async (
           scannedAllChunks = false
           return
         }
-        if (needsFontScan && newComplete) {
+        if (needsFontScan && scannedAllChunks && newComplete) {
           const scanOpts = {
             isFragment: true,
             scanStyles: true,
@@ -2005,16 +2024,35 @@ interface RenderTimes {
   bitmaps?: number
 }
 
+const discardQueuedRender = (item: QueuedRender): void => {
+  metrics.framesDropped++
+  if (item.prepareId != null) {
+    postMessage({
+      target: 'preparedFrame',
+      prepareId: item.prepareId,
+      renderEpoch: item.renderEpoch,
+      time: item.time,
+      failed: true
+    })
+  }
+}
+
+const clearQueuedRenders = (keepLast: boolean = false): void => {
+  const dropCount = keepLast ? Math.max(0, queuedRenders.length - 1) : queuedRenders.length
+  if (dropCount === 0) return
+  const dropped = queuedRenders.splice(0, dropCount)
+  for (let i = 0; i < dropped.length; i++) {
+    discardQueuedRender(dropped[i])
+  }
+}
+
 const flushQueuedRender = (): void => {
-  if (renderInFlight || queuedRenders.length === 0) return
+  if (renderInFlight || queuedRenders.length === 0 || !akariSubHandle) return
 
   if (queuedRenders.length > 1) {
-    const dropped = queuedRenders.length - 1
-    metrics.framesDropped += dropped
     const latest = queuedRenders[queuedRenders.length - 1]
     latest.force = queuedRenders.some((item) => item.force) ? 1 : latest.force
-    queuedRenders.length = 0
-    queuedRenders.push(latest)
+    clearQueuedRenders(true)
   }
 
   const next = queuedRenders.shift()
@@ -2069,19 +2107,21 @@ const render = (
     const queuedItem: QueuedRender = { time, force: force ? 1 : 0, requestId, renderEpoch, prepareId, presentationId }
 
     if (queuedItem.force) {
-      queuedRenders.length = 0
+      clearQueuedRenders()
     } else {
       const lastQueued = queuedRenders[queuedRenders.length - 1]
       if (lastQueued && Math.abs(lastQueued.time - queuedItem.time) > 0.25) {
         queuedItem.force = queuedRenders.some((item) => item.force) ? 1 : queuedItem.force
-        queuedRenders.length = 0
+        clearQueuedRenders()
       }
     }
 
     if (queuedRenders.length >= MAX_QUEUED_RENDERS) {
       const dropped = queuedRenders.shift()
-      if (dropped?.force) queuedItem.force = 1
-      metrics.framesDropped++
+      if (dropped) {
+        if (dropped.force) queuedItem.force = 1
+        discardQueuedRender(dropped)
+      }
     }
     queuedRenders.push(queuedItem)
     return
@@ -2104,6 +2144,13 @@ const render = (
 
   const targetKind: 'demand' | 'prepare' = prepareId == null ? 'demand' : 'prepare'
   if (lastRenderTarget !== null && lastRenderTarget !== targetKind) {
+    force = 1
+  }
+  // postPreparedSnapshot() calls transferToImageBitmap(), which resets
+  // preparedCanvas to transparent black. When the previous frame had visible
+  // subtitles (or preparedCanvas is not known clean), a non-forced prepare
+  // cannot reuse the emptied canvas and must force WASM to re-emit the frame.
+  if (prepareId != null && (!lastFrameWasEmpty || !preparedCanvasClean)) {
     force = 1
   }
 
@@ -2141,7 +2188,7 @@ const render = (
   const nowMs = toLibassTimestampMs(time)
 
   // Inside a known-empty window the output cannot change: skip the WASM call
-  if (!force && emptyWindowValid && nowMs >= emptyWindowFromMs && nowMs < emptyWindowUntilMs) {
+  if (!force && lastFrameWasEmpty && emptyWindowValid && nowMs >= emptyWindowFromMs && nowMs < emptyWindowUntilMs) {
     metrics.cacheHits++
     if (prepareId == null) {
       demandRenderCached = true
@@ -2194,11 +2241,14 @@ const render = (
   refreshRrcViews()
   const atlas = atlasOutPtr ? readAtlasHeader() : null
   rawAssLastAtlas = atlas
-  const headerView = rrcHeaderView!
+  let headerView = rrcHeaderView!
   const changed = headerView[0]
 
   if (changed !== 0 || force) {
     lastFrameWasEmpty = headerView[1] === 0
+    if (!lastFrameWasEmpty) {
+      emptyWindowValid = false
+    }
   }
 
   // Frame produced no images: ask how long renders can be skipped.
@@ -2212,6 +2262,7 @@ const render = (
     if (computeEmptyWindow(time, nowMs)) {
       // The WASM fallback allocates, which can grow (and detach) the memory.
       refreshRrcViews()
+      headerView = rrcHeaderView!
     }
   }
 
@@ -2228,13 +2279,13 @@ const render = (
   const renderEndTime = performance.now()
   const renderDuration = renderEndTime - renderStartTime
   metrics.lastRenderTime = renderDuration
-  metrics.totalRenderTime += renderDuration
-  metrics.maxRenderTime = Math.max(metrics.maxRenderTime, renderDuration)
-  if (renderDuration > 0) {
-    metrics.minRenderTime = Math.min(metrics.minRenderTime, renderDuration)
-  }
 
   if (changed !== 0 || force) {
+    metrics.totalRenderTime += renderDuration
+    metrics.maxRenderTime = Math.max(metrics.maxRenderTime, renderDuration)
+    if (renderDuration > 0) {
+      metrics.minRenderTime = Math.min(metrics.minRenderTime, renderDuration)
+    }
     metrics.framesRendered++
     metrics.cacheMisses++
   } else {
@@ -2312,7 +2363,7 @@ const render = (
         item.h = meta[metaOffset + 3]
         item.image = 0
 
-        const pointer = meta[metaOffset + 4]
+        const pointer = meta[metaOffset + 4] >>> 0
         const byteLength = item.w * item.h * 4
         let rawData = new Uint8ClampedArray(self.wasmMemory.buffer, pointer, byteLength)
         let scratchSlice: Uint8ClampedArray<ArrayBuffer> | undefined
@@ -2409,6 +2460,7 @@ const render = (
         }
       }
 
+      const heapU8C = copyTarget ? currentHeapU8C() : null
       for (let i = 0; i < written; ++i) {
         const metaOffset = i * RRC_IMG_STRIDE
         const item = getPooledItem(i)
@@ -2419,10 +2471,10 @@ const render = (
         item.image = meta[metaOffset + 4]
 
         if (copyTarget) {
-          const imagePtr = item.image as number
+          const imagePtr = (item.image as number) >>> 0
           const byteLength = item.w * item.h * 4
           const copiedData = copyTarget.subarray(copyOffset, copyOffset + byteLength)
-          copiedData.set(self.HEAPU8C.subarray(imagePtr, imagePtr + byteLength))
+          copiedData.set(heapU8C!.subarray(imagePtr, imagePtr + byteLength))
           if (colorMatrix) {
             applyColorMatrixToRgba(copiedData, colorMatrix)
           }
@@ -2682,10 +2734,11 @@ const paintPreparedImages = (
       }
 
       const byteLength = image.w * image.h * 4
+      const pointer = typeof image.image === 'number' ? image.image >>> 0 : 0
       const pixels =
         image.image instanceof Uint8ClampedArray
           ? image.image
-          : self.HEAPU8C.subarray(image.image as number, (image.image as number) + byteLength)
+          : currentHeapU8C().subarray(pointer, pointer + byteLength)
       const scratch =
         typeof SharedArrayBuffer !== 'undefined' && pixels.buffer instanceof SharedArrayBuffer
           ? sabScratch.acquire(byteLength)
@@ -2817,7 +2870,8 @@ const paintImages = ({
         }
       }
     } else {
-      const isSharedHeap = typeof SharedArrayBuffer !== 'undefined' && self.HEAPU8C.buffer instanceof SharedArrayBuffer
+      const heapU8C = currentHeapU8C()
+      const isSharedHeap = typeof SharedArrayBuffer !== 'undefined' && heapU8C.buffer instanceof SharedArrayBuffer
       const colorMatrix = activeColorMatrix
       for (let i = 0; i < imageCount; i++) {
         const img = images[i]
@@ -2825,9 +2879,9 @@ const paintImages = ({
           const imgW = img.w
           const imgH = img.h
 
-          const pointer = img.image as number
+          const pointer = (img.image as number) >>> 0
           const byteLength = imgW * imgH * 4
-          const rawData = self.HEAPU8C.subarray(pointer, pointer + byteLength)
+          const rawData = heapU8C.subarray(pointer, pointer + byteLength)
           if (colorMatrix) {
             applyColorMatrixToRgba(rawData, colorMatrix)
           }
@@ -2986,7 +3040,7 @@ self.init = async (data: any): Promise<void> => {
           family: fontKey,
           index,
           subset,
-          identity: `${fontKey}#${index}`
+          identity: subsetIdentity(fontKey, index, subset)
         }))
     for (const match of matches) {
       if (loadedFontSubsets.has(match.identity)) continue
@@ -3215,10 +3269,15 @@ self.init = async (data: any): Promise<void> => {
         const testCtx = testCanvas.getContext('2d')
         if (testCtx) {
           const testData = testCtx.getImageData(0, 0, 1, 1)
-          await createImageBitmap(testData, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }).catch(() => {
+          const probeBitmap = await createImageBitmap(testData, {
+            premultiplyAlpha: 'none',
+            colorSpaceConversion: 'none'
+          }).catch(() => {
             asyncRenderOptions = false
             console.warn('[AkariSub] createImageBitmap options not supported (Safari?), rendering without options')
+            return null
           })
+          probeBitmap?.close()
         }
       } catch {
         asyncRenderOptions = false
@@ -3534,21 +3593,35 @@ self.init = async (data: any): Promise<void> => {
  */
 const attachWebGL2OrCanvas2d = (canvas: OffscreenCanvas, useRawAssImageGpu: boolean): void => {
   if (useRawAssImageGpu) {
+    const renderer = new RawASSImageWebGL2Renderer()
     try {
-      const renderer = new RawASSImageWebGL2Renderer()
       if (renderer.init(canvas, self.width, self.height, canvasColorSpace)) {
         bindRawAssGpuRenderer(renderer)
         if (debug) console.log('[AkariSub] Using worker WebGL2 raw ASS_Image renderer')
         return
       }
+      renderer.destroy()
     } catch (error) {
+      renderer.destroy()
       rawAssGpuRenderer = null
       if (debug) console.warn('[AkariSub] Worker WebGL2 raw ASS_Image renderer unavailable:', error)
     }
   }
 
-  offCanvasCtx = canvas.getContext('2d', workerCanvas2dSettings())
+  offCanvasCtx = canvas.getContext('2d', workerCanvas2dSettings()) ?? canvas.getContext('2d')
   offCanvasDirtyRects.invalidate()
+  if (!offCanvasCtx) {
+    offCanvas = null
+    bufferCanvas = null
+    bufferCtx = null
+    offscreenRender = false
+    if (useRawAssImageGpu) {
+      rawAssImageGpuEnabled = false
+      postMessage({ target: 'rawAssGpuFailed' })
+    }
+    if (debug) console.warn('[AkariSub] Worker OffscreenCanvas 2D context unavailable')
+    return
+  }
   // Plain offscreen rendering draws raw WASM image pointers through a reusable
   // buffer canvas. Create it regardless of asyncRender because the render path
   // deliberately disables per-image ImageBitmap creation for offscreenRender=true.
@@ -3632,6 +3705,7 @@ const attachRawAssWebGPU = (canvas: OffscreenCanvas): void => {
 const releaseRawAssGpuRenderer = (): void => {
   rawAssGpuAttachGeneration++
   rawAssGpuAttach = null
+  rawAssLoseContext = null
   if (rawAssGpuRenderer) {
     rawAssGpuRenderer.destroy()
     rawAssGpuRenderer = null
@@ -3946,11 +4020,15 @@ self.destroy = (): void => {
   workerLifecycleAbort.abort()
   activeStartupPrefetch?.abort()
   activeStartupPrefetch = null
+  fontReload.cancel()
+  queuedRenders.length = 0
   stopWarmup()
   renderScheduler.destroy()
   trackLifecycle.destroy()
+  fontReload.cancel()
   resetCueState(lastCurrentTime)
 
+  rawAssLoseContext = null
   releaseRawAssGpuRenderer()
   transferBufferPool.clear()
   preparedScratch.clear()
@@ -4115,7 +4193,8 @@ self.getEvents = (): void => {
       try {
         const ok = api.packEvents(handle, protectedTrackContent ? 1 : 0, metaPtr)
         if (ok === 1) {
-          const meta = new Int32Array(self.HEAPU8.buffer, metaPtr, 4)
+          const heapU8 = currentHeapU8()
+          const meta = new Int32Array(heapU8.buffer, metaPtr, 4)
           const packedCount = meta[0]
           intsPtr = meta[1] >>> 0
           strsPtr = meta[2] >>> 0
@@ -4128,11 +4207,11 @@ self.getEvents = (): void => {
 
           const ints = new Int32Array(packedCount * 8)
           if (intsPtr) {
-            ints.set(new Int32Array(self.HEAPU8.buffer, intsPtr, packedCount * 8))
+            ints.set(new Int32Array(heapU8.buffer, intsPtr, packedCount * 8))
           }
           const strBytes = new Uint8Array(strsLen)
           if (strsPtr && strsLen > 0) {
-            strBytes.set(self.HEAPU8.subarray(strsPtr, strsPtr + strsLen))
+            strBytes.set(heapU8.subarray(strsPtr, strsPtr + strsLen))
           }
 
           postMessage(

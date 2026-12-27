@@ -185,6 +185,7 @@ describe('bitmaprenderer zero-copy staging and pooling', () => {
 
       const f1: any = { width: 1920, height: 1080, bitmap: { close: () => {} } }
       renderer._stagePreparedFrame(1, f1)
+      const firstStage = f1.stage
       renderer._presentation.store(1, f1)
       renderer._presentation.present(f1, 100)
 
@@ -193,14 +194,15 @@ describe('bitmaprenderer zero-copy staging and pooling', () => {
       renderer._presentation.store(2, f2)
       renderer._presentation.present(f2, 200)
 
-      // Stage 1 was pooled instead of unconfigured!
+      // Stage 1 was pooled instead of unconfigured, and retired frame detached its stage ref
+      expect(f1.stage).toBeUndefined()
       expect(released).toHaveLength(0)
       expect(renderer._webgpuStagePool).toHaveLength(1)
 
       const f3: any = { width: 1920, height: 1080, bitmap: { close: () => {} } }
       renderer._stagePreparedFrame(3, f3)
       expect(createdCount).toBe(2) // Reused pooled WebGPU stage!
-      expect(f3.stage).toBe(f1.stage)
+      expect(f3.stage).toBe(firstStage)
       expect(rendered).toHaveLength(3)
 
       // Clearing pools releases all pooled WebGPU swap chains
@@ -244,6 +246,7 @@ describe('bitmaprenderer zero-copy staging and pooling', () => {
 
       const f1: any = { width: 1280, height: 720, bitmap: { close: () => {} } }
       renderer._stagePreparedFrame(1, f1)
+      const firstStage = f1.stage
       renderer._presentation.store(1, f1)
       renderer._presentation.present(f1, 100)
 
@@ -252,11 +255,13 @@ describe('bitmaprenderer zero-copy staging and pooling', () => {
       renderer._presentation.store(2, f2)
       renderer._presentation.present(f2, 200)
 
+      expect(f1.stage).toBeUndefined()
+
       const f3: any = { width: 1280, height: 720, bitmap: { close: () => {} } }
       renderer._stagePreparedFrame(3, f3)
 
       expect(createdCount).toBe(2) // Reused 2D canvas #1
-      expect(f3.stage).toBe(f1.stage)
+      expect(f3.stage).toBe(firstStage)
       expect(ops.filter((o) => o.op === 'clearRect')).toHaveLength(3)
       expect(ops.filter((o) => o.op === 'drawImage')).toHaveLength(3)
     } finally {

@@ -312,14 +312,23 @@ export class RawASSImageWebGPURenderer {
     try {
       await this._setupDevice(device)
     } catch (error) {
+      this._adapter = null
       this._device = null
+      this._bindGroupLayout = null
+      this._uniformBuffer?.destroy()
+      this._uniformBuffer = null
       device.destroy()
       throw error
     }
     if (this._destroyed) return false
     const context = canvas.getContext('webgpu') as GPUCanvasContext | null
     if (!context) {
+      this._adapter = null
       this._device = null
+      this._bindGroupLayout = null
+      this._pipeline = null
+      this._uniformBuffer?.destroy()
+      this._uniformBuffer = null
       device.destroy()
       return false
     }
@@ -438,12 +447,24 @@ export class RawASSImageWebGPURenderer {
   private _handleDeviceLoss(info: GPUDeviceLostInfo): void {
     console.warn('[AkariSub] Raw ASS WebGPU device lost:', info.reason, info.message)
     this._lost = true
+    this._adapter = null
     this._device = null
     this._pipeline = null
+    this._bindGroupLayout = null
     this._bindGroup = null
     this._texture = null
+    this._texWidth = 0
+    this._texHeight = 0
+    this._texLayers = 0
+    this._altTexture = null
+    this._altBindGroup = null
+    this._altTexWidth = 0
+    this._altTexHeight = 0
+    this._altTexLayers = 0
     this._instanceBuffer = null
+    this._instanceCapacity = 0
     this._uniformBuffer = null
+    this._resolutionWritten = false
     this.atlasStats.contextLosses++
     this._markAtlasDirty()
     this.onContextLost?.()
@@ -500,6 +521,7 @@ export class RawASSImageWebGPURenderer {
   private _fail(reason: string, error?: unknown): void {
     if (this._failed || this._destroyed) return
     this._failed = true
+    this.uploads.destroy()
     console.error(`[AkariSub] Raw ASS WebGPU ${reason}; giving up`, ...(error === undefined ? [] : [error]))
     this.onFailed?.()
   }
@@ -917,17 +939,24 @@ export class RawASSImageWebGPURenderer {
     this._instanceBuffer?.destroy()
     this._uniformBuffer?.destroy()
     device?.destroy()
+    this.uploads.destroy()
     this._adapter = null
     this._texture = null
+    this._texWidth = 0
+    this._texHeight = 0
+    this._texLayers = 0
     this._altTexture = null
     this._altBindGroup = null
     this._altTexWidth = 0
     this._altTexHeight = 0
     this._altTexLayers = 0
     this._instanceBuffer = null
+    this._instanceCapacity = 0
     this._uniformBuffer = null
     this._pipeline = null
+    this._bindGroupLayout = null
     this._bindGroup = null
+    this._resolutionWritten = false
     this._context = null
     this._canvas = null
     this.onContextLost = null

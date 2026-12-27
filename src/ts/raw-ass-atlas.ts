@@ -1,4 +1,4 @@
-import { roundTextureDim, textureArrayLayerCap } from './gpu-budget'
+import { MAX_GPU_TEXTURE_ARRAY_BYTES, roundTextureDim, textureArrayLayerCap } from './gpu-budget'
 
 // Shared pieces of the worker's raw ASS_Image GPU compositors (WebGL2 and
 // WebGPU). libass packs every mask of a frame into R8 pages
@@ -260,6 +260,7 @@ export class GPUUploadSource {
       write(buffer as ArrayBuffer, offset)
       return
     }
+    let retryingAfterSharedTypeError = false
     if (!this._sharedRejected && !this.forceStaging) {
       try {
         write(buffer, offset)
@@ -267,14 +268,21 @@ export class GPUUploadSource {
         return
       } catch (error) {
         if (!(error instanceof TypeError)) throw error
-        this._sharedRejected = true
+        retryingAfterSharedTypeError = true
       }
     }
     if (!this._staging || this._staging.byteLength < length) {
-      this._staging = new ArrayBuffer(Math.max(length, (this._staging?.byteLength ?? 0) * 2, 64 * 1024))
+      const doubled = Math.min((this._staging?.byteLength ?? 0) * 2, MAX_GPU_TEXTURE_ARRAY_BYTES)
+      this._staging = new ArrayBuffer(Math.max(length, doubled, 64 * 1024))
     }
     new Uint8Array(this._staging, 0, length).set(new Uint8Array(buffer, offset, length))
-    this.stagedUploads++
     write(this._staging, 0)
+    if (retryingAfterSharedTypeError) this._sharedRejected = true
+    this.stagedUploads++
+  }
+
+  /** Release the staging buffer. */
+  destroy(): void {
+    this._staging = null
   }
 }

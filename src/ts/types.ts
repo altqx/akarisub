@@ -1,10 +1,14 @@
 /** A single Dialogue or Comment event from an ASS/SSA track. */
 export interface ASSEvent {
-  /** Start time in seconds. */
+  /** Start time in milliseconds (raw libass `ASS_Event.Start`). */
   Start: number
-  /** Duration in seconds. */
+  /** Duration in milliseconds (raw libass `ASS_Event.Duration`). */
   Duration: number
-  /** Style name referenced by this event. */
+  /**
+   * Stringified integer style index into the track's style table (e.g. `'0'`,
+   * `'1'`, or `'-1'` for unset) — not a style name. Parsed with `Number(Style)`
+   * when passed to `createEvent`, `setEvent`, or `appendEvents`.
+   */
   Style: string
   /** Character name (for information only) */
   Name: string
@@ -529,10 +533,12 @@ export interface RenderMessage {
 
 export type WorkerOutboundMessage =
   | { target: 'ready' }
+  | { target: 'partial_ready' }
   | { target: 'trackReady'; requestId?: number }
   | { target: 'unbusy'; requestId?: number; renderEpoch?: number; presentationId?: number; painted?: boolean }
   | { target: 'rawAssGpuFailed' }
-  | { target: 'console'; command: string; content: string }
+  | { target: 'error'; error: string }
+  | { target: 'addFont'; requestId: number; success: boolean; error?: string }
   | { target: 'getLocalFont'; font: string }
   | {
       target: 'verifyColorSpace'
@@ -560,6 +566,19 @@ export type WorkerOutboundMessage =
       pendingRenders: number
     }
   | { target: 'workerRenderer'; renderer: RendererType }
+  | { target: 'preparedFrame'; prepareId: number; renderEpoch?: number; time: number; failed: true }
+  | {
+      target: 'preparedFrame'
+      prepareId: number
+      renderEpoch?: number
+      time: number
+      width: number
+      height: number
+      bitmap: ImageBitmap
+    }
+  | { target: 'presentedFrame'; presentationId: number; renderEpoch?: number; frameIndex?: number }
+  | { target: 'streamingAck' }
+  | { target: 'rawAssDebug'; requestId?: number; [key: string]: unknown }
   | RenderMessage
 
 export interface WorkerInitMessage {
@@ -664,11 +683,18 @@ export type WorkerInboundMessage =
     }
   | { target: 'prepare'; time: number; prepareId: number; renderEpoch: number; force?: boolean }
   | { target: 'presentation'; presentationId: number; time?: number }
-  | { target: 'presentFrame'; bitmap: ImageBitmap; presentationId: number }
+  | {
+      target: 'presentFrame'
+      bitmap: ImageBitmap
+      presentationId: number
+      renderEpoch?: number
+      frameIndex?: number
+    }
   | { target: 'frameTimelineMode'; enabled: boolean }
   | { target: 'recycleBuffer'; buffer?: ArrayBuffer; buffers?: ArrayBuffer[] }
   | { target: 'destroy' }
-  | { target: 'addFont'; font: string | Uint8Array }
+  | { target: 'addFont'; font: string | Uint8Array; requestId: number }
+  | { target: 'localFontResult'; font: string; success: boolean }
   | { target: 'defaultFont'; font: string }
   | { target: 'createEvent'; event: Partial<ASSEvent> }
   | { target: 'setEvent'; event: Partial<ASSEvent>; index: number }
@@ -691,6 +717,18 @@ export type WorkerInboundMessage =
     }
   | { target: 'colorMatrix'; matrix: readonly [number, number, number, number, number, number, number, number, number] | null }
   | { target: 'setDebug'; debug: boolean }
+  | { target: 'setAsyncRender'; value: boolean }
+  | {
+      target: 'rawAssDebug'
+      action: 'configure' | 'capture' | 'render' | 'loseContext' | 'restoreContext' | 'stats'
+      requestId?: number
+      atlas?: boolean
+      atlasMaxSize?: number
+      forceStaging?: boolean
+      time?: number
+      force?: boolean
+      stalePresentation?: boolean
+    }
 
 /** Metadata passed to `HTMLVideoElement.requestVideoFrameCallback`. */
 export interface VideoFrameCallbackMetadata {

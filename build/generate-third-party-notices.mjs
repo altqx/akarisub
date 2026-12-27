@@ -8,7 +8,7 @@ import {
   readFileSync,
   writeFileSync
 } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
@@ -67,6 +67,7 @@ const runtimeComponents = [
   {
     name: 'Liberation Sans',
     source: 'assets/default.woff2',
+    version: '',
     license: 'OFL-1.1',
     use: 'Bundled fallback font asset used by default renderer options.',
     licenseFile: 'third_party/liberation-fonts/LICENSE',
@@ -109,7 +110,13 @@ function main() {
     const metadata = readPackageMetadata(pkg.name)
     const license = metadata.packageJson?.license ?? metadata.fallbackLicense ?? 'UNKNOWN'
     const licenseFile = metadata.licenseFile
-    addNoticeSource(`${pkg.name} npm package`, licenseFile, metadata.displayLicenseFile)
+    addNoticeSource(
+      `${pkg.name} npm package`,
+      licenseFile,
+      metadata.displayLicenseFile,
+      undefined,
+      !metadata.inheritedLicense
+    )
 
     return {
       name: pkg.name,
@@ -157,7 +164,15 @@ function renderNotice(runtimeRows, packageRows) {
   ]
 
   for (const source of noticeSources.values()) {
-    lines.push(`### ${source.title}`, '')
+    const heading = source.primaryTitles.length > 0 ? source.primaryTitles.join(', ') : source.titles.join(', ')
+    lines.push(`### ${heading}`, '')
+    if (source.titles.length > 1) {
+      const ordered = [
+        ...source.primaryTitles,
+        ...source.titles.filter(title => !source.primaryTitles.includes(title))
+      ]
+      lines.push(`Applies to: ${ordered.join(', ')}`, '')
+    }
     if (source.displayPath) {
       lines.push(`License source: ${source.displayPath}`, '')
     }
@@ -171,19 +186,25 @@ function renderNotice(runtimeRows, packageRows) {
   return lines.join('\n').replace(/\n+$/, '\n')
 }
 
-function addNoticeSource(title, licenseFile, displayLicenseFile, normalizedSha256) {
+function addNoticeSource(title, licenseFile, displayLicenseFile, normalizedSha256, isPrimary = true) {
   if (!licenseFile) {
     noticeSources.set(`missing:${title}`, {
-      title,
+      titles: [title],
+      primaryTitles: isPrimary ? [title] : [],
       displayPath: displayLicenseFile,
       content: ''
     })
     return
   }
 
-  const absolute = isAbsolutePath(licenseFile) ? licenseFile : join(root, licenseFile)
+  const absolute = isAbsolute(licenseFile) ? licenseFile : join(root, licenseFile)
   const key = absolute
-  if (noticeSources.has(key)) return
+  const existing = noticeSources.get(key)
+  if (existing) {
+    if (!existing.titles.includes(title)) existing.titles.push(title)
+    if (isPrimary && !existing.primaryTitles.includes(title)) existing.primaryTitles.push(title)
+    return
+  }
 
   const content = existsSync(absolute) ? normalize(readFileSync(absolute, 'utf8')) : ''
   if (normalizedSha256) {
@@ -197,29 +218,32 @@ function addNoticeSource(title, licenseFile, displayLicenseFile, normalizedSha25
   }
 
   noticeSources.set(key, {
-    title,
+    titles: [title],
+    primaryTitles: isPrimary ? [title] : [],
     displayPath: displayLicenseFile ?? relativeToRoot(absolute),
     content
   })
 }
 
 function listBunPackages() {
-  try {
-    const output = execFileSync('bun', ['pm', 'ls', '--all'], {
-      cwd: root,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore']
-    })
-
-    return output
-      .split(/\r?\n/)
-      .map(line => line.match(/[├└]──\s+(.+)$/)?.[1])
-      .filter(Boolean)
-      .map(parsePackageSpec)
-      .filter(Boolean)
-  } catch {
+  // Prefer bun.lock so generated notices include the full lockfile dependency
+  // graph (including optional platform packages) deterministically across OSes.
+  if (existsSync(join(root, 'bun.lock'))) {
     return parseBunLock()
   }
+
+  const output = execFileSync('bun', ['pm', 'ls', '--all'], {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore']
+  })
+
+  return output
+    .split(/\r?\n/)
+    .map(line => line.match(/[├└]──\s+(.+)$/)?.[1])
+    .filter(Boolean)
+    .map(parsePackageSpec)
+    .filter(Boolean)
 }
 
 function parseBunLock() {
@@ -235,6 +259,7 @@ function parseBunLock() {
     if (!spec.startsWith(prefix)) continue
     packages.push({ name, version: spec.slice(prefix.length) })
   }
+  packages.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.version < b.version ? -1 : a.version > b.version ? 1 : 0))
   return packages
 }
 
@@ -273,6 +298,7 @@ function readPackageMetadata(name) {
       source: packageSource(packageJson),
       licenseFile: findPackageLicenseFile(parent),
       displayLicenseFile: relativeToRoot(findPackageLicenseFile(parent)),
+      inheritedLicense: true,
       note: 'Optional platform package declared by typescript in bun.lock.'
     }
   }
@@ -311,7 +337,7 @@ function gitDescribe(source) {
       stdio: ['ignore', 'pipe', 'ignore']
     }).trim()
   } catch {
-    return source
+    return ''
   }
 }
 
@@ -324,18 +350,18 @@ function readMiseToolVersion(tool) {
   }
 }
 
-function isAbsolutePath(path) {
-  return path.startsWith('/')
-}
-
 function relativeToRoot(path) {
   if (!path) return ''
-  if (!isAbsolutePath(path)) return path
-  return path.startsWith(root) ? path.slice(root.length + 1) : path
+  if (!isAbsolute(path)) return path.replaceAll('\\', '/')
+  const rel = relative(root, path)
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
+    return path
+  }
+  return rel.replaceAll('\\', '/')
 }
 
 function formatSource(row) {
-  return row.version ? `${row.version} (${row.source})` : row.source
+  return row.version && row.version !== row.source ? `${row.version} (${row.source})` : row.source
 }
 
 function normalize(text) {

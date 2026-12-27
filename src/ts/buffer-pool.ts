@@ -54,19 +54,24 @@ export class TransferBufferPool {
 
     let bestIndex = -1
     let bestSize = Infinity
+    let purgedDetached = false
+    let liveBytes = 0
     for (let i = this._pool.length - 1; i >= 0; i--) {
       const buf = this._pool[i]
       const len = buf.byteLength
       if (len === 0) {
         // Detached buffer (should not happen, but purge defensively).
         this._pool.splice(i, 1)
+        purgedDetached = true
         continue
       }
+      liveBytes += len
       if (len >= minBytes && len < bestSize) {
         bestSize = len
         bestIndex = i
       }
     }
+    if (purgedDetached) this._totalBytes = liveBytes
 
     if (bestIndex >= 0) {
       const buf = this._pool[bestIndex]
@@ -100,27 +105,51 @@ export class TransferBufferPool {
     if (!(buffer instanceof ArrayBuffer)) return false
     const len = buffer.byteLength
     if (len === 0 || len > this._maxTotalBytes) return false
-    if (this._pool.includes(buffer)) return false
 
-    // If the pool is already full of buffers at least as large as the incoming
-    // one and total bytes would stay within budget only by evicting a larger
-    // buffer, keep the larger reusable buffers.
-    while (this._pool.length >= this._maxBuffers || this._totalBytes + len > this._maxTotalBytes) {
-      let smallestIndex = -1
-      let smallestSize = Infinity
-      for (let i = 0; i < this._pool.length; i++) {
-        const size = this._pool[i].byteLength
-        if (size < smallestSize) {
-          smallestSize = size
-          smallestIndex = i
-        }
+    let liveBytes = 0
+    let write = 0
+    let duplicate = false
+    for (let read = 0; read < this._pool.length; read++) {
+      const existing = this._pool[read]
+      const existingLen = existing.byteLength
+      if (existingLen === 0) continue
+      if (existing === buffer) duplicate = true
+      this._pool[write++] = existing
+      liveBytes += existingLen
+    }
+    this._pool.length = write
+    this._totalBytes = liveBytes
+    if (duplicate) return false
+
+    // If staying within count and byte budgets would require evicting a buffer
+    // at least as large as the incoming one, keep the larger reusable buffers
+    // untouched.
+    if (this._pool.length >= this._maxBuffers || this._totalBytes + len > this._maxTotalBytes) {
+      const candidates = this._pool
+        .map((buf, index) => ({ index, size: buf.byteLength }))
+        .filter((entry) => entry.size < len)
+        .sort((a, b) => a.size - b.size)
+
+      let projectedCount = this._pool.length
+      let projectedBytes = this._totalBytes
+      const evictIndices = new Set<number>()
+      for (const candidate of candidates) {
+        if (projectedCount < this._maxBuffers && projectedBytes + len <= this._maxTotalBytes) break
+        evictIndices.add(candidate.index)
+        projectedCount--
+        projectedBytes -= candidate.size
       }
-      if (smallestIndex < 0) return false
-      if (this._pool.length >= this._maxBuffers && smallestSize >= len && this._totalBytes <= this._maxTotalBytes) {
+
+      if (projectedCount >= this._maxBuffers || projectedBytes + len > this._maxTotalBytes) {
         return false
       }
-      const evicted = this._pool.splice(smallestIndex, 1)[0]
-      this._totalBytes = Math.max(0, this._totalBytes - evicted.byteLength)
+
+      let keepWrite = 0
+      for (let i = 0; i < this._pool.length; i++) {
+        if (!evictIndices.has(i)) this._pool[keepWrite++] = this._pool[i]
+      }
+      this._pool.length = keepWrite
+      this._totalBytes = projectedBytes
     }
 
     this._pool.push(buffer)
@@ -135,13 +164,17 @@ export class TransferBufferPool {
   }
 
   private _evictOversized(minBytes: number): void {
-    for (let i = this._pool.length - 1; i >= 0; i--) {
-      const len = this._pool[i].byteLength
-      if (len > SHRINK_MIN_BYTES && len > minBytes * 4) {
-        this._pool.splice(i, 1)
-        this._totalBytes = Math.max(0, this._totalBytes - len)
-      }
+    let liveBytes = 0
+    let write = 0
+    for (let read = 0; read < this._pool.length; read++) {
+      const buf = this._pool[read]
+      const len = buf.byteLength
+      if (len === 0 || (len > SHRINK_MIN_BYTES && len > minBytes * 4)) continue
+      this._pool[write++] = buf
+      liveBytes += len
     }
+    this._pool.length = write
+    this._totalBytes = liveBytes
   }
 }
 

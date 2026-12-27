@@ -64,7 +64,7 @@ out vec4 fragColor;
 void main() {
   vec2 normalizedCoord = v_uv * v_texSize / vec2(u_texArraySize);
   vec4 color = texture(u_texArray, vec3(normalizedCoord, float(v_texIndex)));
-  vec3 rgb = u_colorMatrix * (color.rgb * color.a);
+  vec3 rgb = clamp(u_colorMatrix * color.rgb, 0.0, 1.0) * color.a;
   fragColor = vec4(rgb, color.a);
 }
 `
@@ -187,62 +187,85 @@ export class WebGL2Renderer {
 
     const gl = this._canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false })
     if (!gl) throw new Error('Failed to create WebGL2 context')
-    this._gl = gl
-    applyWebGL2ColorSpace(gl, this._canvasColorSpace)
 
-    this._parallelCompileExt =
-      (gl.getExtension?.('KHR_parallel_shader_compile') as KHRParallelShaderCompile | null) ?? null
+    let vert: WebGLShader | null = null
+    let frag: WebGLShader | null = null
+    let program: WebGLProgram | null = null
+    let vao: WebGLVertexArrayObject | null = null
+    let instanceBuffer: WebGLBuffer | null = null
 
-    // Kick compilation and linking asynchronously without querying COMPILE_STATUS,
-    // LINK_STATUS, or uniform/attribute locations during init so the driver can
-    // compile shaders in parallel with WASM startup instead of stalling main thread.
-    const vert = kickCompileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER)
-    const frag = kickCompileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER)
-    const program = gl.createProgram()
-    if (!program) {
-      gl.deleteShader(vert)
-      gl.deleteShader(frag)
-      throw new Error('Failed to create WebGL2 program')
+    try {
+      this._gl = gl
+      applyWebGL2ColorSpace(gl, this._canvasColorSpace)
+
+      this._parallelCompileExt =
+        (gl.getExtension?.('KHR_parallel_shader_compile') as KHRParallelShaderCompile | null) ?? null
+
+      // Kick compilation and linking asynchronously without querying COMPILE_STATUS,
+      // LINK_STATUS, or uniform/attribute locations during init so the driver can
+      // compile shaders in parallel with WASM startup instead of stalling main thread.
+      vert = kickCompileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER)
+      frag = kickCompileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER)
+      program = gl.createProgram()
+      if (!program) throw new Error('Failed to create WebGL2 program')
+      gl.attachShader(program, vert)
+      gl.attachShader(program, frag)
+      gl.linkProgram(program)
+
+      vao = gl.createVertexArray()
+      if (!vao) throw new Error('Failed to create WebGL2 vertex array')
+      gl.bindVertexArray(vao)
+
+      instanceBuffer = gl.createBuffer()
+      if (!instanceBuffer) {
+        gl.bindVertexArray(null)
+        throw new Error('Failed to create WebGL2 instance buffer')
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer)
+      gl.bufferData(gl.ARRAY_BUFFER, MAX_IMAGES_PER_BATCH * 32, gl.DYNAMIC_DRAW)
+
+      // Explicit layout locations in VERTEX_SHADER avoid blocking getAttribLocation calls.
+      // stride = 32 bytes (8 × float)
+      gl.enableVertexAttribArray(0)
+      gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0)
+      gl.vertexAttribDivisor(0, 1)
+
+      gl.enableVertexAttribArray(1)
+      gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16)
+      gl.vertexAttribDivisor(1, 1)
+
+      gl.bindVertexArray(null)
+
+      this._vertShader = vert
+      this._fragShader = frag
+      this._program = program
+      this._programLinked = false
+      this._programFailed = false
+      this._colorMatrixDirty = true
+      this._resolutionLoc = null
+      this._texArraySizeLoc = null
+      this._colorMatrixLoc = null
+      this._vao = vao
+      this._instanceBuffer = instanceBuffer
+
+      this._allocateTextureArray(256, 256, 32)
+
+      gl.enable(gl.BLEND)
+      gl.blendEquation(gl.FUNC_ADD)
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+
+      this._initialized = true
+    } catch (error) {
+      if (this._texArray) gl.deleteTexture(this._texArray)
+      if (instanceBuffer) gl.deleteBuffer(instanceBuffer)
+      if (vao) gl.deleteVertexArray(vao)
+      if (program) gl.deleteProgram(program)
+      if (vert) gl.deleteShader(vert)
+      if (frag) gl.deleteShader(frag)
+      this._gl = null
+      this._dropGLResourceReferences()
+      throw error
     }
-    gl.attachShader(program, vert)
-    gl.attachShader(program, frag)
-    gl.linkProgram(program)
-    this._vertShader = vert
-    this._fragShader = frag
-    this._program = program
-    this._programLinked = false
-    this._programFailed = false
-    this._colorMatrixDirty = true
-    this._resolutionLoc = null
-    this._texArraySizeLoc = null
-    this._colorMatrixLoc = null
-
-    this._vao = gl.createVertexArray()!
-    gl.bindVertexArray(this._vao)
-
-    this._instanceBuffer = gl.createBuffer()!
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._instanceBuffer)
-    gl.bufferData(gl.ARRAY_BUFFER, MAX_IMAGES_PER_BATCH * 32, gl.DYNAMIC_DRAW)
-
-    // Explicit layout locations in VERTEX_SHADER avoid blocking getAttribLocation calls.
-    // stride = 32 bytes (8 × float)
-    gl.enableVertexAttribArray(0)
-    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0)
-    gl.vertexAttribDivisor(0, 1)
-
-    gl.enableVertexAttribArray(1)
-    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16)
-    gl.vertexAttribDivisor(1, 1)
-
-    gl.bindVertexArray(null)
-
-    this._allocateTextureArray(256, 256, 32)
-
-    gl.enable(gl.BLEND)
-    gl.blendEquation(gl.FUNC_ADD)
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-
-    this._initialized = true
   }
 
   /**
@@ -347,6 +370,21 @@ export class WebGL2Renderer {
   }
 
   /** @internal */
+  private _releaseGLResources(): void {
+    const gl = this._gl
+    if (gl) {
+      if (this._vertShader) gl.deleteShader(this._vertShader)
+      if (this._fragShader) gl.deleteShader(this._fragShader)
+      gl.deleteProgram(this._program)
+      gl.deleteVertexArray(this._vao)
+      gl.deleteBuffer(this._instanceBuffer)
+      gl.deleteTexture(this._texArray)
+    }
+    this._gl = null
+    this._dropGLResourceReferences()
+  }
+
+  /** @internal */
   private _allocateTextureArray(width: number, height: number, layers: number): void {
     const gl = this._gl!
     const w = roundTextureDim(width)
@@ -354,8 +392,10 @@ export class WebGL2Renderer {
     const cap = textureArrayLayerCap(w, h, 4, MAX_TEXTURE_ARRAY_LAYERS)
     const l = Math.max(1, Math.min(layers, cap))
 
+    const tex = gl.createTexture()
+    if (!tex) throw new Error('Failed to create WebGL2 texture array')
     if (this._texArray) gl.deleteTexture(this._texArray)
-    this._texArray = gl.createTexture()!
+    this._texArray = tex
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._texArray)
     gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, w, h, l)
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
@@ -397,12 +437,15 @@ export class WebGL2Renderer {
     await this.init()
     if (width <= 0 || height <= 0) return
     if (this._canvas !== canvas) {
+      this._releaseGLResources()
+      this._lastCanvasWidth = 0
+      this._lastCanvasHeight = 0
       this._canvas?.removeEventListener('webglcontextlost', this._boundContextLost)
       this._canvas?.removeEventListener('webglcontextrestored', this._boundContextRestored)
       canvas.addEventListener('webglcontextlost', this._boundContextLost)
       canvas.addEventListener('webglcontextrestored', this._boundContextRestored)
+      this._canvas = canvas
     }
-    this._canvas = canvas
     if (canvas.width !== width) canvas.width = width
     if (canvas.height !== height) canvas.height = height
     this._initGL()
@@ -414,9 +457,10 @@ export class WebGL2Renderer {
   /** Resize the GL viewport to match the canvas. */
   updateSize(width: number, height: number): void {
     if (!this._gl || !this._canvas || width <= 0 || height <= 0) return
-    if (width === this._lastCanvasWidth && height === this._lastCanvasHeight) return
-    this._canvas.width = width
-    this._canvas.height = height
+    const canvasResized = this._canvas.width !== width || this._canvas.height !== height
+    if (!canvasResized && width === this._lastCanvasWidth && height === this._lastCanvasHeight) return
+    if (this._canvas.width !== width) this._canvas.width = width
+    if (this._canvas.height !== height) this._canvas.height = height
     this._gl.viewport(0, 0, width, height)
     this._lastCanvasWidth = width
     this._lastCanvasHeight = height
@@ -425,10 +469,19 @@ export class WebGL2Renderer {
   /** Composite ImageBitmap planes onto the bound canvas. */
   renderBitmaps(
     images: { image: ImageBitmap; x: number; y: number }[],
-    _canvasWidth: number,
-    _canvasHeight: number
+    canvasWidth: number,
+    canvasHeight: number
   ): boolean {
     if (!this._gl || !this._initialized || this._gl.isContextLost()) return false
+    if (!(canvasWidth > 0) || !(canvasHeight > 0)) return false
+
+    if (this._canvas) {
+      this.updateSize(canvasWidth, canvasHeight)
+    } else if (canvasWidth !== this._lastCanvasWidth || canvasHeight !== this._lastCanvasHeight) {
+      this._gl.viewport(0, 0, canvasWidth, canvasHeight)
+      this._lastCanvasWidth = canvasWidth
+      this._lastCanvasHeight = canvasHeight
+    }
 
     const len = images.length
     if (len === 0) {
@@ -451,7 +504,7 @@ export class WebGL2Renderer {
     gl.clearColor(0, 0, 0, 0)
     gl.clear(gl.COLOR_BUFFER_BIT)
     gl.useProgram(this._program)
-    gl.uniform2f(this._resolutionLoc, this._lastCanvasWidth, this._lastCanvasHeight)
+    gl.uniform2f(this._resolutionLoc, canvasWidth, canvasHeight)
     gl.uniform2i(this._texArraySizeLoc, this._texWidth, this._texHeight)
     gl.activeTexture(gl.TEXTURE0)
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._texArray)
@@ -490,8 +543,17 @@ export class WebGL2Renderer {
   }
 
   /** Composite {@linkcode RenderImage} planes onto the bound canvas. */
-  render(images: RenderImage[], _canvasWidth: number, _canvasHeight: number): boolean {
+  render(images: RenderImage[], canvasWidth: number, canvasHeight: number): boolean {
     if (!this._gl || !this._initialized || this._gl.isContextLost()) return false
+    if (!(canvasWidth > 0) || !(canvasHeight > 0)) return false
+
+    if (this._canvas) {
+      this.updateSize(canvasWidth, canvasHeight)
+    } else if (canvasWidth !== this._lastCanvasWidth || canvasHeight !== this._lastCanvasHeight) {
+      this._gl.viewport(0, 0, canvasWidth, canvasHeight)
+      this._lastCanvasWidth = canvasWidth
+      this._lastCanvasHeight = canvasHeight
+    }
 
     const len = images.length
     if (len === 0) {
@@ -514,7 +576,7 @@ export class WebGL2Renderer {
     gl.clearColor(0, 0, 0, 0)
     gl.clear(gl.COLOR_BUFFER_BIT)
     gl.useProgram(this._program)
-    gl.uniform2f(this._resolutionLoc, this._lastCanvasWidth, this._lastCanvasHeight)
+    gl.uniform2f(this._resolutionLoc, canvasWidth, canvasHeight)
     gl.uniform2i(this._texArraySizeLoc, this._texWidth, this._texHeight)
     gl.activeTexture(gl.TEXTURE0)
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._texArray)
@@ -536,6 +598,8 @@ export class WebGL2Renderer {
         } else if (imgData instanceof ArrayBuffer || isArrayBufferView(imgData)) {
           const uploadData = imgData instanceof ArrayBuffer ? new Uint8Array(imgData) : imgData
           gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, count, w, h, 1, gl.RGBA, gl.UNSIGNED_BYTE, uploadData)
+        } else {
+          continue
         }
         const off = count << 3
         instanceData[off] = img.x
@@ -575,17 +639,9 @@ export class WebGL2Renderer {
   destroy(): void {
     this._canvas?.removeEventListener('webglcontextlost', this._boundContextLost)
     this._canvas?.removeEventListener('webglcontextrestored', this._boundContextRestored)
-    const gl = this._gl
-    if (gl) {
-      if (this._vertShader) gl.deleteShader(this._vertShader)
-      if (this._fragShader) gl.deleteShader(this._fragShader)
-      gl.deleteProgram(this._program)
-      gl.deleteVertexArray(this._vao)
-      gl.deleteBuffer(this._instanceBuffer)
-      gl.deleteTexture(this._texArray)
-    }
-    this._gl = null
-    this._dropGLResourceReferences()
+    this._releaseGLResources()
+    this._lastCanvasWidth = 0
+    this._lastCanvasHeight = 0
     this._canvas = null
     this._initPromise = null
   }

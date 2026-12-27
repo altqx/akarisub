@@ -32,6 +32,7 @@ export class PreparedPresentation {
   private _stagedCanvases = new Set<HTMLCanvasElement>()
   private _stageFrameIndices = new Map<HTMLCanvasElement, number>()
   private _stageDisplayTimes = new Map<HTMLCanvasElement, number>()
+  private _stageFrames = new Map<HTMLCanvasElement, PreparedFrame>()
   private _elementAnimations = new Map<HTMLCanvasElement, Set<Animation>>()
   private _animationTargets = new Map<Animation, HTMLCanvasElement>()
   private _baseOpacity: string | null = null
@@ -124,26 +125,39 @@ export class PreparedPresentation {
   }
   store(index: number, frame: PreparedFrame): void {
     const previous = this._preparedFrames.get(index)
-    if (previous && previous !== frame) this.dispose(previous)
     this._preparedFrames.set(index, frame)
+    if (frame.stage && this._stagedCanvases.has(frame.stage)) {
+      this._stageFrames.set(frame.stage, frame)
+    }
+    if (previous && previous !== frame) this.dispose(previous)
     this.scheduleNext()
   }
   register(stage: HTMLCanvasElement, index: number): void {
+    if (this._destroyed) return
     this._stagedCanvases.add(stage)
     this._stageFrameIndices.set(stage, index)
+    this._stageDisplayTimes.delete(stage)
   }
   layout(update: (stage: HTMLCanvasElement) => void): void {
     for (const stage of this._stagedCanvases) update(stage)
   }
   prune(currentIndex: number, lastIndex: number): void {
-    for (const [index, frame] of this._preparedFrames) {
+    let rescheduled = false
+    for (const [index, frame] of [...this._preparedFrames]) {
       if (index >= currentIndex && index <= lastIndex) continue
+      this._preparedFrames.delete(index)
       if ((frame.scheduled || frame.committed) && index < currentIndex) {
         frame.bitmap?.close()
         frame.bitmap = undefined
-      } else this.dispose(frame)
-      this._preparedFrames.delete(index)
+      } else {
+        if (this._scheduledPreparedFrame === frame) {
+          this._scheduledPreparedFrame = null
+          rescheduled = true
+        }
+        this.dispose(frame)
+      }
     }
+    if (rescheduled) this.scheduleNext()
   }
   reject(frame: PreparedFrame): void {
     if (frame.stage && (frame.scheduled || frame.committed || this._committedStage === frame.stage)) {
@@ -153,7 +167,12 @@ export class PreparedPresentation {
   }
   present(frame: PreparedFrame, expectedDisplayTime?: number): void {
     const stage = frame.stage
-    if (!stage) return
+    if (!stage || this._destroyed || !this._stagedCanvases.has(stage)) {
+      frame.bitmap?.close()
+      frame.bitmap = undefined
+      return
+    }
+    this._stageFrames.set(stage, frame)
     if (!frame.committed || this._committedStage !== stage) {
       for (const animation of frame.animations ?? []) {
         try {
@@ -164,7 +183,9 @@ export class PreparedPresentation {
       }
       this.commit(frame)
     }
-    this._stageDisplayTimes.set(stage, Number.isFinite(expectedDisplayTime) ? expectedDisplayTime! : this.host.now())
+    if (!this._destroyed && this._stagedCanvases.has(stage)) {
+      this._stageDisplayTimes.set(stage, Number.isFinite(expectedDisplayTime) ? expectedDisplayTime! : this.host.now())
+    }
     frame.bitmap?.close()
     frame.bitmap = undefined
   }
@@ -173,17 +194,42 @@ export class PreparedPresentation {
     this.clear(false)
     this._elementAnimations.clear()
     this._animationTargets.clear()
+    this._stageFrames.clear()
     this._baseOpacity = null
   }
 
   remove(stage: HTMLCanvasElement): void {
-    this._cancelElementAnimations(stage)
-    this.host.release(stage)
-    stage.remove()
-    if (this._committedStage === stage) this._committedStage = null
+    if (!this._stagedCanvases.has(stage)) return
     this._stagedCanvases.delete(stage)
     this._stageFrameIndices.delete(stage)
     this._stageDisplayTimes.delete(stage)
+    const owner = this._stageFrames.get(stage)
+    this._stageFrames.delete(stage)
+    if (this._committedStage === stage) this._committedStage = null
+    this._cancelElementAnimations(stage)
+    if (owner && owner.stage === stage) {
+      if (this._scheduledPreparedFrame === owner) this._scheduledPreparedFrame = null
+      for (const animation of owner.animations ?? []) this._cancelTrackedAnimation(animation)
+      owner.animations = undefined
+      owner.scheduled = false
+      owner.gpuStage = false
+      owner.stage = undefined
+    }
+    for (const [index, entry] of this._preparedFrames) {
+      if ((owner && entry === owner) || entry.stage === stage) {
+        if (this._scheduledPreparedFrame === entry) this._scheduledPreparedFrame = null
+        for (const animation of entry.animations ?? []) this._cancelTrackedAnimation(animation)
+        entry.animations = undefined
+        entry.scheduled = false
+        entry.gpuStage = false
+        entry.stage = undefined
+        entry.bitmap?.close()
+        entry.bitmap = undefined
+        this._preparedFrames.delete(index)
+      }
+    }
+    this.host.release(stage)
+    stage.remove()
   }
 
   activateBase(presentedIndex?: number): void {
@@ -218,6 +264,7 @@ export class PreparedPresentation {
 
     this._cancelElementAnimations(this._canvas)
     this._setBaseOpacity('1')
+    this._scheduledPreparedFrame = null
 
     const retainedStages = new Set<HTMLCanvasElement>()
     for (const [index, frame] of [...this._preparedFrames]) {
@@ -227,14 +274,14 @@ export class PreparedPresentation {
         frame.animations = undefined
         frame.scheduled = false
         frame.committed = false
+        this._stageDisplayTimes.delete(frame.stage)
         this._setStageOpacity(frame.stage, '0')
         retainedStages.add(frame.stage)
         continue
       }
-      this.dispose(frame)
       this._preparedFrames.delete(index)
+      this.dispose(frame)
     }
-    this._scheduledPreparedFrame = null
     for (const stage of [...this._stagedCanvases]) {
       if (!retainedStages.has(stage)) this.remove(stage)
     }
@@ -243,7 +290,8 @@ export class PreparedPresentation {
   }
 
   dispose(frame: PreparedFrame): void {
-    if (this._scheduledPreparedFrame === frame) this._scheduledPreparedFrame = null
+    const wasScheduled = this._scheduledPreparedFrame === frame
+    if (wasScheduled) this._scheduledPreparedFrame = null
     for (const animation of frame.animations ?? []) this._cancelTrackedAnimation(animation)
     frame.animations = undefined
     frame.scheduled = false
@@ -252,9 +300,11 @@ export class PreparedPresentation {
     frame.gpuStage = false
 
     if (frame.stage) {
-      this.remove(frame.stage)
+      const stage = frame.stage
       frame.stage = undefined
+      this.remove(stage)
     }
+    if (wasScheduled) this.scheduleNext()
   }
 
   scheduleNext(): void {
@@ -286,15 +336,24 @@ export class PreparedPresentation {
     const stage = frame.stage
     if (!stage || !this._stagedCanvases.has(stage) || this._destroyed) return
 
+    this._stageFrames.set(stage, frame)
     if (!frame.committed) {
       this.host.committed(frame)
     }
+
+    const scheduled = this._scheduledPreparedFrame
+    if (scheduled && scheduled !== frame) {
+      for (const animation of scheduled.animations ?? []) this._cancelTrackedAnimation(animation)
+      scheduled.animations = undefined
+      scheduled.scheduled = false
+      if (scheduled.stage) this._stageDisplayTimes.delete(scheduled.stage)
+    }
+    this._scheduledPreparedFrame = null
 
     for (const animation of frame.animations ?? []) this._cancelTrackedAnimation(animation)
     frame.animations = undefined
     frame.scheduled = false
     frame.committed = true
-    if (this._scheduledPreparedFrame === frame) this._scheduledPreparedFrame = null
 
     this._cancelElementAnimations(this._canvas)
     this._setBaseOpacity('0')
@@ -311,6 +370,7 @@ export class PreparedPresentation {
       if (shouldRetire) {
         this.remove(candidate)
       } else {
+        this._stageDisplayTimes.delete(candidate)
         this._setStageOpacity(candidate, '0')
       }
     }
@@ -323,6 +383,7 @@ export class PreparedPresentation {
     frame.targetDisplayTime = targetDisplayTime
     if (
       !stage ||
+      !this._stagedCanvases.has(stage) ||
       !frame.ready ||
       frame.scheduled ||
       frame.committed ||
@@ -338,7 +399,6 @@ export class PreparedPresentation {
     // cancel the only animation capable of hiding its predecessor. Future and
     // unscheduled stages are hidden too, but retained for their own later show.
     const previousStages = [...this._stagedCanvases].filter((candidate) => candidate !== stage)
-    this._stageDisplayTimes.set(stage, targetDisplayTime)
 
     const performanceTime = this.host.now()
     const compositorSwapTime = targetDisplayTime - compositorScheduleLeadMs(this.host.refreshInterval())
@@ -365,8 +425,14 @@ export class PreparedPresentation {
       this._trackAnimation(stage, showAnimation)
       for (const layer of hiddenLayers) {
         const hideAnimation = layer.animate([{ opacity: '1' }, { opacity: '0' }], animationOptions)
-        this._trackAnimation(layer, hideAnimation)
-        hideAnimations.push(hideAnimation)
+        if (hideAnimation) {
+          this._trackAnimation(layer, hideAnimation)
+          hideAnimations.push(hideAnimation)
+        }
+      }
+      if (sharedStartTime != null) {
+        showAnimation.startTime = sharedStartTime
+        for (const animation of hideAnimations) animation.startTime = sharedStartTime
       }
     } catch {
       if (showAnimation) this._cancelTrackedAnimation(showAnimation)
@@ -374,11 +440,8 @@ export class PreparedPresentation {
       return
     }
 
-    if (sharedStartTime != null) {
-      showAnimation.startTime = sharedStartTime
-      for (const animation of hideAnimations) animation.startTime = sharedStartTime
-    }
-
+    this._stageDisplayTimes.set(stage, targetDisplayTime)
+    this._stageFrames.set(stage, frame)
     frame.scheduled = true
     this._scheduledPreparedFrame = frame
     const swapAnimations = [showAnimation, ...hideAnimations]
@@ -405,7 +468,10 @@ export class PreparedPresentation {
         releaseSwapAnimations()
         if (this._scheduledPreparedFrame === frame) this._scheduledPreparedFrame = null
         frame.scheduled = false
-        if (!frame.committed) this.scheduleNext()
+        if (!frame.committed) {
+          this._stageDisplayTimes.delete(stage)
+          this.scheduleNext()
+        }
       }
     )
   }
@@ -423,12 +489,14 @@ export class PreparedPresentation {
         }
       }
     }
+    if (preservedStage && !preservedStage.isConnected) preservedStage = null
     const preservedFrameIndex = preservedStage ? this._stageFrameIndices.get(preservedStage) : undefined
     const preservedDisplayTime = preservedStage ? this._stageDisplayTimes.get(preservedStage) : undefined
+    const preservedFrame = preservedStage ? this._stageFrames.get(preservedStage) : undefined
 
     this._scheduledPreparedFrame = null
-    for (const frame of this._preparedFrames.values()) {
-      if (frame.stage === preservedStage) {
+    for (const frame of [...this._preparedFrames.values()]) {
+      if (preservedStage !== null && frame.stage === preservedStage) {
         for (const animation of frame.animations ?? []) this._cancelTrackedAnimation(animation)
         frame.animations = undefined
         frame.scheduled = false
@@ -445,17 +513,20 @@ export class PreparedPresentation {
     this._stagedCanvases.clear()
     this._stageFrameIndices.clear()
     this._stageDisplayTimes.clear()
+    this._stageFrames.clear()
     this._cancelElementAnimations(this._canvas)
-    if (preservedStage?.isConnected) {
+    if (preservedStage) {
       this._cancelElementAnimations(preservedStage)
       this._setStageOpacity(preservedStage, '1')
       this._stagedCanvases.add(preservedStage)
       if (preservedFrameIndex != null) this._stageFrameIndices.set(preservedStage, preservedFrameIndex)
       if (preservedDisplayTime != null) this._stageDisplayTimes.set(preservedStage, preservedDisplayTime)
+      if (preservedFrame && preservedFrame.stage === preservedStage) {
+        this._stageFrames.set(preservedStage, preservedFrame)
+      }
       this._setBaseOpacity('0')
       this._committedStage = preservedStage
     } else {
-      if (preservedStage) this.remove(preservedStage)
       this._committedStage = null
       this._setBaseOpacity('1')
     }

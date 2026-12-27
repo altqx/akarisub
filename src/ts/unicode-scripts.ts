@@ -47,8 +47,7 @@ const SCRIPT_RANGES: readonly ScriptRange[] = [
   [0x1000, 0x109f, 'mymr'],
   [0x10a0, 0x10ff, 'geor'],
   [0x1100, 0x11ff, 'hang'],
-  [0x1200, 0x137f, 'ethi'],
-  [0x13a0, 0x13ff, 'ethi'],
+  [0x1200, 0x139f, 'ethi'],
   [0x1780, 0x17ff, 'khmr'],
   [0x1ab0, 0x1aff, 'latn'],
   [0x1c80, 0x1c8f, 'cyrl'],
@@ -72,7 +71,7 @@ const SCRIPT_RANGES: readonly ScriptRange[] = [
   [0xac00, 0xd7af, 'hang'],
   [0xf900, 0xfaff, 'hani'],
   [0xfb50, 0xfdff, 'arab'],
-  [0xfe70, 0xfeff, 'arab'],
+  [0xfe70, 0xfefc, 'arab'],
   [0xff65, 0xff9f, 'kana'],
   [0x20000, 0x2a6df, 'hani'],
   [0x2a700, 0x2b73f, 'hani'],
@@ -135,7 +134,7 @@ const SCRIPT_ALIAS_TABLE: Record<string, readonly UnicodeScript[]> = {
 
 const UNICODE_RANGE_TOKEN = /U\+([0-9A-Fa-f?]+)(?:-([0-9A-Fa-f?]+))?/gi
 const MAX_UNICODE_RANGE_CACHE = 4096
-const unicodeRangeCache = new Map<string, UnicodeRange[]>()
+const unicodeRangeCache = new Map<string, readonly UnicodeRange[]>()
 
 const parseHexWildcard = (token: string, wildcardNibble: number): number => {
   let value = 0
@@ -159,7 +158,7 @@ const parseHexWildcard = (token: string, wildcardNibble: number): number => {
 }
 
 /** Expand CSS `unicode-range` into sorted, merged inclusive codepoint ranges (cached). */
-export const parseUnicodeRange = (value: string): UnicodeRange[] => {
+export const parseUnicodeRange = (value: string): readonly UnicodeRange[] => {
   const cached = unicodeRangeCache.get(value)
   if (cached) return cached
 
@@ -193,12 +192,17 @@ export const parseUnicodeRange = (value: string): UnicodeRange[] => {
     ranges = merged
   }
 
+  for (let i = 0; i < ranges.length; i++) {
+    Object.freeze(ranges[i])
+  }
+  const frozen = Object.freeze(ranges)
+
   if (unicodeRangeCache.size >= MAX_UNICODE_RANGE_CACHE) {
     const oldest = unicodeRangeCache.keys().next().value
     if (oldest !== undefined) unicodeRangeCache.delete(oldest)
   }
-  unicodeRangeCache.set(value, ranges)
-  return ranges
+  unicodeRangeCache.set(value, frozen)
+  return frozen
 }
 
 const scriptAt = (codepoint: number): UnicodeScript | null => {
@@ -268,6 +272,11 @@ export class CodepointIndex {
     let maxCp = this.maxCp
     let hasAny = this.hasAny
     let hasLatn = scripts ? scripts.has('latn') : true
+    let hasHani = scripts ? scripts.has('hani') : true
+    let hasHira = scripts ? scripts.has('hira') : true
+    let hasKana = scripts ? scripts.has('kana') : true
+    let hasHang = scripts ? scripts.has('hang') : true
+    let prevScriptCp = -1
     let noMoreCloseBrace = false
     let astral = this.astral
 
@@ -307,9 +316,13 @@ export class CodepointIndex {
             if (cp < minCp) minCp = cp
             if (cp > maxCp) maxCp = cp
             hasAny = true
-            if (scripts) {
-              const script = scriptAt(cp)
-              if (script) scripts.add(script)
+          }
+          if (scripts && cp !== prevScriptCp) {
+            prevScriptCp = cp
+            const script = scriptAt(cp)
+            if (script) {
+              if (script === 'hani') hasHani = true
+              scripts.add(script)
             }
           }
           continue
@@ -324,18 +337,42 @@ export class CodepointIndex {
         if (c < minCp) minCp = c
         if (c > maxCp) maxCp = c
         hasAny = true
-        if (scripts) {
-          if (c <= 0x024f) {
-            if (!hasLatn) {
-              hasLatn = true
-              scripts.add('latn')
-            }
-          } else {
-            const script = fastScriptAtBmp(c)
-            if (script) {
-              if (script === 'latn') hasLatn = true
-              scripts.add(script)
-            }
+      }
+      if (scripts) {
+        if (c <= 0x024f) {
+          if (!hasLatn) {
+            hasLatn = true
+            scripts.add('latn')
+          }
+        } else if (c >= 0x4e00 && c <= 0x9fff) {
+          if (!hasHani) {
+            hasHani = true
+            scripts.add('hani')
+          }
+        } else if (c >= 0x3040 && c <= 0x309f) {
+          if (!hasHira) {
+            hasHira = true
+            scripts.add('hira')
+          }
+        } else if (c >= 0x30a0 && c <= 0x30ff) {
+          if (!hasKana) {
+            hasKana = true
+            scripts.add('kana')
+          }
+        } else if (c >= 0xac00 && c <= 0xd7af) {
+          if (!hasHang) {
+            hasHang = true
+            scripts.add('hang')
+          }
+        } else if (c !== prevScriptCp) {
+          prevScriptCp = c
+          const script = scriptAt(c)
+          if (script) {
+            if (script === 'latn') hasLatn = true
+            else if (script === 'hani') hasHani = true
+            else if (script === 'kana') hasKana = true
+            else if (script === 'hang') hasHang = true
+            scripts.add(script)
           }
         }
       }

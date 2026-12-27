@@ -57,7 +57,7 @@ export const estimateRefreshIntervalMs = (
   samples: readonly number[],
   fallbackMs: number = 1000 / 60
 ): number => {
-  const valid = samples.filter((sample) => Number.isFinite(sample) && sample >= 3 && sample <= 50)
+  const valid = samples.filter((sample) => Number.isFinite(sample) && sample >= 2 && sample <= 50)
   if (valid.length < 4) return fallbackMs
 
   valid.sort((left, right) => left - right)
@@ -232,7 +232,7 @@ export const selectRenderMediaTime = (
   mediaTime: number,
   predictedMediaTime: number,
   _isPaused: boolean
-): number => (frameTimes ? snapToSubtitleTimeline(frameTimes, mediaTime) : predictedMediaTime)
+): number => (frameTimes && frameTimes.length > 0 ? snapToSubtitleTimeline(frameTimes, mediaTime) : predictedMediaTime)
 
 export const isStalePresentation = (presentationId: number | undefined, latestPresentationId: number): boolean =>
   presentationId != null && presentationId < latestPresentationId
