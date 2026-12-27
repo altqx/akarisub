@@ -24,7 +24,7 @@ const bytesOf = (size: number, fill = 7): Uint8Array => new Uint8Array(size).fil
 
 const patternedBytes = (size: number, seed = 1): Uint8Array => {
   const buf = new Uint8Array(size)
-  for (let i = 0; i < size; i++) buf[i] = (i * 31 + seed) & 0xff
+  for (let i = 0; i < size; i++) buf[i] = (i * 31 + (i >> 8) * 17 + (i >> 16) * 53 + seed) & 0xff
   return buf
 }
 
