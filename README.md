@@ -65,7 +65,7 @@ Measured in real Chromium 159 (WebGPU/WebGL2 HW + `--disable-gpu` SW) and Emscri
 | **Cue index & streaming:** 10k `createEvent` / 250k empty-gap frames | `755 ms` / `261 ms` | **`42.3 ms` / `22.0 ms`** | **17.8× / 11.9× E2E** (`717×–1,610×` index lookup) |
 | **Bulk `getEvents()` & `[Fonts]`:** 50k–200k events / 20 MiB `[Fonts]` | `179–439 ms` / `471 ms` | **`12–36 ms` / `42.9 ms`** | **12.2×–14.9× / 11.0× faster** (`181×` `fixPlayRes`) |
 | **Scheduling & resize:** 100 paused seeks / 60 Hz resize storm | `1,141 ms` / `96.8%` discarded | **`31 ms` / `0%` discarded** | **36.8× faster seeks / 9.8× fewer resize renders** |
-| **Bundled `altqx/libass` (merged `92538c3`):** caches, atlas, fonts, culling | pre-v2.0 fork | **13×–487× across workloads** | See [altqx/libass README](https://github.com/altqx/libass#about-this-fork) |
+| **Bundled `altqx/libass` (merged `e575286`):** caches, atlas, fonts, culling | pre-v2.0 fork | **13×–487× across workloads** | See [altqx/libass README](https://github.com/altqx/libass#about-this-fork) |
 
 ## Installation
 
