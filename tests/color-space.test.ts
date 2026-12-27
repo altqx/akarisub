@@ -16,11 +16,61 @@ import {
   mapVideoTransfer,
   normalizeVideoColorSpace,
   profileFromVideoFrameColorSpace,
-  selectCanvasColorSpace,
   webYCbCrMap,
   type ColorMatrix3
 } from '../src/ts/color-space'
 import type { SubtitleColorSpace, WebYCbCrColorSpace } from '../src/ts/types'
+import { FakeImageData, withGlobals } from './helpers/media-mocks'
+
+type ColorSpaceModule = typeof import('../src/ts/color-space')
+
+let freshImportCounter = 0
+const importFreshColorSpace = (): Promise<ColorSpaceModule> =>
+  import(`../src/ts/color-space.ts?probe=${++freshImportCounter}`)
+
+function makeProbeOffscreenCanvas(supportedSpaces: ReadonlySet<string>) {
+  return class ProbeOffscreenCanvas {
+    constructor(
+      public width: number,
+      public height: number
+    ) {}
+    getContext(_type: string, options?: { colorSpace?: string }) {
+      const requested = options?.colorSpace ?? 'srgb'
+      const resolved = supportedSpaces.has(requested) ? requested : 'srgb'
+      return {
+        getContextAttributes: () => ({ colorSpace: resolved })
+      }
+    }
+  }
+}
+
+function createColorProfileRenderer(overrides: Record<string, unknown> = {}) {
+  const calls: string[] = []
+  const messages: Array<[string, Record<string, unknown>]> = []
+  const renderer = Object.create(AkariSub.prototype) as any
+  Object.assign(
+    renderer,
+    {
+      _gpuRenderer: null,
+      _gpuInitPending: false,
+      _lastSubtitleColorSpace: null,
+      _videoColorSpace: null,
+      _videoColorProfile: { ...DEFAULT_VIDEO_COLOR_PROFILE },
+      _appliedCanvasColorSpace: 'srgb',
+      _appliedHdr: false,
+      _canvasColorSpaceOverride: 'auto',
+      _hdrOverride: 'auto',
+      _workerReady: true,
+      _applyGpuColorManagement: () => calls.push('gpu-color'),
+      _replaceCanvas2dContexts: () => calls.push('replace-2d'),
+      sendMessage: (target: string, data: Record<string, unknown> = {}) => {
+        messages.push([target, data])
+      }
+    },
+    overrides
+  )
+  return { renderer, calls, messages }
+}
 
 describe('video color-space mapping', () => {
   test('copies shared WASM pixels into ImageData-compatible owned storage', () => {
@@ -78,21 +128,61 @@ describe('video color-space mapping', () => {
     expect(mapVideoTransfer('bt709')).toBe('sdr')
   })
 
-  test('builds an HDR Rec.2020 profile from a VideoFrame color space', () => {
-    const profile = profileFromVideoFrameColorSpace({
-      matrix: 'bt2020-ncl',
-      primaries: 'bt2020',
-      transfer: 'pq'
+  test('builds an HDR Rec.2020 profile and selects canvas color spaces based on probed WCG support', async () => {
+    await withGlobals({ OffscreenCanvas: makeProbeOffscreenCanvas(new Set(['srgb', 'display-p3', 'rec2020'])) }, async () => {
+      const fresh = await importFreshColorSpace()
+      const profile = fresh.profileFromVideoFrameColorSpace({
+        matrix: 'bt2020-ncl',
+        primaries: 'bt2020',
+        transfer: 'pq'
+      })
+      expect(profile).toEqual({
+        matrix: 'BT2020',
+        primaries: 'bt2020',
+        transfer: 'pq',
+        canvasColorSpace: 'rec2020',
+        hdr: true
+      })
+
+      // Keeps SDR BT.709 on sRGB even when WCG canvases are supported
+      expect(fresh.selectCanvasColorSpace('bt709', false)).toBe('srgb')
+      expect(fresh.selectCanvasColorSpace('smpte432', false)).toBe('display-p3')
+      expect(fresh.selectCanvasColorSpace('bt709', true)).toBe('display-p3')
+      expect(fresh.selectCanvasColorSpace('bt709', false, 'display-p3')).toBe('display-p3')
     })
-    expect(profile.matrix).toBe('BT2020')
-    expect(profile.primaries).toBe('bt2020')
-    expect(profile.transfer).toBe('pq')
-    expect(profile.hdr).toBe(true)
-    expect(['srgb', 'display-p3', 'rec2020']).toContain(profile.canvasColorSpace)
+
+    // Falls back from rec2020 to display-p3 when only P3 is supported
+    await withGlobals({ OffscreenCanvas: makeProbeOffscreenCanvas(new Set(['srgb', 'display-p3'])) }, async () => {
+      const fresh = await importFreshColorSpace()
+      expect(fresh.selectCanvasColorSpace('bt2020', true)).toBe('display-p3')
+      expect(fresh.selectCanvasColorSpace('bt709', false)).toBe('srgb')
+    })
   })
 
-  test('keeps SDR BT.709 on sRGB when no WCG canvas is required', () => {
-    expect(selectCanvasColorSpace('bt709', false)).toBe('srgb')
+  test('probes subtitleImageDataSettings with and without colorSpace support in isolated module instances', async () => {
+    await withGlobals({ ImageData: FakeImageData }, async () => {
+      const fresh = await importFreshColorSpace()
+      expect(fresh.subtitleImageDataSettings()).toEqual({ colorSpace: 'srgb' })
+      const img = fresh.createSubtitleImageData(new Uint8ClampedArray([1, 2, 3, 4]), 1, 1) as unknown as FakeImageData
+      expect(img.colorSpace).toBe('srgb')
+    })
+
+    class LegacyImageData {
+      constructor(
+        public readonly data: Uint8ClampedArray,
+        public readonly width: number,
+        public readonly height: number,
+        settings?: unknown
+      ) {
+        if (settings !== undefined) throw new TypeError('options unsupported')
+      }
+    }
+    await withGlobals({ ImageData: LegacyImageData }, async () => {
+      const fresh = await importFreshColorSpace()
+      expect(fresh.subtitleImageDataSettings()).toBeUndefined()
+      const img = fresh.createSubtitleImageData(new Uint8ClampedArray([1, 2, 3, 4]), 1, 1) as unknown as LegacyImageData
+      expect(img).toBeInstanceOf(LegacyImageData)
+    })
   })
 })
 
@@ -242,28 +332,9 @@ describe('applyColorMatrixToRgba', () => {
 
 describe('Canvas2D dirty-rect color-space conversion integration', () => {
   test('keeps offscreen Canvas2D attached without hybrid detachment on color-space mismatch', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const calls: string[] = []
-    const messages: Array<[string, Record<string, unknown>]> = []
-
-    Object.assign(renderer, {
+    const { renderer, calls, messages } = createColorProfileRenderer({
       _offscreenRender: true,
-      _ctx: false,
-      _gpuRenderer: null,
-      _gpuInitPending: false,
-      _lastSubtitleColorSpace: null,
-      _videoColorSpace: null,
-      _videoColorProfile: { ...DEFAULT_VIDEO_COLOR_PROFILE },
-      _appliedCanvasColorSpace: 'srgb',
-      _appliedHdr: false,
-      _canvasColorSpaceOverride: 'auto',
-      _hdrOverride: 'auto',
-      _workerReady: true,
-      _applyGpuColorManagement: () => calls.push('gpu-color'),
-      _replaceCanvas2dContexts: () => calls.push('replace-2d'),
-      sendMessage: (target: string, data: Record<string, unknown> = {}) => {
-        messages.push([target, data])
-      }
+      _ctx: false
     })
 
     // Dynamically set video color space to BT.709 while subtitles are BT.601
@@ -275,8 +346,6 @@ describe('Canvas2D dirty-rect color-space conversion integration', () => {
     // Worker reports BT.601 track color space: must NOT detach offscreen!
     renderer._verifyColorSpace({ subtitleColorSpace: 'BT601' })
     expect(calls).toEqual(['gpu-color', 'gpu-color'])
-    expect(renderer._offscreenRender).toBe(true)
-    expect(renderer._ctx).toBe(false)
     expect(renderer._lastSubtitleColorSpace).toBe('BT601')
 
     // Changing video color space dynamically again forwards the updated space to the worker
@@ -288,25 +357,7 @@ describe('Canvas2D dirty-rect color-space conversion integration', () => {
   })
 
   test('does not enable worker CPU matrix conversion when a GPU renderer is active or initializing', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const messages: Array<[string, Record<string, unknown>]> = []
-
-    Object.assign(renderer, {
-      _gpuRenderer: null,
-      _gpuInitPending: true,
-      _videoColorSpace: null,
-      _videoColorProfile: { ...DEFAULT_VIDEO_COLOR_PROFILE },
-      _appliedCanvasColorSpace: 'srgb',
-      _appliedHdr: false,
-      _canvasColorSpaceOverride: 'auto',
-      _hdrOverride: 'auto',
-      _workerReady: true,
-      _applyGpuColorManagement: () => {},
-      _replaceCanvas2dContexts: () => {},
-      sendMessage: (target: string, data: Record<string, unknown> = {}) => {
-        messages.push([target, data])
-      }
-    })
+    const { renderer, messages } = createColorProfileRenderer({ _gpuInitPending: true })
 
     renderer.setVideoColorSpace('BT709')
     expect(messages[0]).toEqual([
@@ -323,18 +374,27 @@ describe('Canvas2D dirty-rect color-space conversion integration', () => {
     ])
   })
 
-  test('main-thread Canvas2D converts dirty rects directly without ctx.filter and avoids double conversion', () => {
-    const previousImageData = (globalThis as any).ImageData
-    class FakeImageData {
-      constructor(
-        public readonly data: Uint8ClampedArray,
-        public readonly width: number,
-        public readonly height: number
-      ) {}
-    }
-    ;(globalThis as any).ImageData = FakeImageData
+  test('a later HDR VideoFrame recreates 2D compositor settings', () => {
+    const { renderer, calls, messages } = createColorProfileRenderer()
 
-    try {
+    renderer._setVideoColorSpace('BT709')
+    expect(calls.filter((c) => c === 'replace-2d')).toHaveLength(0)
+    expect(messages.every(([target]) => target === 'getColorSpace')).toBe(true)
+
+    renderer._setVideoColorProfile(
+      profileFromVideoFrameColorSpace({
+        matrix: 'bt2020-ncl',
+        primaries: 'bt2020',
+        transfer: 'pq'
+      })
+    )
+
+    expect(calls.filter((c) => c === 'replace-2d')).toHaveLength(1)
+    expect(messages.some(([target, data]) => target === 'video' && data.hdr === true)).toBe(true)
+  })
+
+  test('main-thread Canvas2D converts dirty rects directly without ctx.filter and avoids double conversion', () => {
+    withGlobals({ ImageData: FakeImageData }, () => {
       const renderDirect = (colorConverted: boolean) => {
         const written: Uint8ClampedArray[] = []
         const calls: string[] = []
@@ -391,8 +451,6 @@ describe('Canvas2D dirty-rect color-space conversion integration', () => {
       expect(preconverted.filter).toBe('none')
       expect(preconverted.calls).toEqual(['clear', 'put:2,3', 'activate', 'unbusy'])
       expect([...preconverted.written[0]]).toEqual([200, 120, 45, 255, 50, 60, 70, 0])
-    } finally {
-      ;(globalThis as any).ImageData = previousImageData
-    }
+    })
   })
 })

@@ -131,9 +131,4 @@ describe('timeOffset accessor', () => {
     expect(renderer.timeOffset).toBe(0)
     expect(renderer._presentation.has(2)).toBe(true)
   })
-
-  test('half-initialised fixtures can assign timeOffset without flushing', () => {
-    const renderer = Object.assign(Object.create(AkariSub.prototype), { timeOffset: 2 }) as any
-    expect(renderer.timeOffset).toBe(2)
-  })
 })

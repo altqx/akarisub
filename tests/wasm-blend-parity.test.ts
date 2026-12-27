@@ -1,80 +1,31 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { withGlobals } from './helpers/media-mocks'
+import {
+  WASM_PATHS,
+  createWasmInstance,
+  hasBuiltWasm,
+  loadStWasm,
+  loadTrackMem,
+  maxPixelDiff,
+  type LoadedWasm
+} from './helpers/wasm-harness'
 
-const ROOT_DIR = resolve(import.meta.dir, '..')
-const PKG_DIR = join(ROOT_DIR, 'pkg')
-const ST_JS = join(PKG_DIR, 'akarisub.js')
-const ST_WASM = join(PKG_DIR, 'akarisub.wasm')
-const MT_JS = join(PKG_DIR, 'akarisub-mt.js')
-const MT_WASM = join(PKG_DIR, 'akarisub-mt.wasm')
-const FONT_PATH = join(ROOT_DIR, 'assets/default.woff2')
 const CHROMIUM_BIN = '/usr/bin/chromium'
 
-const hasStWasm = existsSync(ST_JS) && existsSync(ST_WASM) && existsSync(FONT_PATH)
-const hasMtChromium = hasStWasm && existsSync(MT_JS) && existsSync(MT_WASM) && existsSync(CHROMIUM_BIN)
+const hasStWasm = hasBuiltWasm('st')
+const hasMtChromium = hasBuiltWasm('mt') && existsSync(CHROMIUM_BIN)
 
-interface LoadedWasm {
-  Module: Record<string, (...args: number[]) => number>
-  getHeapU8: () => Uint8Array
-  getHeap32: () => Int32Array
-}
+const loadStWasmIsolated = (): Promise<LoadedWasm> =>
+  withGlobals({ self: globalThis, location: { href: 'http://localhost/worker.js' } }, () => loadStWasm())
 
-async function loadStWasm(): Promise<LoadedWasm> {
-  const g = globalThis as Record<string, unknown>
-  g.self = globalThis
-  if (!g.location) {
-    g.location = { href: 'http://localhost/worker.js' }
+function fnv1aHash(bytes: Uint8Array): number {
+  let hash = 2166136261 >>> 0
+  for (let i = 0; i < bytes.length; i++) {
+    hash ^= bytes[i]
+    hash = Math.imul(hash, 16777619) >>> 0
   }
-  const wasmBytes = readFileSync(ST_WASM)
-  const origFetch = globalThis.fetch
-  globalThis.fetch = (async () =>
-    new Response(wasmBytes, { headers: { 'content-type': 'application/wasm' } })) as unknown as typeof fetch
-  try {
-    const factory = (await import(ST_JS)).default as (
-      opts?: Record<string, unknown>
-    ) => Promise<Record<string, (...args: number[]) => number>>
-    const Module = await factory({})
-    const mem = g.wasmMemory as WebAssembly.Memory
-    return {
-      Module,
-      getHeapU8: () => new Uint8Array(mem.buffer),
-      getHeap32: () => new Int32Array(mem.buffer)
-    }
-  } finally {
-    globalThis.fetch = origFetch
-  }
-}
-
-function allocCString(loaded: LoadedWasm, str: string): number {
-  const encoded = new TextEncoder().encode(str)
-  const ptr = loaded.Module._malloc(encoded.length + 1)
-  const heap = loaded.getHeapU8()
-  heap.set(encoded, ptr)
-  heap[ptr + encoded.length] = 0
-  return ptr
-}
-
-function createInstance(loaded: LoadedWasm, width: number, height: number): number {
-  const fontBytes = new Uint8Array(readFileSync(FONT_PATH))
-  const fontFamilyPtr = allocCString(loaded, 'Liberation Sans')
-  const handle = loaded.Module._akarisub_create(width, height, fontFamilyPtr, 0)
-  loaded.Module._free(fontFamilyPtr)
-
-  const fontDataPtr = loaded.Module._malloc(fontBytes.length)
-  loaded.getHeapU8().set(fontBytes, fontDataPtr)
-  const fontNamePtr = allocCString(loaded, 'default.woff2')
-  const accepted = loaded.Module._akarisub_add_font(handle, fontNamePtr, fontDataPtr, fontBytes.length)
-  loaded.Module._free(fontNamePtr)
-  expect(accepted).toBe(1)
-  loaded.Module._akarisub_reload_fonts(handle)
-  return handle
-}
-
-function loadTrack(loaded: LoadedWasm, handle: number, ass: string): void {
-  const ptr = allocCString(loaded, ass)
-  loaded.Module._akarisub_create_track_mem(handle, ptr)
-  loaded.Module._free(ptr)
+  return hash >>> 0
 }
 
 function renderBlendCanvas(
@@ -83,7 +34,7 @@ function renderBlendCanvas(
   tm: number,
   width: number,
   height: number
-): Uint8Array {
+): { canvas: Uint8Array; maxPartArea: number } {
   const maxItems = 3 + 16 * 5
   const outPtr = loaded.Module._malloc(maxItems * 4)
   try {
@@ -92,6 +43,7 @@ function renderBlendCanvas(
     const heapU8 = loaded.getHeapU8()
     const base = outPtr >> 2
     const canvas = new Uint8Array(width * height * 4)
+    let maxPartArea = 0
     for (let i = 0; i < written; i++) {
       const p = base + 3 + i * 5
       const x = heap32[p]
@@ -99,13 +51,14 @@ function renderBlendCanvas(
       const w = heap32[p + 2]
       const h = heap32[p + 3]
       const imgPtr = heap32[p + 4] >>> 0
+      if (w * h > maxPartArea) maxPartArea = w * h
       for (let row = 0; row < h; row++) {
         const srcOff = imgPtr + row * w * 4
         const dstOff = ((y + row) * width + x) * 4
         canvas.set(heapU8.subarray(srcOff, srcOff + w * 4), dstOff)
       }
     }
-    return canvas
+    return { canvas, maxPartArea }
   } finally {
     loaded.Module._free(outPtr)
   }
@@ -118,7 +71,13 @@ function renderReferenceFromRaw(
   tm: number,
   width: number,
   height: number
-): { canvas: Uint8Array; smallCount: number; largeCount: number } {
+): {
+  canvas: Uint8Array
+  smallCount: number
+  largeCount: number
+  subThresholdCount: number
+  minSubThresholdPartIdx: number
+} {
   const maxItems = 3 + 4096 * 8
   const outPtr = loaded.Module._malloc(maxItems * 4)
   try {
@@ -131,6 +90,10 @@ function renderReferenceFromRaw(
     const INV_255 = Math.fround(1 / 255)
     let smallCount = 0
     let largeCount = 0
+    let minLeft = width
+    let minTop = height
+    let maxRight = -1
+    let maxBottom = -1
 
     for (let i = 0; i < written; i++) {
       const p = base + 3 + i * 8
@@ -152,6 +115,11 @@ function renderReferenceFromRaw(
       const rw = right - left + 1
       const rh = bottom - top + 1
       if (rw <= 0 || rh <= 0) continue
+
+      if (left < minLeft) minLeft = left
+      if (top < minTop) minTop = top
+      if (right > maxRight) maxRight = right
+      if (bottom > maxBottom) maxBottom = bottom
 
       if (rw * rh < 512) smallCount++
       else largeCount++
@@ -184,6 +152,9 @@ function renderReferenceFromRaw(
     const canvas = new Uint8Array(width * height * 4)
     const MIN_ALPHA_THRESHOLD = Math.fround(0.5 / 255)
     const clampU8 = (v: number): number => (v <= 0 ? 0 : v >= 255 ? 255 : v)
+    const partW = maxRight >= minLeft ? maxRight - minLeft + 1 : 0
+    let subThresholdCount = 0
+    let minSubThresholdPartIdx = Number.POSITIVE_INFINITY
     const totalPixels = width * height
     for (let i = 0; i < totalPixels; i++) {
       const idx = i << 2
@@ -200,21 +171,19 @@ function renderReferenceFromRaw(
           Math.trunc(Math.fround(Math.fround(Math.fround(scratch[idx + 2] * invAlpha) * 255) + 0.5))
         )
         canvas[idx + 3] = clampU8(Math.trunc(Math.fround(Math.fround(alpha * 255) + 0.5)))
+      } else if (alpha > 0 && partW > 0) {
+        subThresholdCount++
+        const px = i % width
+        const py = Math.floor(i / width)
+        const partIdx = (py - minTop) * partW + (px - minLeft)
+        if (partIdx < minSubThresholdPartIdx) minSubThresholdPartIdx = partIdx
       }
     }
 
-    return { canvas, smallCount, largeCount }
+    return { canvas, smallCount, largeCount, subThresholdCount, minSubThresholdPartIdx }
   } finally {
     loaded.Module._free(outPtr)
   }
-}
-
-function countByteDiffs(a: Uint8Array, b: Uint8Array): number {
-  let diffs = 0
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) diffs++
-  }
-  return diffs
 }
 
 const MIXED_AND_REUSE_ASS = `[Script Info]
@@ -239,18 +208,18 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Tiny,,0,0,0,,{\\an7\\pos(20,20)}D0
 Dialogue: 0,0:00:01.00,0:00:02.00,Tiny,,0,0,0,,{\\an7\\pos(300,170)}D1
 Dialogue: 0,0:00:01.00,0:00:02.00,Tiny,,0,0,0,,{\\an7\\pos(590,330)}D2
 Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\an5\\pos(320,180)\\blur10\\1a&HFE&}FAINT
-Dialogue: 0,0:00:03.00,0:00:04.00,Tiny,,0,0,0,,{\\an7\\pos(120,100)}AFTER FAINT`
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\an5\\pos(320,180)\\blur10\\1a&HFE&}AFTER`
 
 describe('WASM renderBlendPart parity and MT dispatch safety', () => {
   test.skipIf(!hasStWasm)(
     'matches float32 reference bit-exactly on small (<512 px), large (>=512 px), diagonal, and reused frames',
     async () => {
-      const loaded = await loadStWasm()
+      const loaded = await loadStWasmIsolated()
       const width = 640
       const height = 360
-      const handle = createInstance(loaded, width, height)
+      const handle = createWasmInstance(loaded, width, height)
       try {
-        loadTrack(loaded, handle, MIXED_AND_REUSE_ASS)
+        loadTrackMem(loaded, handle, MIXED_AND_REUSE_ASS)
 
         // ST build clamps blend threads safely to 1 regardless of requested value.
         for (const requested of [4, 1, 8, 0, -2]) {
@@ -263,25 +232,28 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
         expect(refMixed.smallCount).toBeGreaterThan(0)
         expect(refMixed.largeCount).toBeGreaterThan(0)
         const blendMixed = renderBlendCanvas(loaded, handle, 0.5, width, height)
-        expect(countByteDiffs(blendMixed, refMixed.canvas)).toBe(0)
+        expect(maxPixelDiff(blendMixed.canvas, refMixed.canvas)).toBe(0)
 
         // Frame 1.5s: sparse diagonal frame after full-width blur (verifies dirty-row zero-on-read)
         for (const adaptive of [0, 1]) {
           loaded.Module._akarisub_set_adaptive_blend_layouts(handle, adaptive)
           const refDiag = renderReferenceFromRaw(loaded, handle, 1.5, width, height)
           const blendDiag = renderBlendCanvas(loaded, handle, 1.5, width, height)
-          expect(countByteDiffs(blendDiag, refDiag.canvas)).toBe(0)
+          expect(maxPixelDiff(blendDiag.canvas, refDiag.canvas)).toBe(0)
         }
         loaded.Module._akarisub_set_adaptive_blend_layouts(handle, 0)
 
-        // Frame 2.5s (sub-threshold low alpha) followed by 3.5s (ensures low-alpha scratch is zeroed)
+        // Frame 2.5s (sub-threshold low alpha) followed by 3.5s whose part overlaps Frame 2.5s's
+        // sub-threshold flat scratch indices, catching any missing low-alpha scratch zeroing.
         const refFaint = renderReferenceFromRaw(loaded, handle, 2.5, width, height)
+        expect(refFaint.subThresholdCount).toBeGreaterThan(0)
         const blendFaint = renderBlendCanvas(loaded, handle, 2.5, width, height)
-        expect(countByteDiffs(blendFaint, refFaint.canvas)).toBe(0)
+        expect(maxPixelDiff(blendFaint.canvas, refFaint.canvas)).toBe(0)
 
         const refAfter = renderReferenceFromRaw(loaded, handle, 3.5, width, height)
         const blendAfter = renderBlendCanvas(loaded, handle, 3.5, width, height)
-        expect(countByteDiffs(blendAfter, refAfter.canvas)).toBe(0)
+        expect(blendAfter.maxPartArea).toBeGreaterThan(refFaint.minSubThresholdPartIdx)
+        expect(maxPixelDiff(blendAfter.canvas, refAfter.canvas)).toBe(0)
       } finally {
         loaded.Module._akarisub_destroy(handle)
       }
@@ -291,6 +263,23 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
   test.skipIf(!hasMtChromium)(
     'safely toggles MT pool threads across raw, atlas, and blend renders with bit-exact parity',
     async () => {
+      // If ST WASM is also built, compute reference blend hashes for cross-build parity.
+      let stExpectedHashes: { h05: number; h15: number } | null = null
+      if (hasStWasm) {
+        const stLoaded = await loadStWasmIsolated()
+        const stHandle = createWasmInstance(stLoaded, 640, 360)
+        try {
+          loadTrackMem(stLoaded, stHandle, MIXED_AND_REUSE_ASS)
+          stLoaded.Module._akarisub_set_adaptive_blend_layouts(stHandle, 1)
+          stExpectedHashes = {
+            h05: fnv1aHash(renderBlendCanvas(stLoaded, stHandle, 0.5, 640, 360).canvas),
+            h15: fnv1aHash(renderBlendCanvas(stLoaded, stHandle, 1.5, 640, 360).canvas)
+          }
+        } finally {
+          stLoaded.Module._akarisub_destroy(stHandle)
+        }
+      }
+
       const COOP_HEADERS = {
         'Cross-Origin-Opener-Policy': 'same-origin',
         'Cross-Origin-Embedder-Policy': 'require-corp',
@@ -322,11 +311,13 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
             }
           }
           let hash = 2166136261 >>> 0;
+          let nonZeroAlpha = 0;
           for (let i = 0; i < full.length; i++) {
             hash ^= full[i];
             hash = Math.imul(hash, 16777619) >>> 0;
+            if ((i & 3) === 3 && full[i] > 0) nonZeroAlpha++;
           }
-          return hash >>> 0;
+          return { hash: hash >>> 0, planes: n, nonZeroAlpha };
         }
         self.onmessage = async (ev) => {
           try {
@@ -344,7 +335,7 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
             const fp = Module._malloc(fontBytes.length);
             new Uint8Array(self.wasmMemory.buffer).set(fontBytes, fp);
             const fName = allocCString(Module, 'default.woff2');
-            Module._akarisub_add_font(h, fName, fp, fontBytes.length);
+            const fontAccepted = Module._akarisub_add_font(h, fName, fp, fontBytes.length);
             Module._free(fName);
             Module._akarisub_reload_fonts(h);
             const tp = allocCString(Module, ASS);
@@ -360,15 +351,21 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
 
             const seq = [4, 1, 2, 3, 4, 1, 4];
             const observed = [];
-            const hashes05 = [];
-            const hashes15 = [];
+            const rawCounts = [];
+            const atlasStatuses = [];
+            const atlasInstances = [];
+            const frames05 = [];
+            const frames15 = [];
             for (const tc of seq) {
               Module._akarisub_set_blend_threads(h, tc);
               observed.push(Module._akarisub_get_blend_threads(h));
-              Module._akarisub_render_raw_collect(h, 0.5, 1, rawOut, rawMax);
+              rawCounts.push(Module._akarisub_render_raw_collect(h, 0.5, 1, rawOut, rawMax));
               Module._akarisub_render_atlas_collect(h, 0.5, 1, rawOut, rawMax, atlasOut, 1024, 8);
-              hashes05.push(hashBlend(Module, h, 0.5, 640, 360, blendOut, blendMax));
-              hashes15.push(hashBlend(Module, h, 1.5, 640, 360, blendOut, blendMax));
+              const av = new Int32Array(self.wasmMemory.buffer, atlasOut, 9);
+              atlasStatuses.push(av[0]);
+              atlasInstances.push(av[1]);
+              frames05.push(hashBlend(Module, h, 0.5, 640, 360, blendOut, blendMax));
+              frames15.push(hashBlend(Module, h, 1.5, 640, 360, blendOut, blendMax));
             }
             Module._akarisub_destroy(h);
             Module._free(rawOut);
@@ -378,10 +375,14 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
               ok: true,
               isolated: self.crossOriginIsolated,
               defaultThreads,
+              fontAccepted,
               seq,
               observed,
-              hashes05,
-              hashes15
+              rawCounts,
+              atlasStatuses,
+              atlasInstances,
+              frames05,
+              frames15
             });
           } catch (err) {
             self.postMessage({ ok: false, error: String(err && err.stack ? err.stack : err) });
@@ -390,17 +391,23 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
       `
 
       const html = `<!doctype html><meta charset="utf-8"><script type="module">
-        const fontBuf = await (await fetch('/font')).arrayBuffer();
-        const w = new Worker('/worker.js', { type: 'module' });
-        const result = await new Promise((resolve, reject) => {
-          w.onmessage = (e) => { w.terminate(); resolve(e.data); };
-          w.onerror = (e) => { w.terminate(); reject(e); };
-          w.postMessage({
-            jsUrl: location.origin + '/akarisub-mt.js',
-            wasmUrl: location.origin + '/akarisub-mt.wasm',
-            fontBuf
+        let result;
+        try {
+          const fontBuf = await (await fetch('/font')).arrayBuffer();
+          const w = new Worker('/worker.js', { type: 'module' });
+          result = await new Promise((resolve) => {
+            w.onmessage = (e) => { w.terminate(); resolve(e.data); };
+            w.onerror = (e) => { w.terminate(); resolve({ ok: false, error: e.message || String(e) }); };
+            w.onmessageerror = () => { w.terminate(); resolve({ ok: false, error: 'worker messageerror' }); };
+            w.postMessage({
+              jsUrl: location.origin + '/akarisub-mt.js',
+              wasmUrl: location.origin + '/akarisub-mt.wasm',
+              fontBuf
+            });
           });
-        });
+        } catch (err) {
+          result = { ok: false, error: String(err && err.stack ? err.stack : err) };
+        }
         await fetch('/done', { method: 'POST', body: JSON.stringify(result) });
       </script>`
 
@@ -424,15 +431,17 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
             return new Response(workerCode, { headers: { ...COOP_HEADERS, 'content-type': 'application/javascript' } })
           }
           if (url.pathname === '/font') {
-            return new Response(readFileSync(FONT_PATH), { headers: { ...COOP_HEADERS, 'content-type': 'font/woff2' } })
+            return new Response(readFileSync(WASM_PATHS.defaultFont), {
+              headers: { ...COOP_HEADERS, 'content-type': 'font/woff2' }
+            })
           }
           if (url.pathname === '/akarisub-mt.js') {
-            return new Response(readFileSync(MT_JS), {
+            return new Response(readFileSync(WASM_PATHS.mtJs), {
               headers: { ...COOP_HEADERS, 'content-type': 'application/javascript' }
             })
           }
           if (url.pathname === '/akarisub-mt.wasm') {
-            return new Response(readFileSync(MT_WASM), {
+            return new Response(readFileSync(WASM_PATHS.mtWasm), {
               headers: { ...COOP_HEADERS, 'content-type': 'application/wasm' }
             })
           }
@@ -444,20 +453,45 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
         [CHROMIUM_BIN, '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', `http://127.0.0.1:${server.port}/`],
         { stdout: 'ignore', stderr: 'ignore' }
       )
+      let timeoutId: ReturnType<typeof setTimeout> | undefined
       try {
         const result = await Promise.race([
           done,
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Chromium MT test timed out')), 30_000))
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error('Chromium MT test timed out')), 30_000)
+          })
         ])
         expect(result.ok).toBe(true)
         expect(result.isolated).toBe(true)
         expect(result.defaultThreads).toBe(4)
+        expect(result.fontAccepted).toBe(1)
         expect(result.observed).toEqual(result.seq)
-        const h05 = result.hashes05 as number[]
-        const h15 = result.hashes15 as number[]
-        expect(h05.every((v) => v === h05[0])).toBe(true)
-        expect(h15.every((v) => v === h15[0])).toBe(true)
+
+        const rawCounts = result.rawCounts as number[]
+        const atlasStatuses = result.atlasStatuses as number[]
+        const atlasInstances = result.atlasInstances as number[]
+        expect(rawCounts[0]).toBeGreaterThan(0)
+        expect(rawCounts.every((c) => c === rawCounts[0])).toBe(true)
+        expect(atlasStatuses.every((s) => s === 1)).toBe(true)
+        expect(atlasInstances[0]).toBeGreaterThan(0)
+        expect(atlasInstances.every((c) => c === atlasInstances[0])).toBe(true)
+
+        const f05 = result.frames05 as Array<{ hash: number; planes: number; nonZeroAlpha: number }>
+        const f15 = result.frames15 as Array<{ hash: number; planes: number; nonZeroAlpha: number }>
+        expect(f05[0].planes).toBeGreaterThan(0)
+        expect(f05[0].nonZeroAlpha).toBeGreaterThan(0)
+        expect(f15[0].planes).toBeGreaterThan(0)
+        expect(f15[0].nonZeroAlpha).toBeGreaterThan(0)
+        expect(f05[0].hash).not.toBe(f15[0].hash)
+        expect(f05.every((f) => f.hash === f05[0].hash && f.planes === f05[0].planes)).toBe(true)
+        expect(f15.every((f) => f.hash === f15[0].hash && f.planes === f15[0].planes)).toBe(true)
+
+        if (stExpectedHashes) {
+          expect(f05[0].hash).toBe(stExpectedHashes.h05)
+          expect(f15[0].hash).toBe(stExpectedHashes.h15)
+        }
       } finally {
+        clearTimeout(timeoutId)
         proc.kill()
         server.stop(true)
       }

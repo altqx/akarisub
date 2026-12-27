@@ -3,158 +3,8 @@ import AkariSub from '../src/ts/akarisub'
 import { IDENTITY_COLOR_MATRIX, colorMatrix3ColumnMajor, getColorMatrix3 } from '../src/ts/color-space'
 import { RawASSImageWebGL2Renderer } from '../src/ts/raw-ass-webgl2'
 import type { RawASSAtlasFrame } from '../src/ts/raw-ass-atlas'
-
-function createMockWebGL2Context() {
-  const calls: Array<{ name: string; args: unknown[] }> = []
-  let nextId = 1
-  const shaderSources = new Map<object, string>()
-  const programShaders = new Map<object, string[]>()
-
-  const gl: Record<string, any> = {
-    VERTEX_SHADER: 0x8b31,
-    FRAGMENT_SHADER: 0x8b30,
-    COMPILE_STATUS: 0x8b81,
-    LINK_STATUS: 0x8b82,
-    MAX_TEXTURE_SIZE: 0x0d33,
-    MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
-    BLEND: 0x0be2,
-    FUNC_ADD: 0x8006,
-    ONE: 1,
-    ONE_MINUS_SRC_ALPHA: 0x0303,
-    UNPACK_ALIGNMENT: 0x0cf5,
-    UNPACK_ROW_LENGTH: 0x0cf2,
-    UNPACK_IMAGE_HEIGHT: 0x806e,
-    ARRAY_BUFFER: 0x8892,
-    DYNAMIC_DRAW: 0x88e8,
-    INT: 0x1404,
-    UNSIGNED_INT: 0x1405,
-    FLOAT: 0x1406,
-    TEXTURE0: 0x84c0,
-    TEXTURE_2D_ARRAY: 0x8c1a,
-    TEXTURE_MIN_FILTER: 0x2801,
-    TEXTURE_MAG_FILTER: 0x2800,
-    TEXTURE_WRAP_S: 0x2802,
-    TEXTURE_WRAP_T: 0x2803,
-    NEAREST: 0x2600,
-    CLAMP_TO_EDGE: 0x812f,
-    R8: 0x8229,
-    RED: 0x1903,
-    UNSIGNED_BYTE: 0x1401,
-    COLOR_BUFFER_BIT: 0x4000,
-    TRIANGLES: 0x0004,
-
-    createShader(type: number) {
-      const shader = { id: nextId++, type }
-      calls.push({ name: 'createShader', args: [type] })
-      return shader
-    },
-    shaderSource(shader: object, source: string) {
-      shaderSources.set(shader, source)
-    },
-    compileShader() {},
-    getShaderParameter() {
-      return true
-    },
-    getShaderInfoLog() {
-      return ''
-    },
-    deleteShader() {},
-    createProgram() {
-      const program = { id: nextId++ }
-      programShaders.set(program, [])
-      calls.push({ name: 'createProgram', args: [program] })
-      return program
-    },
-    attachShader(program: object, shader: object) {
-      programShaders.get(program)?.push(shaderSources.get(shader) ?? '')
-    },
-    linkProgram() {},
-    getProgramParameter() {
-      return true
-    },
-    getProgramInfoLog() {
-      return ''
-    },
-    deleteProgram() {},
-    useProgram(program: object | null) {
-      calls.push({ name: 'useProgram', args: [program] })
-    },
-    getUniformLocation(program: object, name: string) {
-      return { program, name }
-    },
-    getAttribLocation(_program: object, name: string) {
-      return name === 'a_destRect' ? 0 : name === 'a_texInfo' ? 1 : 2
-    },
-    uniform1i() {},
-    uniform2f() {},
-    uniform4fv() {},
-    uniformMatrix3fv(loc: { program: object; name: string }, transpose: boolean, value: Float32Array) {
-      calls.push({ name: 'uniformMatrix3fv', args: [loc, transpose, Array.from(value)] })
-    },
-    createVertexArray() {
-      return { id: nextId++ }
-    },
-    bindVertexArray() {},
-    deleteVertexArray() {},
-    createBuffer() {
-      return { id: nextId++ }
-    },
-    bindBuffer() {},
-    bufferData() {},
-    bufferSubData() {},
-    deleteBuffer() {},
-    enableVertexAttribArray() {},
-    vertexAttribPointer() {},
-    vertexAttribIPointer() {},
-    vertexAttribDivisor() {},
-    createTexture() {
-      const tex = { id: nextId++ }
-      calls.push({ name: 'createTexture', args: [tex] })
-      return tex
-    },
-    bindTexture() {},
-    deleteTexture() {},
-    activeTexture() {},
-    texStorage3D(...args: unknown[]) {
-      calls.push({ name: 'texStorage3D', args })
-    },
-    texImage3D(...args: unknown[]) {
-      calls.push({ name: 'texImage3D', args })
-    },
-    texSubImage3D() {},
-    texParameteri() {},
-    pixelStorei() {},
-    enable() {},
-    blendEquation() {},
-    blendFunc() {},
-    viewport() {},
-    clearColor() {},
-    clear() {},
-    drawArraysInstanced(...args: unknown[]) {
-      calls.push({ name: 'drawArraysInstanced', args })
-    },
-    getParameter(pname: number) {
-      if (pname === 0x0d33) return 8192
-      if (pname === 0x88ff) return 256
-      return 0
-    }
-  }
-
-  return { gl: gl as unknown as WebGL2RenderingContext, calls, programShaders }
-}
-
-function createMockOffscreenCanvas(gl: WebGL2RenderingContext) {
-  const listeners = new Map<string, EventListener>()
-  const canvas = {
-    width: 0,
-    height: 0,
-    getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
-    addEventListener: (type: string, listener: EventListener) => listeners.set(type, listener),
-    removeEventListener: (type: string) => listeners.delete(type),
-    dispatch: (type: string, event: Event) => listeners.get(type)?.(event)
-  }
-  return canvas
-}
+import { withGlobals } from './helpers/media-mocks'
+import { createMockWebGL2Canvas, createMockWebGL2Context } from './helpers/webgl2-mock'
 
 const atlasFrame = (): RawASSAtlasFrame => ({
   instanceCount: 1,
@@ -176,7 +26,7 @@ const atlasHeap = () => {
 describe('RawASSImageWebGL2Renderer lazy fallback and vertex-shader colorMatrix', () => {
   test('lazily skips per-image shader and mask array until a fallback frame draws', () => {
     const { gl, calls, programShaders } = createMockWebGL2Context()
-    const canvas = createMockOffscreenCanvas(gl)
+    const canvas = createMockWebGL2Canvas(gl)
     const renderer = new RawASSImageWebGL2Renderer()
 
     expect(renderer.init(canvas as unknown as OffscreenCanvas, 640, 360)).toBe(true)
@@ -213,7 +63,7 @@ describe('RawASSImageWebGL2Renderer lazy fallback and vertex-shader colorMatrix'
 
   test('uploads u_colorMatrix to atlas and lazy per-image shaders and restores it after context loss', () => {
     const { gl, calls } = createMockWebGL2Context()
-    const canvas = createMockOffscreenCanvas(gl)
+    const canvas = createMockWebGL2Canvas(gl)
     const renderer = new RawASSImageWebGL2Renderer()
 
     expect(renderer.init(canvas as unknown as OffscreenCanvas, 640, 360)).toBe(true)
@@ -323,17 +173,11 @@ describe('custom canvas YCbCr mismatch and video rawAssImageGpu selection', () =
     expect(renderer.isUsingGPURenderer).toBe(false)
   })
 
-  test('video constructor honors rawAssImageGpu: true by transferring OffscreenCanvas instead of main-thread GPU', () => {
-    const saved = new Map<string, PropertyDescriptor | undefined>()
-    const install = (name: string, value: unknown) => {
-      if (!saved.has(name)) saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name))
-      Object.defineProperty(globalThis, name, { configurable: true, writable: true, value })
-    }
-
+  test('video constructor honors rawAssImageGpu: true by transferring OffscreenCanvas instead of main-thread GPU', async () => {
     const fakeOffscreen = { width: 1280, height: 720 }
     let transferred = 0
     let mainGpuInitCalled = false
-    const workerMessages: unknown[] = []
+    const workerMessages: Array<{ msg: Record<string, unknown>; transfer?: unknown[] }> = []
 
     class FakeHTMLCanvasElement {
       width = 1280
@@ -379,73 +223,92 @@ describe('custom canvas YCbCr mismatch and video rawAssImageGpu selection', () =
     class FakeWorker {
       onmessage: ((e: MessageEvent) => void) | null = null
       onerror: ((e: ErrorEvent) => void) | null = null
-      postMessage(msg: unknown) {
-        workerMessages.push(msg)
+      postMessage(msg: Record<string, unknown>, transfer?: unknown[]) {
+        workerMessages.push({ msg, transfer })
       }
       terminate() {}
+    }
+
+    const flushMicrotasks = async () => {
+      await Promise.resolve()
+      await Promise.resolve()
     }
 
     const origInitGPU = (AkariSub.prototype as any)._initGPURenderer
     const origTest = (AkariSub as any)._test
     try {
-      install('Worker', FakeWorker)
-      install('HTMLCanvasElement', FakeHTMLCanvasElement)
-      install('HTMLVideoElement', FakeHTMLVideoElement)
-      install('window', globalThis)
-      install('document', {
-        createElement: (tag: string) => {
-          if (tag === 'canvas') return new FakeHTMLCanvasElement()
-          return {
-            className: '',
-            style: {},
-            appendChild() {},
-            getBoundingClientRect: () => ({ top: 0, left: 0, width: 1280, height: 720 })
+      await withGlobals(
+        {
+          Worker: FakeWorker,
+          HTMLCanvasElement: FakeHTMLCanvasElement,
+          HTMLVideoElement: FakeHTMLVideoElement,
+          window: globalThis,
+          document: {
+            createElement: (tag: string) => {
+              if (tag === 'canvas') return new FakeHTMLCanvasElement()
+              return {
+                className: '',
+                style: {},
+                appendChild() {},
+                getBoundingClientRect: () => ({ top: 0, left: 0, width: 1280, height: 720 })
+              }
+            }
           }
+        },
+        async () => {
+          ;(AkariSub.prototype as any)._initGPURenderer = () => {
+            mainGpuInitCalled = true
+          }
+          ;(AkariSub as any)._test = () => Promise.resolve()
+
+          const video = new FakeHTMLVideoElement() as unknown as HTMLVideoElement
+          const sub = new AkariSub({ video, rawAssImageGpu: true, subContent: '[Script Info]\n[Events]\n' }) as any
+
+          expect(sub._offscreenRender).toBe(true)
+          expect(sub._rawAssImageGpu).toBe(true)
+          expect(transferred).toBe(1)
+          expect(mainGpuInitCalled).toBe(false)
+          await flushMicrotasks()
+          const offscreenPost = workerMessages.find((m) => m.msg.target === 'offscreenCanvas')
+          expect(offscreenPost).toBeDefined()
+          expect(offscreenPost!.msg.rawAssImageGpu).toBe(true)
+          expect(offscreenPost!.msg.transferable).toEqual([fakeOffscreen])
+          expect(offscreenPost!.transfer).toEqual([fakeOffscreen])
+          sub.destroy()
+
+          // Default (rawAssImageGpu omitted) preserves main-thread GPU behavior.
+          workerMessages.length = 0
+          transferred = 0
+          mainGpuInitCalled = false
+          const subDefault = new AkariSub({ video, subContent: '[Script Info]\n[Events]\n' }) as any
+          expect(subDefault._offscreenRender).toBe(false)
+          expect(subDefault._rawAssImageGpu).toBe(false)
+          expect(transferred).toBe(0)
+          expect(mainGpuInitCalled).toBe(true)
+          await flushMicrotasks()
+          expect(workerMessages.some((m) => m.msg.target === 'offscreenCanvas')).toBe(false)
+          subDefault.destroy()
+
+          // Explicit frameTimeline keeps main-thread GPU even when rawAssImageGpu is true.
+          workerMessages.length = 0
+          transferred = 0
+          mainGpuInitCalled = false
+          const subTimeline = new AkariSub({
+            video,
+            rawAssImageGpu: true,
+            frameTimeline: [0, 0.04, 0.08],
+            subContent: '[Script Info]\n[Events]\n'
+          }) as any
+          expect(subTimeline._offscreenRender).toBe(false)
+          expect(mainGpuInitCalled).toBe(true)
+          await flushMicrotasks()
+          expect(workerMessages.some((m) => m.msg.target === 'offscreenCanvas')).toBe(false)
+          subTimeline.destroy()
         }
-      })
-      ;(AkariSub.prototype as any)._initGPURenderer = () => {
-        mainGpuInitCalled = true
-      }
-      ;(AkariSub as any)._test = () => Promise.resolve()
-
-      const video = new FakeHTMLVideoElement() as unknown as HTMLVideoElement
-      const sub = new AkariSub({ video, rawAssImageGpu: true, subContent: '[Script Info]\n[Events]\n' }) as any
-
-      expect(sub._offscreenRender).toBe(true)
-      expect(sub._rawAssImageGpu).toBe(true)
-      expect(transferred).toBe(1)
-      expect(mainGpuInitCalled).toBe(false)
-      sub.destroy()
-
-      // Default (rawAssImageGpu omitted) preserves main-thread GPU behavior.
-      transferred = 0
-      mainGpuInitCalled = false
-      const subDefault = new AkariSub({ video, subContent: '[Script Info]\n[Events]\n' }) as any
-      expect(subDefault._offscreenRender).toBe(false)
-      expect(subDefault._rawAssImageGpu).toBe(false)
-      expect(transferred).toBe(0)
-      expect(mainGpuInitCalled).toBe(true)
-      subDefault.destroy()
-
-      // Explicit frameTimeline keeps main-thread GPU even when rawAssImageGpu is true.
-      transferred = 0
-      mainGpuInitCalled = false
-      const subTimeline = new AkariSub({
-        video,
-        rawAssImageGpu: true,
-        frameTimeline: [0, 0.04, 0.08],
-        subContent: '[Script Info]\n[Events]\n'
-      }) as any
-      expect(subTimeline._offscreenRender).toBe(false)
-      expect(mainGpuInitCalled).toBe(true)
-      subTimeline.destroy()
+      )
     } finally {
       ;(AkariSub.prototype as any)._initGPURenderer = origInitGPU
       ;(AkariSub as any)._test = origTest
-      for (const [name, descriptor] of saved) {
-        if (descriptor) Object.defineProperty(globalThis, name, descriptor)
-        else delete (globalThis as any)[name]
-      }
     }
   })
 })

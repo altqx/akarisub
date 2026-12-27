@@ -2,8 +2,188 @@ import { describe, expect, test } from 'bun:test'
 import AkariSub from '../src/ts/akarisub'
 import { advanceRafSchedule } from '../src/ts/timing'
 import { createRafFallback, createWorkerRenderScheduler } from '../src/ts/worker-scheduler'
+import { withGlobals } from './helpers/media-mocks'
 
-describe('Fix 1: RAF force flag, targetFps throttling, and O(1) fallback schedule', () => {
+interface SchedulerHarnessOptions {
+  usingNativeRaf?: boolean
+  now?: number
+  targetFps?: number
+  paused?: boolean
+  onDemand?: boolean
+  forced?: boolean
+  canRenderPaused?: boolean
+  onRender?: (...args: unknown[]) => void
+}
+
+const createSchedulerHarness = (initial: SchedulerHarnessOptions = {}) => {
+  const state = {
+    now: initial.now ?? 0,
+    targetFps: initial.targetFps ?? 24,
+    paused: initial.paused ?? false,
+    onDemand: initial.onDemand ?? false,
+    forced: initial.forced ?? false,
+    canRenderPaused: initial.canRenderPaused ?? true
+  }
+  let nextRafId = 1
+  let nextTimerId = 1
+  const pendingRafs = new Map<number, (ts?: number) => void>()
+  const timers = new Map<ReturnType<typeof setTimeout>, () => void>()
+  const renders: Array<{ now: number; argCount: number }> = []
+
+  const scheduler = createWorkerRenderScheduler({
+    usingNativeRaf: initial.usingNativeRaf ?? true,
+    requestAnimationFrame: (cb) => {
+      const id = nextRafId++
+      pendingRafs.set(id, cb)
+      return id
+    },
+    cancelAnimationFrame: (id) => {
+      pendingRafs.delete(id)
+    },
+    nowMs: () => state.now,
+    getTargetFps: () => state.targetFps,
+    isPaused: () => state.paused,
+    isOnDemand: () => state.onDemand,
+    hasForcedRender: () => state.forced,
+    canRenderPaused: () => state.canRenderPaused,
+    onRender: (...args: unknown[]) => {
+      renders.push({ now: state.now, argCount: args.length })
+      initial.onRender?.(...args)
+    },
+    scheduleTimer: (cb) => {
+      const id = nextTimerId++ as unknown as ReturnType<typeof setTimeout>
+      timers.set(id, cb)
+      return id
+    },
+    clearTimer: (id) => {
+      timers.delete(id)
+    }
+  })
+
+  const tickRaf = (timestamp = state.now) => {
+    const entries = [...pendingRafs.entries()]
+    pendingRafs.clear()
+    for (const [, cb] of entries) cb(timestamp)
+  }
+
+  const flushTimers = () => {
+    const callbacks = [...timers.values()]
+    timers.clear()
+    for (const cb of callbacks) cb()
+  }
+
+  return { scheduler, state, pendingRafs, timers, renders, tickRaf, flushTimers }
+}
+
+const createMockRenderer = (overrides: Record<string, unknown> = {}) => {
+  const renderer = Object.create(AkariSub.prototype) as any
+  Object.assign(
+    renderer,
+    {
+      _destroyed: false,
+      _workerReady: true,
+      _playstate: false,
+      _timeOffset: 0,
+      _renderEpoch: 1,
+      _nextPresentationId: 1,
+      _latestPresentationId: 0,
+      _nextDemandId: 1,
+      _demandTimings: new Map(),
+      _refreshSamples: [],
+      _refreshRafHandle: null,
+      _refreshRafGeneration: 0,
+      _refreshListenersAttached: false
+    },
+    overrides
+  )
+  return renderer
+}
+
+interface FakeDomRafHandle {
+  rafs: Map<number, (ts: number) => void>
+  readonly totalRafRequests: number
+  visibilityState: 'visible' | 'hidden'
+  readonly docListeners: { added: number; removed: number }
+  readonly winListeners: { added: number; removed: number }
+  drainRaf: (stepMs: number, maxTicks?: number) => void
+  tickOnce: (stepMs?: number) => void
+}
+
+const withFakeDomRaf = <T>(fn: (dom: FakeDomRafHandle) => T): T => {
+  let nextId = 1
+  let totalRafRequests = 0
+  let visibilityState: 'visible' | 'hidden' = 'visible'
+  let ts = 1000
+  const rafs = new Map<number, (time: number) => void>()
+  const docListeners = { added: 0, removed: 0 }
+  const winListeners = { added: 0, removed: 0 }
+
+  const tickOnce = (stepMs = 16.67) => {
+    const entries = [...rafs.entries()]
+    rafs.clear()
+    ts += stepMs
+    for (const [, cb] of entries) cb(ts)
+  }
+
+  const drainRaf = (stepMs: number, maxTicks = 100) => {
+    for (let i = 0; i < maxTicks && rafs.size > 0; i++) {
+      tickOnce(stepMs)
+    }
+  }
+
+  const handle: FakeDomRafHandle = {
+    rafs,
+    get totalRafRequests() {
+      return totalRafRequests
+    },
+    get visibilityState() {
+      return visibilityState
+    },
+    set visibilityState(value: 'visible' | 'hidden') {
+      visibilityState = value
+    },
+    docListeners,
+    winListeners,
+    drainRaf,
+    tickOnce
+  }
+
+  return withGlobals(
+    {
+      requestAnimationFrame: (cb: FrameRequestCallback) => {
+        totalRafRequests++
+        const id = nextId++
+        rafs.set(id, cb)
+        return id
+      },
+      cancelAnimationFrame: (id: number) => {
+        rafs.delete(id)
+      },
+      document: {
+        get visibilityState() {
+          return visibilityState
+        },
+        addEventListener: () => {
+          docListeners.added++
+        },
+        removeEventListener: () => {
+          docListeners.removed++
+        }
+      },
+      window: {
+        addEventListener: () => {
+          winListeners.added++
+        },
+        removeEventListener: () => {
+          winListeners.removed++
+        }
+      }
+    },
+    () => fn(handle)
+  )
+}
+
+describe('RAF schedule and targetFps throttling', () => {
   test('advanceRafSchedule jumps long sleeps in O(1) and matches exact boundary semantics', () => {
     const step24 = 1000 / 24
     // Initial call
@@ -12,19 +192,26 @@ describe('Fix 1: RAF force flag, targetFps throttling, and O(1) fallback schedul
     expect(advanceRafSchedule(150, 100, 24)).toBe(150)
     // Exact boundary now + 2 === nextRaf advances by exactly 1 step
     expect(advanceRafSchedule(102, 100, 24)).toBeCloseTo(102 + step24, 6)
-    // Huge 24-hour wake gap completes in O(1) and lands strictly after now + 2 within 1 step
-    const t0 = performance.now()
-    const woken = advanceRafSchedule(1000, 1000 + 86_400_000, 24)
-    const elapsed = performance.now() - t0
-    expect(elapsed).toBeLessThan(5)
-    expect(woken).toBeGreaterThan(1000 + 86_400_000 + 2)
-    expect(woken - step24).toBeLessThanOrEqual(1000 + 86_400_000 + 2)
+
+    // 24-hour wake gap lands strictly after now + 2 within 1 step
+    const dayNow = 1000 + 86_400_000
+    const wokenDay = advanceRafSchedule(1000, dayNow, 24)
+    expect(wokenDay).toBeGreaterThan(dayNow + 2)
+    expect(wokenDay - step24).toBeLessThanOrEqual(dayNow + 2)
+
+    // Multi-decade 1e12 ms gap (24B steps at 24fps, 1T steps at 1000fps) proves O(1) without wall-clock flakes
+    const hugeNow = 1000 + 1e12
+    const woken24 = advanceRafSchedule(1000, hugeNow, 24)
+    expect(woken24).toBeGreaterThan(hugeNow + 2)
+    expect(woken24 - step24).toBeLessThanOrEqual(hugeNow + 2)
+    expect(advanceRafSchedule(1000, hugeNow, 1000)).toBe(hugeNow + 1)
+
     // Invalid fps falls back to 24fps
     expect(advanceRafSchedule(0, 50, 0)).toBeCloseTo(50 + step24, 6)
     expect(advanceRafSchedule(0, 50, Number.NaN)).toBeCloseTo(50 + step24, 6)
   })
 
-  test('createRafFallback schedules in O(1) after a multi-hour sleep', () => {
+  test('createRafFallback schedules in O(1) after a huge sleep gap', () => {
     let now = 0
     const delays: number[] = []
     const raf = createRafFallback(
@@ -39,188 +226,211 @@ describe('Fix 1: RAF force flag, targetFps throttling, and O(1) fallback schedul
     raf(() => {})
     expect(delays[0]).toBeCloseTo(1000 / 24, 3)
 
-    // Jump 12 hours ahead
-    now = 12 * 3600 * 1000
-    const t0 = performance.now()
+    // Jump 1e12 ms ahead (~24 billion 24fps steps — an O(N) loop cannot finish)
+    now = 1e12
     raf(() => {})
-    expect(performance.now() - t0).toBeLessThan(5)
     expect(delays[1]).toBeGreaterThan(2)
     expect(delays[1]).toBeLessThanOrEqual(1000 / 24 + 2.1)
   })
 
   test('RAF callback never passes DOMHighResTimeStamp to onRender and honors targetFps', () => {
-    let now = 0
-    let paused = false
-    let forced = false
-    let nextRafId = 1
-    const pendingRafs = new Map<number, (ts?: number) => void>()
-    const renders: Array<{ now: number; argCount: number }> = []
-
-    const scheduler = createWorkerRenderScheduler({
-      usingNativeRaf: true,
-      requestAnimationFrame: (cb) => {
-        const id = nextRafId++
-        pendingRafs.set(id, cb)
-        return id
-      },
-      cancelAnimationFrame: (id) => {
-        pendingRafs.delete(id)
-      },
-      nowMs: () => now,
-      getTargetFps: () => 24,
-      isPaused: () => paused,
-      isOnDemand: () => false,
-      hasForcedRender: () => forced,
-      canRenderPaused: () => true,
-      onRender: (...args: unknown[]) => {
-        renders.push({ now, argCount: args.length })
-        forced = false
+    const h = createSchedulerHarness({
+      onRender: () => {
+        h.state.forced = false
       }
     })
 
-    scheduler.scheduleRaf()
+    h.scheduler.scheduleRaf()
     // Simulate 60Hz native RAF for 1 second (60 ticks with DOMHighResTimeStamp > 0)
     for (let i = 0; i < 60; i++) {
-      now = i * (1000 / 60)
-      const entries = [...pendingRafs.entries()]
-      pendingRafs.clear()
-      for (const [, cb] of entries) {
-        cb(now + 1234.5) // Non-zero DOMHighResTimeStamp!
-      }
+      h.state.now = i * (1000 / 60)
+      h.tickRaf(h.state.now + 1234.5) // Non-zero DOMHighResTimeStamp!
     }
 
     // Never receives DOMHighResTimeStamp!
-    expect(renders.every((r) => r.argCount === 0)).toBe(true)
+    expect(h.renders.every((r) => r.argCount === 0)).toBe(true)
     // Throttled to ~24fps on 60Hz display (not 60 renders!)
-    expect(renders.length).toBeGreaterThanOrEqual(23)
-    expect(renders.length).toBeLessThanOrEqual(26)
+    expect(h.renders.length).toBeGreaterThanOrEqual(23)
+    expect(h.renders.length).toBeLessThanOrEqual(26)
 
     // Forced render bypasses targetFps throttle immediately on next tick
-    const beforeForcedCount = renders.length
-    forced = true
-    now += 1000 / 60
-    const entries = [...pendingRafs.entries()]
-    pendingRafs.clear()
-    for (const [, cb] of entries) cb(now + 1234.5)
-    expect(renders.length).toBe(beforeForcedCount + 1)
+    const beforeForcedCount = h.renders.length
+    h.state.forced = true
+    h.state.now += 1000 / 60
+    h.tickRaf(h.state.now + 1234.5)
+    expect(h.renders.length).toBe(beforeForcedCount + 1)
 
-    paused = true
-    scheduler.cancelRaf()
-    expect(pendingRafs.size).toBe(0)
+    h.state.paused = true
+    h.scheduler.cancelRaf()
+    expect(h.pendingRafs.size).toBe(0)
+  })
+
+  test('RAF throttling handles targetFps <= 0, NaN, > refreshRate, backwards clock, and seek reset without stalling', () => {
+    for (const badFps of [0, -10, Number.NaN, Number.POSITIVE_INFINITY, 120, 5000]) {
+      const h = createSchedulerHarness({ now: 100, targetFps: badFps })
+
+      h.scheduler.scheduleRaf()
+      for (let i = 0; i < 12; i++) {
+        h.state.now += 1000 / 60
+        h.tickRaf()
+      }
+
+      // Must always make forward progress and render all ticks when fps >= 60 or non-positive
+      expect(h.renders.length).toBeGreaterThanOrEqual(12)
+
+      // Backwards clock jump must not stall the next tick
+      h.state.now = 10
+      const beforeBackwards = h.renders.length
+      h.tickRaf()
+      expect(h.renders.length).toBe(beforeBackwards + 1)
+
+      h.scheduler.destroy()
+    }
+
+    // Resetting throttle mid-interval (e.g., seek while playing at 24fps on 60Hz) renders on the very next tick
+    const h = createSchedulerHarness({ now: 1000, targetFps: 24 })
+    h.scheduler.scheduleRaf()
+    h.tickRaf()
+    expect(h.renders).toHaveLength(1)
+
+    // Tick 2 at +16.67ms would normally be throttled at 24fps, but resetThrottle() lets it render immediately
+    h.state.now += 16.67
+    h.scheduler.resetThrottle()
+    h.tickRaf()
+    expect(h.renders).toHaveLength(2)
+    h.scheduler.destroy()
   })
 })
 
-describe('Fix 2: Paused seek/scrub storm coalescing', () => {
+describe('Paused seek/scrub coalescing', () => {
   test('coalesces 100 rapid paused seeks into a single render at the final timestamp', () => {
-    let paused = true
     let currentTime = 0
-    let timerId = 1
-    const timers = new Map<number, () => void>()
     const renderedTimes: number[] = []
-
-    const scheduler = createWorkerRenderScheduler({
-      usingNativeRaf: true,
-      requestAnimationFrame: () => 1,
-      cancelAnimationFrame: () => {},
-      nowMs: () => 0,
-      getTargetFps: () => 24,
-      isPaused: () => paused,
-      isOnDemand: () => false,
-      hasForcedRender: () => false,
-      canRenderPaused: () => true,
-      onRender: () => renderedTimes.push(currentTime),
-      scheduleTimer: (cb) => {
-        const id = timerId++
-        timers.set(id, cb)
-        return id as unknown as ReturnType<typeof setTimeout>
-      },
-      clearTimer: (id) => {
-        timers.delete(id as unknown as number)
-      }
+    const h = createSchedulerHarness({
+      paused: true,
+      onRender: () => renderedTimes.push(currentTime)
     })
 
     for (let i = 1; i <= 100; i++) {
       currentTime = i * 0.1
-      scheduler.schedulePausedRender()
+      h.scheduler.schedulePausedRender()
     }
 
     // Only one macrotask scheduled and zero synchronous renders
-    expect(timers.size).toBe(1)
+    expect(h.timers.size).toBe(1)
     expect(renderedTimes).toEqual([])
 
     // Flush the single coalesced macrotask
-    for (const cb of [...timers.values()]) cb()
-    timers.clear()
+    h.flushTimers()
 
     expect(renderedTimes).toHaveLength(1)
     expect(renderedTimes[0]).toBeCloseTo(10.0, 6)
   })
 
-  test('cancels pending paused render on resume, freeTrack, or destroy', () => {
-    let paused = true
-    let timerId = 1
-    const timers = new Map<number, () => void>()
-    let renderCount = 0
+  test('cancels or suppresses pending paused render on resume, freeTrack, or destroy', () => {
+    const h = createSchedulerHarness({ paused: true })
 
-    const scheduler = createWorkerRenderScheduler({
-      usingNativeRaf: true,
-      requestAnimationFrame: () => 1,
-      cancelAnimationFrame: () => {},
-      nowMs: () => 0,
-      getTargetFps: () => 24,
-      isPaused: () => paused,
-      isOnDemand: () => false,
-      hasForcedRender: () => false,
-      canRenderPaused: () => true,
-      onRender: () => renderCount++,
-      scheduleTimer: (cb) => {
-        const id = timerId++
-        timers.set(id, cb)
-        return id as unknown as ReturnType<typeof setTimeout>
-      },
-      clearTimer: (id) => {
-        timers.delete(id as unknown as number)
-      }
-    })
+    // Explicit cancelPausedRender clears timer
+    h.scheduler.schedulePausedRender()
+    expect(h.scheduler.hasPendingPausedRender).toBe(true)
+    h.scheduler.cancelPausedRender()
+    expect(h.scheduler.hasPendingPausedRender).toBe(false)
+    expect(h.timers.size).toBe(0)
 
-    scheduler.schedulePausedRender()
-    expect(scheduler.hasPendingPausedRender).toBe(true)
-    scheduler.cancelPausedRender()
-    expect(scheduler.hasPendingPausedRender).toBe(false)
-    expect(timers.size).toBe(0)
+    // Resume before timer fires suppresses paused render via !isPaused() guard
+    h.scheduler.schedulePausedRender()
+    h.state.paused = false
+    h.flushTimers()
+    expect(h.scheduler.hasPendingPausedRender).toBe(false)
+    expect(h.renders).toHaveLength(0)
+
+    // Track unloaded (freeTrack -> canRenderPaused() === false) suppresses timer & flush
+    h.state.paused = true
+    h.state.canRenderPaused = false
+    h.scheduler.schedulePausedRender()
+    h.flushTimers()
+    expect(h.renders).toHaveLength(0)
+    h.scheduler.schedulePausedRender()
+    expect(h.scheduler.flushPausedRender()).toBe(false)
+    expect(h.renders).toHaveLength(0)
 
     // Destroy also cancels pending paused render
-    scheduler.schedulePausedRender()
-    expect(scheduler.hasPendingPausedRender).toBe(true)
-    scheduler.destroy()
-    expect(scheduler.hasPendingPausedRender).toBe(false)
-    expect(timers.size).toBe(0)
-    expect(renderCount).toBe(0)
+    h.state.canRenderPaused = true
+    h.scheduler.schedulePausedRender()
+    expect(h.scheduler.hasPendingPausedRender).toBe(true)
+    h.scheduler.destroy()
+    expect(h.scheduler.hasPendingPausedRender).toBe(false)
+    expect(h.timers.size).toBe(0)
+    expect(h.renders).toHaveLength(0)
+  })
+
+  test('flushPausedRender renders pending paused seek synchronously once and clears timer', () => {
+    let currentTime = 0
+    const renderedTimes: number[] = []
+    const h = createSchedulerHarness({
+      paused: true,
+      onRender: () => renderedTimes.push(currentTime)
+    })
+
+    // Nothing pending -> flush is a no-op
+    expect(h.scheduler.flushPausedRender()).toBe(false)
+
+    // Burst of 50 paused seeks followed immediately by getStats() flush
+    for (let i = 1; i <= 50; i++) {
+      currentTime = i * 0.2
+      h.scheduler.schedulePausedRender()
+    }
+    expect(h.scheduler.hasPendingPausedRender).toBe(true)
+    expect(h.scheduler.flushPausedRender()).toBe(true)
+    expect(h.scheduler.hasPendingPausedRender).toBe(false)
+    expect(h.timers.size).toBe(0)
+    expect(renderedTimes).toEqual([10])
+
+    // Second flush does not double-render
+    expect(h.scheduler.flushPausedRender()).toBe(false)
+    expect(renderedTimes).toEqual([10])
+  })
+
+  test('rapid paused setCurrentTime followed by immediate resume renders once at new timestamp without delay', () => {
+    let currentTime = 1.0
+    const renderedTimes: number[] = []
+    const h = createSchedulerHarness({
+      paused: true,
+      now: 500,
+      onRender: () => renderedTimes.push(currentTime)
+    })
+
+    // Paused seek schedules coalesced macrotask
+    currentTime = 42.5
+    h.scheduler.schedulePausedRender()
+    expect(h.timers.size).toBe(1)
+
+    // Immediate resume cancels paused timer, resets throttle, and schedules RAF
+    h.state.paused = false
+    h.scheduler.cancelPausedRender()
+    h.scheduler.resetThrottle()
+    h.scheduler.scheduleRaf()
+    expect(h.timers.size).toBe(0)
+    expect(renderedTimes).toEqual([])
+
+    // Very first RAF tick renders immediately at 42.5
+    h.tickRaf(516.67)
+    expect(renderedTimes).toEqual([42.5])
   })
 })
 
-describe('Fix 3: frameTimeline demand force only when prepare dirtied baseline', () => {
+describe('frameTimeline demand force baseline tracking', () => {
   test('does not force consecutive demand frames when no prepare ran, and forces once after prepare', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
     const sent: Array<{ target: string; data: Record<string, unknown> }> = []
-
-    Object.assign(renderer, {
+    const renderer = createMockRenderer({
       _video: { paused: false, ended: false, playbackRate: 1 },
-      _playstate: false,
       _videoWidth: 3840,
       _videoHeight: 2160,
       _frameTimeline: new Float64Array([0, 1 / 24, 2 / 24, 3 / 24, 4 / 24]),
       framePrefetch: 0,
       _adaptiveTiming: false,
-      _nextPresentationId: 1,
-      _latestPresentationId: 0,
-      _nextDemandId: 1,
-      _demandTimings: new Map(),
-      _renderEpoch: 1,
       _prepareDirtiedBaseline: false,
-      _workerReady: true,
       renderAhead: 0,
-      timeOffset: 0,
       _postWorkerMessage: () => {},
       sendMessage: (target: string, data: Record<string, unknown>) => sent.push({ target, data })
     })
@@ -243,15 +453,13 @@ describe('Fix 3: frameTimeline demand force only when prepare dirtied baseline',
   })
 })
 
-describe('Fix 4: Paused video progress event storm', () => {
+describe('Paused video progress event filtering', () => {
   test('50 progress events while paused cause 0 epoch bumps, 0 prepared clears, and 0 demand renders', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
     const demands: unknown[] = []
     const clockSyncs: unknown[] = []
     let epochBumps = 0
 
-    Object.assign(renderer, {
-      _destroyed: false,
+    const renderer = createMockRenderer({
       _onDemandRender: true,
       _video: {
         paused: true,
@@ -262,15 +470,8 @@ describe('Fix 4: Paused video progress event storm', () => {
         videoHeight: 1080
       },
       _playstate: true,
-      _timeOffset: 0,
       _frameTimeline: new Float64Array([0, 5.0, 5.042, 5.083]),
       framePrefetch: 2,
-      _renderEpoch: 1,
-      _nextPresentationId: 1,
-      _latestPresentationId: 0,
-      _workerReady: true,
-      _refreshSamples: [],
-      _refreshRafHandle: null,
       _bumpRenderEpoch: () => {
         epochBumps++
         renderer._renderEpoch++
@@ -300,18 +501,10 @@ describe('Fix 4: Paused video progress event storm', () => {
   })
 
   test('setVideo does not subscribe to the progress event', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
     const addedEvents: string[] = []
     const FakeHTMLVideoElement = class {}
-    const origHTMLVideoElement = (globalThis as any).HTMLVideoElement
-    const origWindow = (globalThis as any).window
-    const origResizeObserver = (globalThis as any).ResizeObserver
 
-    try {
-      ;(globalThis as any).HTMLVideoElement = FakeHTMLVideoElement
-      ;(globalThis as any).window = {}
-      ;(globalThis as any).ResizeObserver = undefined
-
+    withGlobals({ HTMLVideoElement: FakeHTMLVideoElement, window: {}, ResizeObserver: undefined }, () => {
       const video = Object.assign(new FakeHTMLVideoElement(), {
         paused: true,
         ended: false,
@@ -323,8 +516,7 @@ describe('Fix 4: Paused video progress event storm', () => {
         removeEventListener: () => {}
       })
 
-      Object.assign(renderer, {
-        _destroyed: false,
+      const renderer = createMockRenderer({
         _onDemandRender: true,
         _removeListeners: () => {},
         _scheduleRVFC: () => {},
@@ -339,18 +531,13 @@ describe('Fix 4: Paused video progress event storm', () => {
       expect(addedEvents).not.toContain('progress')
       expect(addedEvents).toContain('pause')
       expect(addedEvents).toContain('seeked')
-    } finally {
-      ;(globalThis as any).HTMLVideoElement = origHTMLVideoElement
-      ;(globalThis as any).window = origWindow
-      ;(globalThis as any).ResizeObserver = origResizeObserver
-    }
+    })
   })
 })
 
-describe('Fix 5: Slow-device livelock recovery and dynamic prefetch suspension', () => {
+describe('Slow-device livelock recovery and dynamic prefetch suspension', () => {
   test('rescues consecutive obsolete fallbacks, suspends prefetch under slow renders, and resumes when fast', () => {
     const timeline = Float64Array.from({ length: 40 }, (_, i) => i / 60) // 16.67ms frame period
-    const renderer = Object.create(AkariSub.prototype) as any
     const presented: number[] = []
     const workerMessages: Array<{ target: string; data: Record<string, unknown> }> = []
     const origNow = performance.now
@@ -359,11 +546,8 @@ describe('Fix 5: Slow-device livelock recovery and dynamic prefetch suspension',
     performance.now = () => fakeNow
 
     try {
-      Object.assign(renderer, {
-        _destroyed: false,
-        _workerReady: true,
+      const renderer = createMockRenderer({
         _video: { paused: false, ended: false, currentTime: 0, playbackRate: 1 },
-        _playstate: false,
         _videoWidth: 3840,
         _videoHeight: 2160,
         _canvasctrl: { width: 3840, height: 2160 },
@@ -371,8 +555,6 @@ describe('Fix 5: Slow-device livelock recovery and dynamic prefetch suspension',
         framePrefetch: 2,
         _adaptiveTiming: false,
         renderAhead: 0,
-        timeOffset: 0,
-        _renderEpoch: 1,
         _prepareFailureEpoch: -1,
         _prefetchSuspended: false,
         _slowRenderStreak: 0,
@@ -385,11 +567,7 @@ describe('Fix 5: Slow-device livelock recovery and dynamic prefetch suspension',
         _prepareQueue: [1, 2],
         _prepareRequests: new Map(),
         _pendingDemandTimes: [],
-        _demandTimings: new Map(),
         _nextPrepareId: 1,
-        _nextDemandId: 1,
-        _nextPresentationId: 1,
-        _latestPresentationId: 0,
         busy: false,
         _postWorkerMessage: (target: string, data: Record<string, unknown>) => {
           if (target !== 'presentation') workerMessages.push({ target, data })
@@ -481,324 +659,14 @@ describe('Fix 5: Slow-device livelock recovery and dynamic prefetch suspension',
       performance.now = origNow
     }
   })
-})
-
-describe('Fix 6: Bounded refresh-rate sampling lifecycle', () => {
-  test('does not spin while paused, stops after 48 valid samples while playing, and restarts on visibility/resize', () => {
-    const origRaf = globalThis.requestAnimationFrame
-    const origCancelRaf = globalThis.cancelAnimationFrame
-    const origDoc = globalThis.document
-
-    let nextId = 1
-    const rafCallbacks = new Map<number, (time: number) => void>()
-    let totalRafRequests = 0
-    let visibilityState: 'visible' | 'hidden' = 'visible'
-
-    try {
-      ;(globalThis as any).requestAnimationFrame = (cb: (time: number) => void) => {
-        totalRafRequests++
-        const id = nextId++
-        rafCallbacks.set(id, cb)
-        return id
-      }
-      ;(globalThis as any).cancelAnimationFrame = (id: number) => {
-        rafCallbacks.delete(id)
-      }
-      Object.defineProperty(globalThis, 'document', {
-        configurable: true,
-        value: {
-          get visibilityState() {
-            return visibilityState
-          }
-        }
-      })
-
-      const renderer = Object.create(AkariSub.prototype) as any
-      const video = { paused: true, ended: false, currentTime: 0, playbackRate: 1 }
-      Object.assign(renderer, {
-        _destroyed: false,
-        _video: video,
-        _playstate: true,
-        _frameTimeline: new Float64Array([0, 0.0417]),
-        _canvasParent: {},
-        _refreshSamples: [],
-        _refreshRafHandle: null,
-        _lastRefreshRafTime: undefined
-      })
-
-      // While paused: must NOT start rAF loop
-      renderer._startRefreshSampling()
-      expect(totalRafRequests).toBe(0)
-      expect(rafCallbacks.size).toBe(0)
-
-      // Start playing: collects 48 valid intervals (49 ticks) then STOPS automatically
-      video.paused = false
-      renderer._playstate = false
-      renderer._startRefreshSampling()
-      expect(rafCallbacks.size).toBe(1)
-
-      let ts = 1000
-      for (let i = 0; i < 100; i++) {
-        if (rafCallbacks.size === 0) break
-        const entries = [...rafCallbacks.entries()]
-        rafCallbacks.clear()
-        ts += 16.67
-        for (const [, cb] of entries) cb(ts)
-      }
-
-      expect(renderer._refreshSamples.length).toBe(48)
-      expect(totalRafRequests).toBe(49)
-      expect(rafCallbacks.size).toBe(0)
-      expect(renderer._refreshRafHandle).toBeNull()
-
-      // Calling _startRefreshSampling() again without reset is a no-op once 48 samples exist
-      renderer._startRefreshSampling()
-      expect(totalRafRequests).toBe(49)
-
-      // Resetting (e.g. on visibilitychange -> visible or resize) starts a fresh bounded burst
-      renderer._startRefreshSampling(true)
-      expect(renderer._refreshSamples.length).toBe(0)
-      expect(rafCallbacks.size).toBe(1)
-
-      // Tab hidden immediately stops sampling
-      visibilityState = 'hidden'
-      renderer._stopRefreshSampling()
-      expect(rafCallbacks.size).toBe(0)
-      renderer._startRefreshSampling(true)
-      expect(rafCallbacks.size).toBe(0)
-
-      // Pause stops sampling mid-flight
-      visibilityState = 'visible'
-      renderer._startRefreshSampling(true)
-      expect(rafCallbacks.size).toBe(1)
-      video.paused = true
-      renderer._playstate = true
-      const entries = [...rafCallbacks.entries()]
-      rafCallbacks.clear()
-      for (const [, cb] of entries) cb(ts + 16.67)
-      expect(rafCallbacks.size).toBe(0)
-      expect(renderer._refreshRafHandle).toBeNull()
-    } finally {
-      ;(globalThis as any).requestAnimationFrame = origRaf
-      ;(globalThis as any).cancelAnimationFrame = origCancelRaf
-      if (origDoc === undefined) {
-        Reflect.deleteProperty(globalThis, 'document')
-      } else {
-        Object.defineProperty(globalThis, 'document', { configurable: true, value: origDoc })
-      }
-    }
-  })
-})
-
-describe('PR #20 risk-hardening edge cases', () => {
-  test('flushPausedRender renders pending paused seek synchronously once and clears timer', () => {
-    let paused = true
-    let currentTime = 0
-    let timerId = 1
-    const timers = new Map<number, () => void>()
-    const renderedTimes: number[] = []
-
-    const scheduler = createWorkerRenderScheduler({
-      usingNativeRaf: true,
-      requestAnimationFrame: () => 1,
-      cancelAnimationFrame: () => {},
-      nowMs: () => 0,
-      getTargetFps: () => 24,
-      isPaused: () => paused,
-      isOnDemand: () => false,
-      hasForcedRender: () => false,
-      canRenderPaused: () => true,
-      onRender: () => renderedTimes.push(currentTime),
-      scheduleTimer: (cb) => {
-        const id = timerId++
-        timers.set(id, cb)
-        return id as unknown as ReturnType<typeof setTimeout>
-      },
-      clearTimer: (id) => {
-        timers.delete(id as unknown as number)
-      }
-    })
-
-    // Nothing pending -> flush is a no-op
-    expect(scheduler.flushPausedRender()).toBe(false)
-
-    // Burst of 50 paused seeks followed immediately by getStats() flush
-    for (let i = 1; i <= 50; i++) {
-      currentTime = i * 0.2
-      scheduler.schedulePausedRender()
-    }
-    expect(scheduler.hasPendingPausedRender).toBe(true)
-    expect(scheduler.flushPausedRender()).toBe(true)
-    expect(scheduler.hasPendingPausedRender).toBe(false)
-    expect(timers.size).toBe(0)
-    expect(renderedTimes).toEqual([10])
-
-    // Second flush does not double-render
-    expect(scheduler.flushPausedRender()).toBe(false)
-    expect(renderedTimes).toEqual([10])
-  })
-
-  test('rapid paused setCurrentTime followed by immediate resume renders once at new timestamp without delay', () => {
-    let paused = true
-    let now = 500
-    let currentTime = 1.0
-    let timerId = 1
-    let rafSeq = 1
-    const timers = new Map<number, () => void>()
-    const rafs = new Map<number, (ts?: number) => void>()
-    const renders: number[] = []
-
-    const scheduler = createWorkerRenderScheduler({
-      usingNativeRaf: true,
-      requestAnimationFrame: (cb) => {
-        const id = rafSeq++
-        rafs.set(id, cb)
-        return id
-      },
-      cancelAnimationFrame: (id) => {
-        rafs.delete(id)
-      },
-      nowMs: () => now,
-      getTargetFps: () => 24,
-      isPaused: () => paused,
-      isOnDemand: () => false,
-      hasForcedRender: () => false,
-      canRenderPaused: () => true,
-      onRender: () => {
-        renders.push(currentTime)
-      },
-      scheduleTimer: (cb) => {
-        const id = timerId++
-        timers.set(id, cb)
-        return id as unknown as ReturnType<typeof setTimeout>
-      },
-      clearTimer: (id) => {
-        timers.delete(id as unknown as number)
-      }
-    })
-
-    // Paused seek schedules coalesced macrotask
-    currentTime = 42.5
-    scheduler.schedulePausedRender()
-    expect(timers.size).toBe(1)
-
-    // Immediate resume cancels paused timer, resets throttle, and schedules RAF
-    paused = false
-    scheduler.cancelPausedRender()
-    scheduler.resetThrottle()
-    scheduler.scheduleRaf()
-    expect(timers.size).toBe(0)
-    expect(renders).toEqual([])
-
-    // Very first RAF tick renders immediately at 42.5
-    const entries = [...rafs.entries()]
-    rafs.clear()
-    for (const [, cb] of entries) cb(516.67)
-    expect(renders).toEqual([42.5])
-  })
-
-  test('RAF throttling handles targetFps <= 0, NaN, > refreshRate, backwards clock, and seek reset without stalling', () => {
-    for (const badFps of [0, -10, Number.NaN, Number.POSITIVE_INFINITY, 120, 5000]) {
-      let now = 100
-      let rafSeq = 1
-      const rafs = new Map<number, (ts?: number) => void>()
-      let renderCount = 0
-
-      const scheduler = createWorkerRenderScheduler({
-        usingNativeRaf: true,
-        requestAnimationFrame: (cb) => {
-          const id = rafSeq++
-          rafs.set(id, cb)
-          return id
-        },
-        cancelAnimationFrame: (id) => {
-          rafs.delete(id)
-        },
-        nowMs: () => now,
-        getTargetFps: () => badFps,
-        isPaused: () => false,
-        isOnDemand: () => false,
-        hasForcedRender: () => false,
-        canRenderPaused: () => true,
-        onRender: () => renderCount++
-      })
-
-      scheduler.scheduleRaf()
-      for (let i = 0; i < 12; i++) {
-        now += 1000 / 60
-        const entries = [...rafs.entries()]
-        rafs.clear()
-        for (const [, cb] of entries) cb(now)
-      }
-
-      // Must always make forward progress and render all ticks when fps >= 60 or non-positive
-      expect(renderCount).toBeGreaterThanOrEqual(12)
-
-      // Backwards clock jump must not stall the next tick
-      now = 10
-      const beforeBackwards = renderCount
-      const entries = [...rafs.entries()]
-      rafs.clear()
-      for (const [, cb] of entries) cb(now)
-      expect(renderCount).toBe(beforeBackwards + 1)
-
-      scheduler.destroy()
-    }
-
-    // Resetting throttle mid-interval (e.g., seek while playing at 24fps on 60Hz) renders on the very next tick
-    let now = 1000
-    let rafSeq = 1
-    const rafs = new Map<number, (ts?: number) => void>()
-    let renderCount = 0
-    const scheduler = createWorkerRenderScheduler({
-      usingNativeRaf: true,
-      requestAnimationFrame: (cb) => {
-        const id = rafSeq++
-        rafs.set(id, cb)
-        return id
-      },
-      cancelAnimationFrame: (id) => {
-        rafs.delete(id)
-      },
-      nowMs: () => now,
-      getTargetFps: () => 24,
-      isPaused: () => false,
-      isOnDemand: () => false,
-      hasForcedRender: () => false,
-      canRenderPaused: () => true,
-      onRender: () => renderCount++
-    })
-
-    scheduler.scheduleRaf()
-    // Tick 1 renders immediately
-    const tick = () => {
-      const entries = [...rafs.entries()]
-      rafs.clear()
-      for (const [, cb] of entries) cb(now)
-    }
-    tick()
-    expect(renderCount).toBe(1)
-
-    // Tick 2 at +16.67ms would normally be throttled at 24fps, but resetThrottle() lets it render immediately
-    now += 16.67
-    scheduler.resetThrottle()
-    tick()
-    expect(renderCount).toBe(2)
-    scheduler.destroy()
-  })
 
   test('prefetch overload detection scales by playback rate, resists VFR glitches and single hiccups, and resets on seek/rate drop', () => {
     // VFR timeline: 24fps with a single 2ms glitch at index 2
     const vfrTimeline = new Float64Array([0, 0.0417, 0.0834, 0.0854, 0.1271, 0.1688, 0.2105])
-    const renderer = Object.create(AkariSub.prototype) as any
     const video = { paused: false, ended: false, currentTime: 0.0834, playbackRate: 1 }
-
-    Object.assign(renderer, {
-      _destroyed: false,
+    const renderer = createMockRenderer({
       _onDemandRender: false,
       _video: video,
-      _playstate: false,
-      _timeOffset: 0,
       _frameTimeline: vfrTimeline,
       framePrefetch: 2,
       _prefetchSuspended: false,
@@ -806,9 +674,6 @@ describe('PR #20 risk-hardening edge cases', () => {
       _fastRenderStreak: 0,
       _consecutiveObsoleteFallbacks: 0,
       _prepareQueue: [],
-      _refreshSamples: [],
-      _refreshRafHandle: null,
-      _refreshRafGeneration: 0,
       setCurrentTime: () => {}
     })
 
@@ -853,76 +718,93 @@ describe('PR #20 risk-hardening edge cases', () => {
     renderer._syncVideoClock(new Event('seeked'))
     expect(renderer._prefetchSuspended).toBe(false)
   })
+})
+
+describe('Bounded refresh-rate sampling lifecycle', () => {
+  test('does not spin while paused, stops after 48 valid samples while playing, and restarts on visibility/resize', () => {
+    withFakeDomRaf((dom) => {
+      const video = { paused: true, ended: false, currentTime: 0, playbackRate: 1 }
+      const renderer = createMockRenderer({
+        _video: video,
+        _playstate: true,
+        _frameTimeline: new Float64Array([0, 0.0417]),
+        _canvasParent: {},
+        _lastRefreshRafTime: undefined
+      })
+
+      // While paused: must NOT start rAF loop
+      renderer._startRefreshSampling()
+      expect(dom.totalRafRequests).toBe(0)
+      expect(dom.rafs.size).toBe(0)
+
+      // Start playing: collects 48 valid intervals (49 ticks) then STOPS automatically
+      video.paused = false
+      renderer._playstate = false
+      renderer._startRefreshSampling()
+      expect(dom.rafs.size).toBe(1)
+
+      dom.drainRaf(16.67, 100)
+
+      expect(renderer._refreshSamples.length).toBe(48)
+      expect(dom.totalRafRequests).toBe(49)
+      expect(dom.rafs.size).toBe(0)
+      expect(renderer._refreshRafHandle).toBeNull()
+
+      // Calling _startRefreshSampling() again without reset is a no-op once 48 samples exist
+      renderer._startRefreshSampling()
+      expect(dom.totalRafRequests).toBe(49)
+
+      // Resetting (e.g. on visibilitychange -> visible or resize) starts a fresh bounded burst
+      renderer._startRefreshSampling(true)
+      expect(renderer._refreshSamples.length).toBe(0)
+      expect(dom.rafs.size).toBe(1)
+
+      // Tab hidden immediately stops sampling
+      dom.visibilityState = 'hidden'
+      renderer._stopRefreshSampling()
+      expect(dom.rafs.size).toBe(0)
+      renderer._startRefreshSampling(true)
+      expect(dom.rafs.size).toBe(0)
+
+      // Pause stops sampling mid-flight
+      dom.visibilityState = 'visible'
+      renderer._startRefreshSampling(true)
+      expect(dom.rafs.size).toBe(1)
+      video.paused = true
+      renderer._playstate = true
+      dom.tickOnce(16.67)
+      expect(dom.rafs.size).toBe(0)
+      expect(renderer._refreshRafHandle).toBeNull()
+    })
+  })
 
   test('refresh sampler is safe without DOM, never leaks listeners across setFrameTimeline/destroy, and re-samples after paused monitor change', () => {
-    const origDoc = globalThis.document
-    const origWin = globalThis.window
-    const origRaf = globalThis.requestAnimationFrame
-    const origCancelRaf = globalThis.cancelAnimationFrame
-
-    try {
-      // 1. Non-DOM environment (no document/window) does not throw
-      Object.defineProperty(globalThis, 'document', { configurable: true, value: undefined })
-      Object.defineProperty(globalThis, 'window', { configurable: true, value: undefined })
-
-      const headless = Object.create(AkariSub.prototype) as any
-      Object.assign(headless, {
-        _destroyed: false,
-        _refreshListenersAttached: false,
-        _refreshRafHandle: null,
-        _refreshRafGeneration: 0,
-        _refreshSamples: [],
+    // 1. Non-DOM environment (no document/window) does not throw
+    withGlobals({ document: undefined, window: undefined }, () => {
+      const headless = createMockRenderer({
         _boundVisibilityChange: () => {},
         _boundWindowResize: () => {}
       })
       expect(() => headless._attachRefreshListeners()).not.toThrow()
+      expect(headless._refreshListenersAttached).toBe(true)
       expect(() => headless._detachRefreshListeners()).not.toThrow()
+      expect(headless._refreshListenersAttached).toBe(false)
+    })
 
-      // 2. Listener attach/detach is strictly balanced (0 leaks across repeated setFrameTimeline + destroy)
-      let docAdded = 0
-      let docRemoved = 0
-      let winAdded = 0
-      let winRemoved = 0
-      let nextRafId = 1
-      const rafs = new Map<number, (ts: number) => void>()
-
-      Object.defineProperty(globalThis, 'document', {
-        configurable: true,
-        value: {
-          visibilityState: 'visible',
-          addEventListener: () => docAdded++,
-          removeEventListener: () => docRemoved++
-        }
-      })
-      Object.defineProperty(globalThis, 'window', {
-        configurable: true,
-        value: {
-          addEventListener: () => winAdded++,
-          removeEventListener: () => winRemoved++
-        }
-      })
-      ;(globalThis as any).requestAnimationFrame = (cb: (ts: number) => void) => {
-        const id = nextRafId++
-        rafs.set(id, cb)
-        return id
+    // 2. Listener attach/detach is strictly balanced (0 leaks across repeated setFrameTimeline + destroy)
+    withFakeDomRaf((dom) => {
+      const video = {
+        paused: false,
+        ended: false,
+        currentTime: 0,
+        playbackRate: 1,
+        removeEventListener: () => {}
       }
-      ;(globalThis as any).cancelAnimationFrame = (id: number) => {
-        rafs.delete(id)
-      }
-
-      const video = { paused: false, ended: false, currentTime: 0, playbackRate: 1 }
-      const renderer = Object.create(AkariSub.prototype) as any
-      Object.assign(renderer, {
-        _destroyed: false,
+      const renderer = createMockRenderer({
         _video: video,
-        _playstate: false,
         _canvasParent: {},
         _frameTimeline: new Float64Array([0, 0.0417]),
         framePrefetch: 2,
-        _refreshSamples: [],
-        _refreshRafHandle: null,
-        _refreshRafGeneration: 0,
-        _refreshListenersAttached: false,
         _boundVisibilityChange: () => {},
         _boundWindowResize: () => {},
         _bumpRenderEpoch: () => {},
@@ -930,22 +812,24 @@ describe('PR #20 risk-hardening edge cases', () => {
         _syncVideoClock: () => {},
         _currentExactFrameMediaTime: () => 0,
         _primePreparedFrames: () => {},
-        _dispatchNextPreparation: () => {}
+        _dispatchNextPreparation: () => {},
+        _clearPreparedFrames: () => {},
+        _clearStagePools: () => {},
+        _cancelRVFC: () => {},
+        _cancelColorSpaceRVFC: () => {},
+        _gpuSnapshotPool: [],
+        _pendingWorkerRejectors: new Set(),
+        _worker: { terminate: () => {} },
+        _postWorkerMessage: () => {}
       })
 
       renderer.setFrameTimeline([0, 0.0417])
       renderer.setFrameTimeline([0, 0.0167]) // second call must not double-attach
-      expect(docAdded).toBe(1)
-      expect(winAdded).toBe(1)
+      expect(dom.docListeners.added).toBe(1)
+      expect(dom.winListeners.added).toBe(1)
 
       // Collect 48 samples at 60Hz (16.67ms)
-      let ts = 1000
-      for (let i = 0; i < 60 && rafs.size > 0; i++) {
-        const entries = [...rafs.entries()]
-        rafs.clear()
-        ts += 16.67
-        for (const [, cb] of entries) cb(ts)
-      }
+      dom.drainRaf(16.67, 60)
       expect(renderer._refreshSamples.length).toBe(48)
 
       // Pause and simulate moving to a 120Hz monitor (triggers reset while paused!)
@@ -953,37 +837,38 @@ describe('PR #20 risk-hardening edge cases', () => {
       renderer._playstate = true
       renderer._startRefreshSampling(true)
       expect(renderer._refreshSamples.length).toBe(0) // stale 60Hz samples cleared!
-      expect(rafs.size).toBe(0) // does not spin while paused
+      expect(dom.rafs.size).toBe(0) // does not spin while paused
 
       // Resume on 120Hz monitor -> immediately collects 48 fresh 8.33ms samples and stops
       video.paused = false
       renderer._playstate = false
       renderer._startRefreshSampling()
-      expect(rafs.size).toBe(1)
-      for (let i = 0; i < 60 && rafs.size > 0; i++) {
-        const entries = [...rafs.entries()]
-        rafs.clear()
-        ts += 8.33
-        for (const [, cb] of entries) cb(ts)
-      }
+      expect(dom.rafs.size).toBe(1)
+      dom.drainRaf(8.33, 60)
       expect(renderer._refreshSamples.length).toBe(48)
       expect(renderer._refreshSamples[0]).toBeCloseTo(8.33, 2)
-      expect(rafs.size).toBe(0)
+      expect(dom.rafs.size).toBe(0)
 
       // Clearing timeline detaches cleanly with 0 leaks
       renderer.setFrameTimeline(null)
-      expect(docRemoved).toBe(1)
-      expect(winRemoved).toBe(1)
+      expect(dom.docListeners.removed).toBe(1)
+      expect(dom.winListeners.removed).toBe(1)
       renderer._detachRefreshListeners() // idempotent
-      expect(docRemoved).toBe(1)
-      expect(winRemoved).toBe(1)
-    } finally {
-      ;(globalThis as any).requestAnimationFrame = origRaf
-      ;(globalThis as any).cancelAnimationFrame = origCancelRaf
-      if (origDoc === undefined) Reflect.deleteProperty(globalThis, 'document')
-      else Object.defineProperty(globalThis, 'document', { configurable: true, value: origDoc })
-      if (origWin === undefined) Reflect.deleteProperty(globalThis, 'window')
-      else Object.defineProperty(globalThis, 'window', { configurable: true, value: origWin })
-    }
+      expect(dom.docListeners.removed).toBe(1)
+      expect(dom.winListeners.removed).toBe(1)
+
+      // Re-attaching timeline and calling destroy() cancels active refresh rAF and detaches all listeners
+      renderer.setFrameTimeline([0, 0.0417])
+      expect(dom.docListeners.added).toBe(2)
+      expect(dom.winListeners.added).toBe(2)
+      expect(dom.rafs.size).toBe(1)
+
+      renderer.destroy()
+      expect(dom.rafs.size).toBe(0)
+      expect(renderer._refreshRafHandle).toBeNull()
+      expect(dom.docListeners.removed).toBe(2)
+      expect(dom.winListeners.removed).toBe(2)
+      expect(renderer._refreshListenersAttached).toBe(false)
+    })
   })
 })

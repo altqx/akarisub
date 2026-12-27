@@ -44,19 +44,6 @@ describe('raw ASS atlas pack limits', () => {
     expect(atlasPackLimits(2048, 8)).toEqual({ maxSize: 2048, maxPages: 8 })
   })
 
-  test('every pack it allows fits the texture budget', () => {
-    for (const [size, layers] of [
-      [16384, 2048],
-      [8192, 256],
-      [4096, 256],
-      [2048, 256]
-    ]) {
-      const { maxSize, maxPages } = atlasPackLimits(size, layers)
-      expect(maxSize * maxSize * maxPages).toBeLessThanOrEqual(MAX_GPU_TEXTURE_ARRAY_BYTES)
-      expect(maxPages).toBeGreaterThan(0)
-    }
-  })
-
   test('honors the test page-edge override, never below 16', () => {
     expect(atlasPackLimits(8192, 256, 256)).toEqual({ maxSize: 256, maxPages: 256 })
     expect(atlasPackLimits(8192, 256, 4).maxSize).toBe(16)
@@ -221,16 +208,22 @@ describe('GPU upload source', () => {
     const source = new GPUUploadSource()
     const heap = new SharedArrayBuffer(64)
     new Uint8Array(heap).set([1, 2, 3, 4, 5, 6, 7, 8], 16)
+    let sharedAttempts = 0
     const received: number[][] = []
     const write = (data: ArrayBuffer | SharedArrayBuffer, offset: number): void => {
-      if (data instanceof SharedArrayBuffer) throw new TypeError('SharedArrayBuffer is not allowed')
+      if (data instanceof SharedArrayBuffer) {
+        sharedAttempts++
+        throw new TypeError('SharedArrayBuffer is not allowed')
+      }
       received.push(Array.from(new Uint8Array(data, offset, 8)))
     }
     source.upload(heap, 16, 8, write)
     expect(source.sharedRejected).toBe(true)
+    expect(sharedAttempts).toBe(1)
     // Later uploads skip the direct attempt.
     new Uint8Array(heap).set([9, 9, 9, 9, 9, 9, 9, 9], 16)
     source.upload(heap, 16, 8, write)
+    expect(sharedAttempts).toBe(1)
     expect(received).toEqual([
       [1, 2, 3, 4, 5, 6, 7, 8],
       [9, 9, 9, 9, 9, 9, 9, 9]

@@ -12,6 +12,7 @@ import { parseStreamingTrackOptions } from '../src/ts/streaming'
 import type { CueEvent } from '../src/ts/types'
 import { WebGPURenderer } from '../src/ts/webgpu-renderer'
 import { WebGL2Renderer } from '../src/ts/webgl2-renderer'
+import { installEventTargetMock } from './helpers/media-mocks'
 
 const cue = (index: number, start = 1, duration = 2): CueEvent => ({
   index,
@@ -23,30 +24,41 @@ const cue = (index: number, start = 1, duration = 2): CueEvent => ({
   layer: 0
 })
 
-const installEventTargetMock = (renderer: any) => {
-  const listeners = new Map<string, Set<(event: any) => void>>()
-  renderer.addEventListener = (type: string, listener: (event: any) => void) => {
-    let handlers = listeners.get(type)
-    if (!handlers) listeners.set(type, (handlers = new Set()))
-    handlers.add(listener)
-  }
-  renderer.removeEventListener = (type: string, listener: (event: any) => void) => {
-    listeners.get(type)?.delete(listener)
-  }
-  renderer.dispatchEvent = (event: any) => {
-    for (const listener of [...(listeners.get(event.type) ?? [])]) listener(event)
-    return true
-  }
-
-  return {
-    dispatch(type: string, event: Record<string, unknown> = {}) {
-      renderer.dispatchEvent({ type, ...event })
+const createTrackRenderer = (overrides: Record<string, unknown> = {}) => {
+  const renderer = Object.create(AkariSub.prototype) as any
+  const events = installEventTargetMock(renderer)
+  Object.assign(
+    renderer,
+    {
+      _destroyed: false,
+      _workerReady: true,
+      _loaded: Promise.resolve(),
+      _destroyedSignal: new Promise<void>(() => {}),
+      _pendingWorkerRejectors: new Set<(error: Error) => void>(),
+      _pendingTrackReadyWaiters: new Map(),
+      _frameBufferReadyEvent: null,
+      _nextTrackRequestId: 1,
+      _preloadedTrackId: 1,
+      _ctx: null,
+      _bumpRenderEpoch: () => {},
+      _syncVideoClock: () => {},
+      _fetchFromWorker: async (message: Record<string, unknown>) => ({ success: true, id: message.id })
     },
-    count(type: string) {
-      return listeners.get(type)?.size ?? 0
-    }
-  }
+    overrides
+  )
+  return { renderer, events }
 }
+
+const pausedExactRunwayConfig = () => ({
+  _onDemandRender: true,
+  _frameTimeline: new Float64Array([0, 0.04, 0.08]),
+  framePrefetch: 2,
+  _video: { paused: true, currentTime: 0, playbackRate: 1 },
+  busy: true,
+  _currentExactFrameMediaTime: () => 0,
+  _primePreparedFrames: () => {},
+  _dispatchNextPreparation: () => {}
+})
 
 describe('libass cue timestamps', () => {
   test('keeps cue tracking enabled unless explicitly disabled', () => {
@@ -144,23 +156,8 @@ describe('streaming track options', () => {
 
 describe('AkariSub track swap and callbacks', () => {
   test('preloadTrack waits for the worker handle before swapping', async () => {
-    const renderer = Object.create(AkariSub.prototype) as AkariSub & {
-      _destroyed: boolean
-      _workerReady: boolean
-      _loaded: Promise<void>
-      _destroyedSignal: Promise<void>
-      _nextTrackRequestId: number
-      _preloadedTrackId: number | null
-      _fetchFromWorker: (message: Record<string, unknown>) => Promise<Record<string, unknown>>
-    }
     const posted: Record<string, unknown>[] = []
-
-    Object.assign(renderer, {
-      _destroyed: false,
-      _workerReady: true,
-      _loaded: Promise.resolve(),
-      _destroyedSignal: new Promise<void>(() => {}),
-      _nextTrackRequestId: 1,
+    const { renderer } = createTrackRenderer({
       _preloadedTrackId: null,
       _fetchFromWorker: async (message: Record<string, unknown>) => {
         posted.push(message)
@@ -175,21 +172,12 @@ describe('AkariSub track swap and callbacks', () => {
   })
 
   test('activatePreloadedTrack waits for its tagged readiness after the worker response', async () => {
-    const renderer = Object.create(AkariSub.prototype) as any
     const calls: string[] = []
-    const events = installEventTargetMock(renderer)
     let resolveResponse!: (response: Record<string, unknown>) => void
     const response = new Promise<Record<string, unknown>>((resolve) => {
       resolveResponse = resolve
     })
-
-    Object.assign(renderer, {
-      _destroyed: false,
-      _workerReady: true,
-      _loaded: Promise.resolve(),
-      _destroyedSignal: new Promise<void>(() => {}),
-      _pendingWorkerRejectors: new Set(),
-      _pendingTrackReadyWaiters: new Map(),
+    const { renderer, events } = createTrackRenderer({
       _nextTrackRequestId: 3,
       _preloadedTrackId: 4,
       _ctx: { filter: 'url("#f")' },
@@ -222,17 +210,8 @@ describe('AkariSub track swap and callbacks', () => {
   })
 
   test('activatePreloadedTrack keeps offscreen Canvas2D attached on color-space mismatch', async () => {
-    const renderer = Object.create(AkariSub.prototype) as any
     const calls: string[] = []
-    installEventTargetMock(renderer)
-
-    Object.assign(renderer, {
-      _destroyed: false,
-      _workerReady: true,
-      _loaded: Promise.resolve(),
-      _destroyedSignal: new Promise<void>(() => {}),
-      _pendingWorkerRejectors: new Set(),
-      _pendingTrackReadyWaiters: new Map(),
+    const { renderer } = createTrackRenderer({
       _nextTrackRequestId: 7,
       _preloadedTrackId: 8,
       _offscreenRender: true,
@@ -260,30 +239,10 @@ describe('AkariSub track swap and callbacks', () => {
   })
 
   test('a later track change rejects a paused exact activation instead of stranding its runway wait', async () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const events = installEventTargetMock(renderer)
-
-    Object.assign(renderer, {
-      _destroyed: false,
-      _workerReady: true,
-      _loaded: Promise.resolve(),
-      _destroyedSignal: new Promise<void>(() => {}),
-      _pendingWorkerRejectors: new Set(),
-      _pendingTrackReadyWaiters: new Map(),
-      _frameBufferReadyEvent: null,
+    const { renderer, events } = createTrackRenderer({
+      ...pausedExactRunwayConfig(),
       _nextTrackRequestId: 30,
       _preloadedTrackId: 31,
-      _ctx: null,
-      _onDemandRender: true,
-      _frameTimeline: new Float64Array([0, 0.04, 0.08]),
-      framePrefetch: 2,
-      _video: { paused: true, currentTime: 0, playbackRate: 1 },
-      busy: true,
-      _bumpRenderEpoch: () => {},
-      _syncVideoClock: () => {},
-      _currentExactFrameMediaTime: () => 0,
-      _primePreparedFrames: () => {},
-      _dispatchNextPreparation: () => {},
       _fetchFromWorker: async (message: Record<string, unknown>) => {
         renderer._trackReady({ requestId: message.requestId })
         return { success: true, id: message.id }
@@ -308,51 +267,33 @@ describe('AkariSub track swap and callbacks', () => {
   })
 
   test('freeTrack immediately supersedes a paused exact activation runway', async () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const events = installEventTargetMock(renderer)
     const posted: string[] = []
-    let resolveActivation: (() => void) | undefined
-
-    Object.assign(renderer, {
-      _destroyed: false,
-      _workerReady: true,
-      _loaded: Promise.resolve(),
-      _destroyedSignal: new Promise<void>(() => {}),
-      _pendingWorkerRejectors: new Set(),
-      _pendingTrackReadyWaiters: new Map(),
-      _frameBufferReadyEvent: null,
+    const { renderer, events } = createTrackRenderer({
+      ...pausedExactRunwayConfig(),
       _nextTrackRequestId: 40,
       _preloadedTrackId: 41,
-      _ctx: null,
-      _onDemandRender: true,
-      _frameTimeline: new Float64Array([0, 0.04, 0.08]),
-      framePrefetch: 2,
-      _video: { paused: true, currentTime: 0, playbackRate: 1 },
-      busy: true,
-      _bumpRenderEpoch: () => {},
-      _syncVideoClock: () => {},
-      _currentExactFrameMediaTime: () => 0,
-      _primePreparedFrames: () => {},
-      _dispatchNextPreparation: () => {},
       sendMessage: async (target: string) => {
         posted.push(target)
       },
-      _fetchFromWorker: (message: Record<string, unknown>) =>
-        new Promise((resolve) => {
-          resolveActivation = () => resolve({ success: true, id: message.id })
-        })
+      _fetchFromWorker: async (message: Record<string, unknown>) => {
+        renderer._trackReady({ requestId: message.requestId })
+        return { success: true, id: message.id }
+      }
     })
 
     const activation = renderer.activatePreloadedTrack()
-    expect(renderer._frameBufferReadyEvent).toBe(null)
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(renderer._frameBufferReadyEvent).toEqual({ type: 'trackReady', requestId: 40 })
     expect(renderer._pendingTrackReadyWaiters.size).toBe(1)
+
     renderer.freeTrack()
+    expect(renderer._frameBufferReadyEvent).toBe(null)
     expect(renderer._pendingTrackReadyWaiters.size).toBe(0)
-    resolveActivation?.()
 
     await expect(activation).rejects.toThrow('superseded by a newer track change')
     expect(posted).toEqual(['freeTrack'])
-    expect(renderer._frameBufferReadyEvent).toBe(null)
     expect(events.count('trackReady')).toBe(0)
     expect(events.count('error')).toBe(0)
     expect(renderer._pendingWorkerRejectors.size).toBe(0)
@@ -360,22 +301,10 @@ describe('AkariSub track swap and callbacks', () => {
   })
 
   test('activatePreloadedTrack ignores stale readiness and rejects cleanly on renderer error', async () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const events = installEventTargetMock(renderer)
     let requestId = -1
-
-    Object.assign(renderer, {
-      _destroyed: false,
-      _workerReady: true,
-      _loaded: Promise.resolve(),
-      _destroyedSignal: new Promise<void>(() => {}),
-      _pendingWorkerRejectors: new Set(),
-      _pendingTrackReadyWaiters: new Map(),
+    const { renderer, events } = createTrackRenderer({
       _nextTrackRequestId: 8,
       _preloadedTrackId: 12,
-      _ctx: null,
-      _bumpRenderEpoch: () => {},
-      _syncVideoClock: () => {},
       _fetchFromWorker: async (message: Record<string, unknown>) => {
         requestId = Number(message.requestId)
         return { success: true, id: message.id }
@@ -402,19 +331,9 @@ describe('AkariSub track swap and callbacks', () => {
   })
 
   test('activatePreloadedTrack cleans its readiness waiter when activation is rejected', async () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const events = installEventTargetMock(renderer)
-
-    Object.assign(renderer, {
-      _destroyed: false,
-      _workerReady: true,
-      _loaded: Promise.resolve(),
-      _destroyedSignal: new Promise<void>(() => {}),
-      _pendingWorkerRejectors: new Set(),
-      _pendingTrackReadyWaiters: new Map(),
+    const { renderer, events } = createTrackRenderer({
       _nextTrackRequestId: 14,
       _preloadedTrackId: 20,
-      _bumpRenderEpoch: () => {},
       _fetchFromWorker: async () => ({ success: false, error: 'activation rejected' })
     })
 
@@ -425,22 +344,9 @@ describe('AkariSub track swap and callbacks', () => {
   })
 
   test('activatePreloadedTrack rejects and cleans readiness when the renderer is destroyed', async () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const events = installEventTargetMock(renderer)
-
-    Object.assign(renderer, {
-      _destroyed: false,
-      _workerReady: true,
-      _loaded: Promise.resolve(),
-      _destroyedSignal: new Promise<void>(() => {}),
-      _pendingWorkerRejectors: new Set<(error: Error) => void>(),
-      _pendingTrackReadyWaiters: new Map(),
+    const { renderer, events } = createTrackRenderer({
       _nextTrackRequestId: 21,
-      _preloadedTrackId: 22,
-      _ctx: null,
-      _bumpRenderEpoch: () => {},
-      _syncVideoClock: () => {},
-      _fetchFromWorker: async (message: Record<string, unknown>) => ({ success: true, id: message.id })
+      _preloadedTrackId: 22
     })
 
     const activation = renderer.activatePreloadedTrack()
@@ -457,15 +363,8 @@ describe('AkariSub track swap and callbacks', () => {
 
   test('initStreamingTrack posts a parsed header without replacing via setTrack', () => {
     const posted: Array<{ target: string; options?: unknown }> = []
-    const renderer = Object.create(AkariSub.prototype) as AkariSub & {
-      _bumpRenderEpoch: () => void
-      _ctx: { filter: string } | null
-      sendMessage: (target: string, data?: Record<string, unknown>) => Promise<void>
-    }
-
-    Object.assign(renderer, {
+    const { renderer } = createTrackRenderer({
       _ctx: { filter: 'url("#f")' },
-      _bumpRenderEpoch: () => {},
       sendMessage: async (target: string, data?: Record<string, unknown>) => {
         posted.push({ target, options: data?.options })
       }
@@ -484,32 +383,16 @@ describe('AkariSub track swap and callbacks', () => {
   test('dispatches cue, render, and performance callbacks without getEvents polling', () => {
     const entered: CueEvent[] = []
     const exited: CueEvent[] = []
-    const renders: Array<{ time: number; cached: boolean }> = []
+    const renders: Array<Record<string, unknown>> = []
     const warnings: Array<{ kind: string }> = []
-    const renderer = Object.create(AkariSub.prototype) as AkariSub & {
-      _rendererType: string
-      _pendingDemandTimes: unknown[]
-      _onCueEnter: (cue: CueEvent) => void
-      _onCueExit: (cue: CueEvent) => void
-      _onRender: (event: { time: number; cached: boolean }) => void
-      _onPerformanceWarning: (warning: { kind: string }) => void
-      _cues: (data: { time: number; entered: CueEvent[]; exited: CueEvent[] }) => void
-      _renderInfo: (data: {
-        time: number
-        cached: boolean
-        renderTimeMs: number
-        imageCount: number
-        framesDropped: number
-        pendingRenders: number
-      }) => void
-    }
+    const renderer = Object.create(AkariSub.prototype) as any
 
     Object.assign(renderer, {
       _rendererType: 'canvas2d',
       _pendingDemandTimes: [],
       _onCueEnter: (cue: CueEvent) => entered.push(cue),
       _onCueExit: (cue: CueEvent) => exited.push(cue),
-      _onRender: (event: { time: number; cached: boolean }) => renders.push(event),
+      _onRender: (event: Record<string, unknown>) => renders.push(event),
       _onPerformanceWarning: (warning: { kind: string }) => warnings.push(warning),
       dispatchEvent: () => true
     })
@@ -554,12 +437,7 @@ describe('AkariSub track swap and callbacks', () => {
 
   test('fires onRendererChange for backend changes and same-backend recovery', () => {
     const changes: Array<{ previous: string; rendererType: string; reason?: string }> = []
-    const renderer = Object.create(AkariSub.prototype) as AkariSub & {
-      _destroyed: boolean
-      _rendererType: string
-      _onRendererChange: (event: { previous: string; rendererType: string; reason?: string }) => void
-      _setRendererType: (next: string, reason?: 'device-lost' | 'context-lost') => void
-    }
+    const renderer = Object.create(AkariSub.prototype) as any
 
     Object.assign(renderer, {
       _destroyed: false,

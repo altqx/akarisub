@@ -1,15 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { TrackLifecycle, type TrackLoader } from '../src/ts/track-lifecycle'
 import type { EncryptedSubtitleContent } from '../src/ts/types'
+import { deferred } from './helpers/media-mocks'
 
-const deferred = <T>() => {
-  let resolve!: (value: T) => void, reject!: (error: unknown) => void
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes
-    reject = no
-  })
-  return { promise, resolve, reject }
-}
 const encrypted = {} as EncryptedSubtitleContent
 function harness(overrides: Partial<TrackLoader> = {}) {
   const calls: string[] = []

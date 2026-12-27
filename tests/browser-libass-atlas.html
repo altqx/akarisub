@@ -69,16 +69,27 @@ Dialogue: 1,0:00:10.00,0:00:12.00,Default,,0,0,0,,{\pos(320,250)\fs150\blur10\bo
   const debugOn = (target, action, data = {}) =>
     new Promise((resolve, reject) => {
       const requestId = nextRequestId++
-      const timer = setTimeout(() => reject(new Error(`rawAssDebug ${action} timed out`)), 10000)
+      const cleanup = () => {
+        clearTimeout(timer)
+        target._worker?.removeEventListener('message', onMessage)
+      }
+      const fail = (error) => {
+        cleanup()
+        reject(error)
+      }
+      const timer = setTimeout(() => fail(new Error(`rawAssDebug ${action} timed out`)), 10000)
       const onMessage = (event) => {
         if (event.data?.target !== 'rawAssDebug' || event.data.requestId !== requestId) return
-        target._worker.removeEventListener('message', onMessage)
-        clearTimeout(timer)
+        cleanup()
         if (event.data.error) reject(new Error(event.data.error))
         else resolve(event.data)
       }
       target._worker.addEventListener('message', onMessage)
-      target.sendMessage('rawAssDebug', { action, requestId, ...data })
+      try {
+        Promise.resolve(target.sendMessage('rawAssDebug', { action, requestId, ...data })).catch(fail)
+      } catch (error) {
+        fail(error)
+      }
     })
   const debug = (action, data) => debugOn(renderer, action, data)
 
@@ -135,6 +146,38 @@ Dialogue: 1,0:00:10.00,0:00:12.00,Default,,0,0,0,,{\pos(320,250)\fs150\blur10\bo
       presented = coveredPixels(ctx.getImageData(0, 0, probe.width, probe.height).data)
     }
     return presented
+  }
+
+  // Overflow fallback, unchanged-frame reuse, and integer-\move reuse (shared by WebGL2 and WebGPU).
+  const checkOverflowAndReuse = async (target, prefix, references) => {
+    const overflow = await captureOn(target, 11.0, true, 16)
+    const overflowDiff = compare(overflow.pixels, references[11.0])
+    report[`${prefix}page-overflow-fallback`] = { ...summary(overflow), ...overflowDiff }
+    check(`${prefix}overflow-status`, overflow.atlas?.status === -1, report[`${prefix}page-overflow-fallback`])
+    check(`${prefix}overflow-path`, overflow.path === 'images', overflow.path)
+    check(`${prefix}overflow-identical`, overflowDiff.differingBytes === 0, overflowDiff)
+
+    const static1 = await captureOn(target, 0.5, true)
+    const static2 = await captureOn(target, 1.5, true)
+    const staticDiff = compare(static2.pixels, references[0.5])
+    report[`${prefix}static-reuse`] = { first: summary(static1), second: summary(static2), ...staticDiff }
+    check(`${prefix}static-reuse-flags`, static2.atlas?.frame.pixelsChanged === false && static2.atlas?.frame.instancesChanged === false, report[`${prefix}static-reuse`])
+    check(`${prefix}static-reuse-no-upload`, static2.stats.pixelUploads === static1.stats.pixelUploads && static2.stats.instanceUploads === static1.stats.instanceUploads, report[`${prefix}static-reuse`])
+    check(`${prefix}static-reuse-identical`, staticDiff.differingBytes === 0, staticDiff)
+
+    const move1 = await captureOn(target, 2.5, true)
+    const move2 = await captureOn(target, 3.0, true)
+    const moveDiff = compare(move2.pixels, references[3.0])
+    report[`${prefix}move-reuse`] = { first: summary(move1), second: summary(move2), ...moveDiff }
+    check(`${prefix}move-reuse-identical`, moveDiff.differingBytes === 0, moveDiff)
+    check(
+      `${prefix}move-reuse-instances-only`,
+      move2.atlas?.frame.pixelsChanged === false &&
+        move2.atlas?.frame.instancesChanged === true &&
+        move2.stats.pixelUploads === move1.stats.pixelUploads &&
+        move2.stats.instanceUploads === move1.stats.instanceUploads + 1,
+      report[`${prefix}move-reuse`]
+    )
   }
 
   // A pack that is not drawn must still reach the GPU with the next draw.
@@ -249,38 +292,8 @@ Dialogue: 1,0:00:10.00,0:00:12.00,Default,,0,0,0,,{\pos(320,250)\fs150\blur10\bo
       check(`${name}-pages`, (atlasFrame.atlas?.frame.pages ?? 0) >= minPages, report[name])
     }
 
-    // 2. A frame that does not fit max_pages falls back to per-image uploads.
-    const overflow = await capture(11.0, true, 16)
-    report['page-overflow-fallback'] = { ...summary(overflow), ...compare(overflow.pixels, references[11.0]) }
-    check('overflow-status', overflow.atlas?.status === -1, report['page-overflow-fallback'])
-    check('overflow-path', overflow.path === 'images', overflow.path)
-    check('overflow-identical', compare(overflow.pixels, references[11.0]).differingBytes === 0, null)
-
-    // 3. Unchanged frames reuse the uploaded atlas: no page or instance upload.
-    const static1 = await capture(0.5, true)
-    const static2 = await capture(1.5, true)
-    report['static-reuse'] = { first: summary(static1), second: summary(static2) }
-    check('static-reuse-flags', static2.atlas?.frame.pixelsChanged === false && static2.atlas?.frame.instancesChanged === false, report['static-reuse'])
-    check(
-      'static-reuse-no-upload',
-      static2.stats.pixelUploads === static1.stats.pixelUploads && static2.stats.instanceUploads === static1.stats.instanceUploads,
-      report['static-reuse']
-    )
-    check('static-reuse-identical', compare(static2.pixels, references[0.5]).differingBytes === 0, null)
-
-    // Integer \move steps keep the bitmaps: libass reports only instances changed.
-    const move1 = await capture(2.5, true)
-    const move2 = await capture(3.0, true)
-    report['move-reuse'] = { first: summary(move1), second: summary(move2) }
-    check('move-reuse-identical', compare(move2.pixels, references[3.0]).differingBytes === 0, null)
-    check(
-      'move-reuse-instances-only',
-      move2.atlas?.frame.pixelsChanged === false &&
-        move2.atlas?.frame.instancesChanged === true &&
-        move2.stats.pixelUploads === move1.stats.pixelUploads &&
-        move2.stats.instanceUploads === move1.stats.instanceUploads + 1,
-      report['move-reuse']
-    )
+    // 2-3. Overflow fallback, unchanged-frame reuse, and integer-\move reuse.
+    await checkOverflowAndReuse(renderer, '', references)
 
     await checkUndrawnPacks(renderer, '', references[0.5])
 
@@ -379,37 +392,7 @@ Dialogue: 1,0:00:10.00,0:00:12.00,Default,,0,0,0,,{\pos(320,250)\fs150\blur10\bo
           check(`webgpu-${name}-pages`, (atlasFrame.atlas?.frame.pages ?? 0) >= minPages, report[`webgpu-${name}`])
         }
 
-        const gpuOverflow = await gpuCapture(11.0, true, 16)
-        report['webgpu-page-overflow-fallback'] = { ...summary(gpuOverflow), ...compare(gpuOverflow.pixels, references[11.0]) }
-        check('webgpu-overflow-status', gpuOverflow.atlas?.status === -1, report['webgpu-page-overflow-fallback'])
-        check('webgpu-overflow-path', gpuOverflow.path === 'images', gpuOverflow.path)
-        check('webgpu-overflow-identical', compare(gpuOverflow.pixels, references[11.0]).differingBytes === 0, null)
-
-        const gpuStatic1 = await gpuCapture(0.5, true)
-        const gpuStatic2 = await gpuCapture(1.5, true)
-        report['webgpu-static-reuse'] = { first: summary(gpuStatic1), second: summary(gpuStatic2) }
-        check(
-          'webgpu-static-reuse-no-upload',
-          gpuStatic2.atlas?.frame.pixelsChanged === false &&
-            gpuStatic2.atlas?.frame.instancesChanged === false &&
-            gpuStatic2.stats.pixelUploads === gpuStatic1.stats.pixelUploads &&
-            gpuStatic2.stats.instanceUploads === gpuStatic1.stats.instanceUploads,
-          report['webgpu-static-reuse']
-        )
-        check('webgpu-static-reuse-identical', compare(gpuStatic2.pixels, references[0.5]).differingBytes === 0, null)
-
-        const gpuMove1 = await gpuCapture(2.5, true)
-        const gpuMove2 = await gpuCapture(3.0, true)
-        report['webgpu-move-reuse'] = { first: summary(gpuMove1), second: summary(gpuMove2) }
-        check('webgpu-move-reuse-identical', compare(gpuMove2.pixels, references[3.0]).differingBytes === 0, null)
-        check(
-          'webgpu-move-reuse-instances-only',
-          gpuMove2.atlas?.frame.pixelsChanged === false &&
-            gpuMove2.atlas?.frame.instancesChanged === true &&
-            gpuMove2.stats.pixelUploads === gpuMove1.stats.pixelUploads &&
-            gpuMove2.stats.instanceUploads === gpuMove1.stats.instanceUploads + 1,
-          report['webgpu-move-reuse']
-        )
+        await checkOverflowAndReuse(gpuRenderer, 'webgpu-', references)
 
         await checkUndrawnPacks(gpuRenderer, 'webgpu-', references[0.5])
 
