@@ -71,10 +71,15 @@ ${lines.join('\n')}
     await check('moved-e10-new-time', 5000.5, true)
     await check('moved-e10-old-time', 100.5, false)
 
-    // Stretch an event of the second block over a gap.
+    // Stretch an event of the second block over a gap, then restore its
+    // duration so it does not shadow later events like E150.
     renderer.setEvent({ Duration: 4000000 }, 70)
     await renderer.getEvents()
     await check('stretched-e70', 3000.5, true)
+
+    renderer.setEvent({ Duration: 1000 }, 70)
+    await renderer.getEvents()
+    await check('restored-e70-gap', 3000.5, false)
 
     // Remove an event from the middle; the later events move down by one.
     renderer.removeEvent(5)
@@ -82,6 +87,7 @@ ${lines.join('\n')}
     await check('removed-e5', 50.5, false)
     await check('after-remove-e6', 60.5, true)
     await check('after-remove-e150', 1500.5, true)
+    await check('after-remove-e150-gap', 1505.5, false)
     await check('after-remove-moved-e10', 5000.5, true)
 
     const failures = observations.filter(([, actual, expected]) => actual !== expected)

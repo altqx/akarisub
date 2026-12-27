@@ -18,11 +18,98 @@ import {
   subtitleTimeForFrame,
   updateTimingCompensation
 } from '../src/ts/timing'
+import { deferred, FakeImageData, MockImageBitmap, withGlobals } from './helpers/media-mocks'
 
 const presentationWith = (renderer: any, frames: Iterable<[number, PreparedFrame]> = []) => {
   const presentation = renderer._presentation
   for (const [index, frame] of frames) presentation.store(index, frame)
   return presentation
+}
+
+const createWorkerSlotRenderer = (
+  overrides: Record<string, unknown> = {},
+  frames: Iterable<[number, PreparedFrame]> = []
+) => {
+  const renderer = Object.create(AkariSub.prototype) as any
+  Object.assign(renderer, {
+    _frameTimeline: new Float64Array([0, 1, 2]),
+    framePrefetch: 2,
+    _video: { paused: false, ended: false, currentTime: 1, playbackRate: 1 },
+    _playstate: false,
+    _destroyed: false,
+    _videoWidth: 1920,
+    _videoHeight: 1080,
+    _canvasctrl: { width: 1920, height: 1080 },
+    _lastPresentedFrameIndex: 1,
+    _latestPresentationId: 7,
+    _pendingDemandTimes: [],
+    _demandTimings: new Map(),
+    _prepareQueue: [],
+    _prepareRequests: new Map(),
+    _presentationOwner: presentationWith(renderer, frames),
+    busy: true,
+    ...overrides
+  })
+  return renderer
+}
+
+const emptyAsyncRender = (width = 1920, height = 1080) => ({
+  images: [],
+  asyncRender: true,
+  times: {},
+  width,
+  height,
+  colorSpace: null,
+  requestId: 7,
+  renderEpoch: 4,
+  presentationId: 9
+})
+
+const createWebGPUActiveStageRenderer = (
+  options: {
+    overrides?: Record<string, unknown>
+    stage?: Record<string, unknown>
+    spyActivateBase?: boolean
+  } = {}
+) => {
+  const {
+    overrides = {},
+    stage = { style: { opacity: '1' }, remove: () => {} },
+    spyActivateBase = true
+  } = options
+  const renderer = Object.create(AkariSub.prototype) as any
+  const gpu = new WebGPURenderer() as any
+  const gpuWork = deferred<void>()
+  gpu.clear = () => true
+  gpu.submittedWorkDone = () => gpuWork.promise
+
+  const activations: number[] = []
+  let releasedWorkerSlots = 0
+  Object.assign(renderer, {
+    _rendererType: 'webgpu',
+    _gpuRenderer: gpu,
+    _canvasctrl: { width: 1920, height: 1080 },
+    _frameTimeline: null,
+    _destroyed: false,
+    _renderEpoch: 4,
+    _latestPresentationId: 9,
+    _adaptiveTiming: true,
+    _timingCompensationSeconds: 0,
+    _demandTimings: new Map([[7, { dispatchedAt: performance.now() - 50, renderEpoch: 4 }]]),
+    _prepareForce: false,
+    _presentationOwner: presentationWith(renderer),
+    ...(spyActivateBase ? { _activateBaseCanvas: (frameIndex?: number) => activations.push(frameIndex ?? -1) } : {}),
+    _finishWorkerSlot: () => releasedWorkerSlots++,
+    ...overrides
+  })
+  renderer._presentation.register(stage, 12)
+  return {
+    renderer,
+    gpu,
+    gpuWork,
+    activations,
+    getReleasedWorkerSlots: () => releasedWorkerSlots
+  }
 }
 
 describe('subtitle timing compensation', () => {
@@ -182,6 +269,7 @@ describe('subtitle timing compensation', () => {
       mediaTimeOrigin: 0.007,
       subtitleTimeOffset: -0.007
     })
+    expect(subtitleTimeForFrame(directTimeline, 1)).toBeCloseTo(7.306)
     expect(snapToSubtitleTimeline(directTimeline, 7.299)).toBeCloseTo(7.306)
     expect(normalizeFrameTimeline(directTimeline).subtitleTimeOffset).toBeCloseTo(-0.007)
   })
@@ -252,30 +340,19 @@ describe('subtitle timing compensation', () => {
   })
 
   test('uses a just-finished speculative frame instead of rendering the queued RVFC twice', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const bitmap = { close: () => {} }
+    const bitmap = { close: () => {} } as unknown as ImageBitmap
     const presentations: Array<{ frame: unknown; presentationId: number }> = []
     const demands: unknown[] = []
     let primed = 0
-    Object.assign(renderer, {
-      _pendingDemandTimes: [{ mediaTime: 1, width: 1920, height: 1080, presentationId: 8 }],
-      _presentationOwner: presentationWith(renderer, [[1, { width: 1920, height: 1080, bitmap }]]),
-      _frameTimeline: new Float64Array([0, 1, 2]),
-      framePrefetch: 2,
-      _video: { paused: false, ended: false, currentTime: 1, playbackRate: 1 },
-      _playstate: false,
-      _videoWidth: 1920,
-      _videoHeight: 1080,
-      _canvasctrl: { width: 1920, height: 1080 },
-      _lastPresentedFrameIndex: 1,
-      _latestPresentationId: 7,
-      _presentPreparedFrame: (frame: unknown, presentationId: number) => presentations.push({ frame, presentationId }),
-      _demandRender: (metadata: unknown) => demands.push(metadata),
-      _primePreparedFrames: () => primed++,
-      _dispatchNextPreparation: () => {},
-      _dispatchReadyWhenFrameBufferFilled: () => {},
-      busy: true
-    })
+    const renderer = createWorkerSlotRenderer(
+      {
+        _pendingDemandTimes: [{ mediaTime: 1, width: 1920, height: 1080, presentationId: 8 }],
+        _presentPreparedFrame: (frame: unknown, presentationId: number) => presentations.push({ frame, presentationId }),
+        _demandRender: (metadata: unknown) => demands.push(metadata),
+        _primePreparedFrames: () => primed++
+      },
+      [[1, { width: 1920, height: 1080, bitmap }]]
+    )
 
     renderer._finishWorkerSlot()
 
@@ -287,25 +364,14 @@ describe('subtitle timing compensation', () => {
   })
 
   test('drops an obsolete queued exact frame instead of painting backwards', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
     const demands: unknown[] = []
     let primed = 0
-    Object.assign(renderer, {
+    const renderer = createWorkerSlotRenderer({
       _pendingDemandTimes: [{ mediaTime: 1, width: 1920, height: 1080, presentationId: 8 }],
-      _presentationOwner: presentationWith(renderer),
-      _frameTimeline: new Float64Array([0, 1, 2]),
-      framePrefetch: 2,
       _video: { paused: false, ended: false, currentTime: 2, playbackRate: 1 },
-      _playstate: false,
-      _videoWidth: 1920,
-      _videoHeight: 1080,
       _lastPresentedFrameIndex: 2,
-      _latestPresentationId: 7,
       _demandRender: (metadata: unknown) => demands.push(metadata),
-      _primePreparedFrames: () => primed++,
-      _dispatchNextPreparation: () => {},
-      _dispatchReadyWhenFrameBufferFilled: () => {},
-      busy: true
+      _primePreparedFrames: () => primed++
     })
 
     renderer._finishWorkerSlot()
@@ -316,43 +382,34 @@ describe('subtitle timing compensation', () => {
   })
 
   test('coalesces queued RVFCs to the newest cached frame and preserves force', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const olderBitmap = { close: () => {} }
-    const newestBitmap = { close: () => {} }
+    const olderBitmap = { close: () => {} } as unknown as ImageBitmap
+    const newestBitmap = { close: () => {} } as unknown as ImageBitmap
     const presentations: Array<{ frame: unknown; presentationId: number }> = []
     let coalescedForce: boolean | undefined
     const tryPresentPreparedDemand = (AkariSub.prototype as any)._tryPresentPreparedDemand
-    Object.assign(renderer, {
-      _pendingDemandTimes: [
-        { mediaTime: 1, width: 1920, height: 1080, presentationId: 8, force: true },
-        { mediaTime: 2, width: 1920, height: 1080, presentationId: 9 }
-      ],
-      _presentationOwner: presentationWith(renderer, [
+    const renderer = createWorkerSlotRenderer(
+      {
+        _pendingDemandTimes: [
+          { mediaTime: 1, width: 1920, height: 1080, presentationId: 8, force: true },
+          { mediaTime: 2, width: 1920, height: 1080, presentationId: 9 }
+        ],
+        _video: { paused: false, ended: false, currentTime: 2, playbackRate: 1 },
+        _lastPresentedFrameIndex: 2,
+        _tryPresentPreparedDemand(metadata: { force?: boolean }) {
+          coalescedForce = metadata.force
+          return tryPresentPreparedDemand.call(this, metadata)
+        },
+        _presentPreparedFrame: (frame: unknown, presentationId: number) => presentations.push({ frame, presentationId }),
+        _demandRender: () => {
+          throw new Error('unexpected duplicate render')
+        },
+        _primePreparedFrames: () => {}
+      },
+      [
         [1, { width: 1920, height: 1080, bitmap: olderBitmap }],
         [2, { width: 1920, height: 1080, bitmap: newestBitmap }]
-      ]),
-      _frameTimeline: new Float64Array([0, 1, 2]),
-      framePrefetch: 2,
-      _video: { paused: false, ended: false, currentTime: 2, playbackRate: 1 },
-      _playstate: false,
-      _videoWidth: 1920,
-      _videoHeight: 1080,
-      _canvasctrl: { width: 1920, height: 1080 },
-      _lastPresentedFrameIndex: 2,
-      _latestPresentationId: 7,
-      _tryPresentPreparedDemand: (metadata: { force?: boolean }) => {
-        coalescedForce = metadata.force
-        return tryPresentPreparedDemand.call(renderer, metadata)
-      },
-      _presentPreparedFrame: (frame: unknown, presentationId: number) => presentations.push({ frame, presentationId }),
-      _demandRender: () => {
-        throw new Error('unexpected duplicate render')
-      },
-      _primePreparedFrames: () => {},
-      _dispatchNextPreparation: () => {},
-      _dispatchReadyWhenFrameBufferFilled: () => {},
-      busy: true
-    })
+      ]
+    )
 
     renderer._finishWorkerSlot()
 
@@ -364,21 +421,10 @@ describe('subtitle timing compensation', () => {
   })
 
   test('falls back once when the queued exact frame is not cached', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
     const demands: Array<{ presentationId: number }> = []
-    Object.assign(renderer, {
+    const renderer = createWorkerSlotRenderer({
       _pendingDemandTimes: [{ mediaTime: 1, width: 1920, height: 1080, presentationId: 8 }],
-      _presentationOwner: presentationWith(renderer),
-      _frameTimeline: new Float64Array([0, 1, 2]),
-      framePrefetch: 2,
-      _video: { paused: false, ended: false, currentTime: 1, playbackRate: 1 },
-      _playstate: false,
-      _videoWidth: 1920,
-      _videoHeight: 1080,
-      _lastPresentedFrameIndex: 1,
-      _latestPresentationId: 7,
-      _demandRender: (metadata: { presentationId: number }) => demands.push(metadata),
-      busy: true
+      _demandRender: (metadata: { presentationId: number }) => demands.push(metadata)
     })
 
     renderer._finishWorkerSlot()
@@ -565,75 +611,63 @@ describe('subtitle timing compensation', () => {
       calls.push('webgpu')
       return true
     }
-    const bitmap = { close: () => calls.push('close') }
-    const originalDocument = globalThis.document
+    const bitmap = new MockImageBitmap(1920, 1080, () => calls.push('close'))
 
-    try {
-      Object.defineProperty(globalThis, 'document', {
-        configurable: true,
-        value: { createElement: () => stage }
-      })
+    withGlobals({ document: { createElement: () => stage } }, () => {
       Object.assign(renderer, {
         _canvas: { style: {} },
         _canvasParent: { appendChild: () => calls.push('append') },
         _destroyed: false,
         _rendererType: 'webgpu',
         _gpuRenderer: gpu,
-
-
-
         _predictedDisplayTimes: new Map(),
-        _presentationOwner: presentationWith(renderer),
-
+        _presentationOwner: presentationWith(renderer)
       })
 
-      const frame = { width: 1920, height: 1080, bitmap }
+      const frame: PreparedFrame = { width: 1920, height: 1080, bitmap: bitmap as unknown as ImageBitmap }
       renderer._stagePreparedFrame(4, frame)
 
       expect(calls).toEqual(['append', 'webgpu', 'close'])
-      expect(frame.stage).toBe(stage)
+      expect(frame.stage).toBe(stage as unknown as HTMLCanvasElement)
       expect(frame.ready).toBe(true)
-    } finally {
-      if (originalDocument === undefined) {
-        Reflect.deleteProperty(globalThis, 'document')
-      } else {
-        Object.defineProperty(globalThis, 'document', { configurable: true, value: originalDocument })
-      }
-    }
+    })
   })
 
-  test('reveals a demand-rendered base canvas and retires every staged layer', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
+  test('reveals a demand-rendered base canvas and retires every staged layer after WebGPU work completes', async () => {
     const calls: string[] = []
-    const base = { style: { opacity: '0' }, getAnimations: () => [] }
-    const stage = {
-      getAnimations: () => [],
-      remove: () => calls.push('remove')
-    }
-    const gpu = {
-      renderBitmaps: () => calls.push('render'),
-      releaseCanvas: () => calls.push('release')
-    }
-    const bitmap = { close: () => calls.push('close') }
-    Object.assign(renderer, {
-      _canvas: base,
-      _gpuRenderer: gpu,
-      _rendererType: 'webgpu',
-      _ctx: null,
-      _activatePresentation: () => true,
-      _presentationOwner: presentationWith(renderer),
-
-
-
+    const base = { style: { opacity: '0' } }
+    const stage = { style: { opacity: '1' }, remove: () => calls.push('remove') }
+    const { renderer, gpu, gpuWork } = createWebGPUActiveStageRenderer({
+      spyActivateBase: false,
+      stage,
+      overrides: {
+        _canvas: base,
+        _ctx: null,
+        _activatePresentation: () => true
+      }
     })
+    gpu.renderBitmaps = () => {
+      calls.push('render')
+      return true
+    }
+    gpu.releaseCanvas = () => calls.push('release')
+    const bitmap = new MockImageBitmap(1920, 1080, () => calls.push('close'))
 
-    renderer._presentation.register(stage, 12)
+    renderer._presentPreparedFrame(
+      { width: 1920, height: 1080, bitmap: bitmap as unknown as ImageBitmap },
+      12,
+      100
+    )
 
-    renderer._presentPreparedFrame({ width: 1920, height: 1080, bitmap }, 12, 100)
+    expect(calls).toEqual(['render', 'close'])
+    expect(base.style.opacity).toBe('0')
 
-    expect(calls).toEqual(['render', 'release', 'remove', 'close'])
+    gpuWork.resolve()
+    await Promise.resolve()
+
+    expect(calls).toEqual(['render', 'close', 'release', 'remove'])
     expect(base.style.opacity).toBe('1')
-    expect(calls).toContain('remove')
+    expect(renderer._presentation.hasActiveStages()).toBe(false)
   })
 
   test('reveals worker-painted offscreen frames only after their paint acknowledgement', () => {
@@ -653,29 +687,13 @@ describe('subtitle timing compensation', () => {
   })
 
   test('reveals completed WebGPU work after a newer video callback enters the pipeline when stages are active', async () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const gpu = new WebGPURenderer() as any
-    let completeGPUWork!: () => void
-    gpu.submittedWorkDone = () =>
-      new Promise<void>((resolve) => {
-        completeGPUWork = resolve
-      })
-
-    const activations: number[] = []
-    Object.assign(renderer, {
-      _rendererType: 'webgpu',
-      _gpuRenderer: gpu,
-      _destroyed: false,
-      _renderEpoch: 4,
-      _latestPresentationId: 8,
-      _presentationOwner: presentationWith(renderer),
-      _activateBaseCanvas: (frameIndex?: number) => activations.push(frameIndex ?? -1)
+    const { renderer, gpuWork, activations } = createWebGPUActiveStageRenderer({
+      overrides: { _latestPresentationId: 8 }
     })
-    renderer._presentation.register({ style: { opacity: '1' }, remove: () => {} } as any, 12)
 
     renderer._activateBaseCanvasAfterGPUWork(4, 12)
     renderer._latestPresentationId = 9
-    completeGPUWork()
+    gpuWork.resolve()
     await Promise.resolve()
 
     expect(activations).toEqual([12])
@@ -712,17 +730,7 @@ describe('subtitle timing compensation', () => {
     expect(fenceCalls).toBe(0)
     expect(renderer._presentationOwner).toBeUndefined()
 
-    renderer._render({
-      images: [],
-      asyncRender: true,
-      times: {},
-      width: 3840,
-      height: 2160,
-      colorSpace: null,
-      requestId: 7,
-      renderEpoch: 4,
-      presentationId: 9
-    })
+    renderer._render(emptyAsyncRender(3840, 2160))
 
     expect(fenceCalls).toBe(0)
     expect(releasedWorkerSlots).toBe(1)
@@ -732,150 +740,61 @@ describe('subtitle timing compensation', () => {
   })
 
   test('learns WebGPU latency from queue completion without holding the worker slot when stages are active', async () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const gpu = new WebGPURenderer() as any
-    let completeGPUWork!: () => void
-    gpu.clear = () => true
-    gpu.submittedWorkDone = () =>
-      new Promise<void>((resolve) => {
-        completeGPUWork = resolve
-      })
+    const { renderer, gpuWork, activations, getReleasedWorkerSlots } = createWebGPUActiveStageRenderer()
 
-    let activations = 0
-    let releasedWorkerSlots = 0
-    Object.assign(renderer, {
-      _rendererType: 'webgpu',
-      _gpuRenderer: gpu,
-      _canvasctrl: { width: 1920, height: 1080 },
-      _frameTimeline: null,
-      _destroyed: false,
-      _renderEpoch: 4,
-      _latestPresentationId: 9,
-      _adaptiveTiming: true,
-      _timingCompensationSeconds: 0,
-      _demandTimings: new Map([[7, { dispatchedAt: performance.now() - 50, renderEpoch: 4 }]]),
-      _prepareForce: false,
-      _presentationOwner: presentationWith(renderer),
-      _activateBaseCanvas: () => activations++,
-      _finishWorkerSlot: () => releasedWorkerSlots++
-    })
-    renderer._presentation.register({ style: { opacity: '1' }, remove: () => {} } as any, 12)
+    renderer._render(emptyAsyncRender())
 
-    renderer._render({
-      images: [],
-      asyncRender: true,
-      times: {},
-      width: 1920,
-      height: 1080,
-      colorSpace: null,
-      requestId: 7,
-      renderEpoch: 4,
-      presentationId: 9
-    })
-
-    expect(releasedWorkerSlots).toBe(1)
+    expect(getReleasedWorkerSlots()).toBe(1)
     expect(renderer._prepareForce).toBe(true)
     expect(renderer._demandTimings.has(7)).toBe(true)
     expect(renderer._timingCompensationSeconds).toBe(0)
-    expect(activations).toBe(0)
+    expect(activations).toHaveLength(0)
 
-    completeGPUWork()
+    gpuWork.resolve()
     await Promise.resolve()
     await Promise.resolve()
 
-    expect(activations).toBe(1)
+    expect(activations).toHaveLength(1)
     expect(renderer._demandTimings.has(7)).toBe(false)
     expect(renderer._timingCompensationSeconds).toBeGreaterThan(0)
-    expect(releasedWorkerSlots).toBe(1)
+    expect(getReleasedWorkerSlots()).toBe(1)
   })
 
   test('retires WebGPU timing without learning when queue completion fails while stages are active', async () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const gpu = new WebGPURenderer() as any
-    let failGPUWork!: (error: Error) => void
-    gpu.clear = () => true
-    gpu.submittedWorkDone = () =>
-      new Promise<void>((_resolve, reject) => {
-        failGPUWork = reject
-      })
+    const { renderer, gpuWork, activations, getReleasedWorkerSlots } = createWebGPUActiveStageRenderer()
 
-    let activations = 0
-    let releasedWorkerSlots = 0
-    Object.assign(renderer, {
-      _rendererType: 'webgpu',
-      _gpuRenderer: gpu,
-      _canvasctrl: { width: 1920, height: 1080 },
-      _frameTimeline: null,
-      _destroyed: false,
-      _renderEpoch: 4,
-      _latestPresentationId: 9,
-      _adaptiveTiming: true,
-      _timingCompensationSeconds: 0,
-      _demandTimings: new Map([[7, { dispatchedAt: performance.now() - 50, renderEpoch: 4 }]]),
-      _prepareForce: false,
-      _presentationOwner: presentationWith(renderer),
-      _activateBaseCanvas: () => activations++,
-      _finishWorkerSlot: () => releasedWorkerSlots++
-    })
-    renderer._presentation.register({ style: { opacity: '1' }, remove: () => {} } as any, 12)
-
-    renderer._render({
-      images: [],
-      asyncRender: true,
-      times: {},
-      width: 1920,
-      height: 1080,
-      colorSpace: null,
-      requestId: 7,
-      renderEpoch: 4,
-      presentationId: 9
-    })
+    renderer._render(emptyAsyncRender())
 
     expect(renderer._demandTimings.has(7)).toBe(true)
-    expect(releasedWorkerSlots).toBe(1)
+    expect(getReleasedWorkerSlots()).toBe(1)
 
-    failGPUWork(new Error('device lost'))
+    gpuWork.reject(new Error('device lost'))
     await Promise.resolve()
     await Promise.resolve()
 
-    expect(activations).toBe(0)
+    expect(activations).toHaveLength(0)
     expect(renderer._demandTimings.has(7)).toBe(false)
     expect(renderer._timingCompensationSeconds).toBe(0)
-    expect(releasedWorkerSlots).toBe(1)
+    expect(getReleasedWorkerSlots()).toBe(1)
   })
 
   test('does not reveal WebGPU work from an obsolete render epoch when stages are active', async () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const gpu = new WebGPURenderer() as any
-    let completeGPUWork!: () => void
-    gpu.submittedWorkDone = () =>
-      new Promise<void>((resolve) => {
-        completeGPUWork = resolve
-      })
-
-    let activations = 0
-    Object.assign(renderer, {
-      _rendererType: 'webgpu',
-      _gpuRenderer: gpu,
-      _destroyed: false,
-      _renderEpoch: 4,
-      _presentationOwner: presentationWith(renderer),
-      _activateBaseCanvas: () => activations++
-    })
-    renderer._presentation.register({ style: { opacity: '1' }, remove: () => {} } as any, 12)
+    const { renderer, gpuWork, activations } = createWebGPUActiveStageRenderer()
 
     renderer._activateBaseCanvasAfterGPUWork(4, 12)
     renderer._renderEpoch = 5
-    completeGPUWork()
+    gpuWork.resolve()
     await Promise.resolve()
 
-    expect(activations).toBe(0)
+    expect(activations).toHaveLength(0)
   })
 
   test('does not rerasterize a compositor-scheduled exact snapshot in its RVFC', () => {
     const renderer = Object.create(AkariSub.prototype) as any
     const calls: string[] = []
-    const stage = { getAnimations: () => [], style: { opacity: '1' } }
+    const stage = { style: { opacity: '0' }, remove: () => calls.push('remove') }
+    const base = { style: { opacity: '1' } }
+    const bitmap = new MockImageBitmap(1920, 1080)
     Object.assign(renderer, {
       _activatePresentation: (presentationId: number) => {
         calls.push(`activate:${presentationId}`)
@@ -885,53 +804,75 @@ describe('subtitle timing compensation', () => {
         clearRect: () => calls.push('clear'),
         drawImage: () => calls.push('draw')
       },
-      _canvas: { getAnimations: () => [], style: { opacity: '0' } },
-
-
-
-
+      _canvas: base,
       _presentationOwner: presentationWith(renderer),
-
       _destroyed: false
     })
 
     renderer._presentation.register(stage, 12)
 
-    renderer._presentPreparedFrame(
-      {
-        width: 1920,
-        height: 1080,
-        stage,
-        scheduled: false,
-        committed: true
-      },
-      14,
-      performance.now() + 10
-    )
+    const frame: PreparedFrame = {
+      width: 1920,
+      height: 1080,
+      stage: stage as unknown as HTMLCanvasElement,
+      bitmap: bitmap as unknown as ImageBitmap,
+      scheduled: false,
+      committed: true
+    }
+    renderer._presentPreparedFrame(frame, 14, performance.now() + 10)
 
     expect(calls).toEqual(['activate:14'])
+    expect(base.style.opacity).toBe('0')
+    expect(stage.style.opacity).toBe('1')
+    expect(bitmap.closed).toBe(true)
+    expect(frame.bitmap).toBeUndefined()
+    expect(renderer._presentation.hasActiveStages()).toBe(true)
   })
 
   test('does not remove an already scheduled stage from a stale RVFC', () => {
     const renderer = Object.create(AkariSub.prototype) as any
     const calls: string[] = []
     const stage = {
-      getAnimations: () => [{ cancel: () => calls.push('cancel') }],
+      style: { opacity: '0' },
+      animate: () => ({
+        finished: new Promise<void>(() => {}),
+        cancel: () => calls.push('cancel')
+      }),
       remove: () => calls.push('remove')
     }
+    const base = {
+      style: { opacity: '1' },
+      animate: () => ({
+        finished: new Promise<void>(() => {}),
+        cancel: () => calls.push('cancel-base')
+      })
+    }
     Object.assign(renderer, {
-      _activatePresentation: () => false,
-
-
-
+      _canvas: base,
+      _destroyed: false,
+      _activatePresentation: () => false
     })
 
-    renderer._presentation.register(stage, 12)
+    const frame: PreparedFrame = {
+      width: 1920,
+      height: 1080,
+      stage: stage as unknown as HTMLCanvasElement,
+      ready: true
+    }
+    withGlobals({ document: { timeline: { currentTime: 0 } } }, () => {
+      renderer._presentation.register(stage, 12)
+      renderer._presentation.schedule(frame, performance.now() + 100)
+    })
 
-    renderer._presentPreparedFrame({ width: 1920, height: 1080, stage, scheduled: true }, 13, performance.now())
+    expect(frame.scheduled).toBe(true)
+    expect(frame.animations?.length).toBeGreaterThan(0)
+
+    renderer._presentPreparedFrame(frame, 13, performance.now())
 
     expect(calls).toEqual([])
-    expect(calls).not.toContain('remove')
+    expect(frame.scheduled).toBe(true)
+    expect(frame.animations?.length).toBeGreaterThan(0)
+    expect(renderer._presentation.hasActiveStages()).toBe(true)
   })
 
   test('does not replay stale video canvas dimensions after worker initialization', async () => {
@@ -991,23 +932,12 @@ describe('subtitle timing compensation', () => {
   })
 
   test('keeps long-timeline prefetch anchored to the latest RVFC when currentTime trails a frame', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
     const timeline = new Float64Array([1499.916, 1499.958, 1500, 1500.042, 1500.083, 1500.125])
     const dispatched: number[][] = []
-
-    Object.assign(renderer, {
+    const renderer = createWorkerSlotRenderer({
       _frameTimeline: timeline,
       _lastPresentedFrameIndex: 2,
       _video: { paused: false, ended: false, currentTime: timeline[1], playbackRate: 1 },
-      _playstate: false,
-      _destroyed: false,
-      _pendingDemandTimes: [],
-      _demandTimings: new Map(),
-      _presentationOwner: presentationWith(renderer),
-      _prepareQueue: [],
-      _prepareRequests: new Map(),
-      framePrefetch: 2,
-      busy: true,
       _dispatchNextPreparation() {
         dispatched.push([...this._prepareQueue])
       }
@@ -1040,33 +970,36 @@ describe('subtitle timing compensation', () => {
   })
 
   test('does not announce exact readiness until the initial frame buffer is full', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
     let ready = 0
+    const renderer = createWorkerSlotRenderer(
+      {
+        _frameBufferReadyEvent: { type: 'ready' },
+        _frameTimeline: new Float64Array([0, 0.042, 0.083]),
+        _video: { paused: true, ended: false, currentTime: 0, playbackRate: 1 },
+        _playstate: true,
+        _lastPresentedFrameIndex: undefined,
+        _workerReady: true,
+        _renderEpoch: 1,
+        _nextPrepareId: 1,
+        _timeOffset: 0,
+        _postWorkerMessage: () => {},
+        dispatchEvent: (event: Event) => {
+          if (event.type === 'ready') ready++
+          return true
+        }
+      },
+      [[1, { width: 1920, height: 1080 }]]
+    )
 
-    Object.assign(renderer, {
-      _frameBufferReadyEvent: { type: 'ready' },
-      _frameTimeline: new Float64Array([0, 0.042, 0.083]),
-      _video: { paused: true, ended: false, currentTime: 0, playbackRate: 1 },
-      _playstate: true,
-      _destroyed: false,
-      _pendingDemandTimes: [],
-      _demandTimings: new Map(),
-      _presentationOwner: presentationWith(renderer, [
-        [1, {}],
-        [2, {}]
-      ]),
-      _prepareQueue: [],
-      _prepareRequests: new Map(),
-      framePrefetch: 2,
-      busy: true,
-      _workerReady: true,
-      _dispatchNextPreparation: () => {},
-      dispatchEvent: (event: Event) => {
-        if (event.type === 'ready') ready++
-        return true
-      }
-    })
+    renderer._finishWorkerSlot()
 
+    expect(ready).toBe(0)
+    expect(renderer._frameBufferReadyEvent).toEqual({ type: 'ready' })
+    expect(renderer.busy).toBe(true)
+    expect(renderer._prepareRequests.size).toBe(1)
+
+    renderer._presentation.store(2, { width: 1920, height: 1080 })
+    renderer._prepareRequests.clear()
     renderer._finishWorkerSlot()
 
     expect(ready).toBe(1)
@@ -1138,7 +1071,6 @@ describe('subtitle timing compensation', () => {
       _presentationOwner: presentationWith(renderer),
       _currentExactFrameIndex: () => 0,
       _currentExactFrameMediaTime: () => 0,
-      _dispatchNextPreparation: AkariSub.prototype['_dispatchNextPreparation'],
       dispatchEvent: (event: Event) => {
         if (event.type === 'trackReady') trackReady++
         return true
@@ -1189,8 +1121,7 @@ describe('subtitle timing compensation', () => {
       _lastClockMediaTime: timeline[0],
       _lastClockPlaybackRate: 1,
       _refreshSamples: [16.67, 16.66, 16.68, 16.67],
-      _presentationOwner: presentationWith(renderer),
-      _scheduleNextPreparedFrame: () => {}
+      _presentationOwner: presentationWith(renderer)
     })
 
     renderer._recordPresentationClock(1, timeline[1], 1_200_000)
@@ -1214,11 +1145,11 @@ describe('subtitle timing compensation', () => {
       _displayClockOffsets: [],
       _displayGridAnchorMs: 1000,
       _refreshSamples: [16.68, 16.69, 16.68, 16.69],
-      _presentationOwner: presentationWith(renderer),
-      _scheduleNextPreparedFrame: () => {}
+      _presentationOwner: presentationWith(renderer)
     })
 
     let maxPredictionError = 0
+    let predictions = 0
     for (let frameIndex = 0; frameIndex + 1 < timeline.length; frameIndex++) {
       const mediaTime = timeline[frameIndex]
       const expectedDisplayTime =
@@ -1227,25 +1158,17 @@ describe('subtitle timing compensation', () => {
 
       const predicted = renderer._predictedDisplayTimes.get(frameIndex + 1)
       if (predicted == null) continue
+      predictions++
       const nextExpected =
         1000 + Math.round((timeline[frameIndex + 1] * 1000) / actualRefreshInterval) * actualRefreshInterval
       maxPredictionError = Math.max(maxPredictionError, Math.abs(predicted - nextExpected))
     }
 
+    expect(predictions).toBe(timeline.length - 2)
     expect(maxPredictionError).toBeLessThan(0.1)
   })
 
   test('writes flattened disjoint planes directly and preserves the source-over fallback', () => {
-    const previousImageData = (globalThis as any).ImageData
-    class FakeImageData {
-      constructor(
-        public readonly data: Uint8ClampedArray,
-        public readonly width: number,
-        public readonly height: number
-      ) {}
-    }
-    ;(globalThis as any).ImageData = FakeImageData
-
     const render = (preblended: boolean, filter: string = 'none') => {
       const calls: string[] = []
       const renderer = Object.create(AkariSub.prototype) as any
@@ -1283,7 +1206,7 @@ describe('subtitle timing compensation', () => {
       return calls
     }
 
-    try {
+    withGlobals({ ImageData: FakeImageData }, () => {
       expect(render(true)).toEqual(['clear', 'target-put:0,1', 'target-put:4,5', 'activate', 'unbusy'])
       expect(render(false)).toEqual(['clear', 'buffer-put', 'draw:0,1', 'buffer-put', 'draw:4,5', 'activate', 'unbusy'])
       expect(render(true, 'url(#color-conversion)')).toEqual([
@@ -1295,8 +1218,6 @@ describe('subtitle timing compensation', () => {
         'activate',
         'unbusy'
       ])
-    } finally {
-      ;(globalThis as any).ImageData = previousImageData
-    }
+    })
   })
 })

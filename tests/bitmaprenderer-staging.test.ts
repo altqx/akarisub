@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import AkariSub from '../src/ts/akarisub'
 import { WebGPURenderer } from '../src/ts/webgpu-renderer'
+import { FakeImageData, MockIBRC, MockImageBitmap, withGlobals } from './helpers/media-mocks'
 
 function mockCanvas(id: number, onTransfer: (id: number, bitmap: unknown) => void, on2dDraw?: (id: number, op: string) => void) {
   let boundType: string | null = null
@@ -39,59 +40,107 @@ function mockCanvas(id: number, onTransfer: (id: number, bitmap: unknown) => voi
   return canvas
 }
 
-describe('bitmaprenderer zero-copy staging and pooling', () => {
-  test('uses bitmaprenderer without closing consumed bitmaps, reuses pooled stages, and clears on destroy', () => {
-    const transfers: Array<{ id: number; bitmap: unknown }> = []
-    let createdCount = 0
-    const created: any[] = []
-    const originalDocument = globalThis.document
-    const originalIBRC = (globalThis as any).ImageBitmapRenderingContext
+interface StageHarnessOptions {
+  bitmapRenderer?: boolean
+  onTransfer?: (id: number, bitmap: unknown) => void
+  renderer?: Record<string, unknown>
+}
 
-    class MockIBRC {
-      transferFromImageBitmap() {}
+function withStageHarness(
+  options: StageHarnessOptions,
+  fn: (ctx: {
+    renderer: any
+    created: any[]
+    transfers: Array<{ id: number; bitmap: unknown }>
+    ops: Array<{ id: number; op: string }>
+  }) => void
+): void {
+  const created: any[] = []
+  const transfers: Array<{ id: number; bitmap: unknown }> = []
+  const ops: Array<{ id: number; op: string }> = []
+  const onTransfer = options.onTransfer ?? ((id, bitmap) => transfers.push({ id, bitmap }))
+
+  withGlobals(
+    {
+      ImageBitmapRenderingContext: options.bitmapRenderer === false ? undefined : MockIBRC,
+      document: {
+        createElement: () => {
+          const canvas = mockCanvas(created.length + 1, onTransfer, (id, op) => ops.push({ id, op }))
+          created.push(canvas)
+          return canvas
+        }
+      }
+    },
+    () => {
+      const renderer = Object.create(AkariSub.prototype) as any
+      Object.assign(
+        renderer,
+        {
+          _canvas: { style: {}, getAnimations: () => [] },
+          _canvasParent: {
+            appendChild: (el: any) => {
+              el.isConnected = true
+            }
+          },
+          _destroyed: false,
+          _rendererType: 'webgpu',
+          _gpuRenderer: new WebGPURenderer(),
+          _gpuSnapshotPool: [],
+          _lastSubtitleColorSpace: null,
+          _videoColorSpace: null,
+          _videoColorProfile: { matrix: null, primaries: 'unknown', transfer: 'sdr', canvasColorSpace: 'srgb', hdr: false },
+          _predictedDisplayTimes: new Map(),
+          framePrefetch: 2
+        },
+        options.renderer
+      )
+      fn({ renderer, created, transfers, ops })
     }
+  )
+}
 
-    try {
-      Object.defineProperty(globalThis, 'ImageBitmapRenderingContext', {
-        configurable: true,
-        value: MockIBRC
-      })
-      Object.defineProperty(globalThis, 'document', {
-        configurable: true,
-        value: {
-          createElement: () => {
-            const c = mockCanvas(++createdCount, (id, bmp) => transfers.push({ id, bitmap: bmp }))
-            created.push(c)
-            return c
+function createRenderHarness(overrides: Record<string, unknown> = {}, detachOnRecycle = false) {
+  const recycled: ArrayBuffer[] = []
+  const renderer = Object.create(AkariSub.prototype) as any
+  Object.assign(
+    renderer,
+    {
+      _destroyed: false,
+      _workerReady: true,
+      _worker: {
+        postMessage: (msg: any, transfer?: Transferable[]) => {
+          if (msg.target === 'recycleBuffer' && msg.buffer) {
+            recycled.push(msg.buffer)
+            if (detachOnRecycle && transfer?.length) {
+              structuredClone(msg.buffer, { transfer: [msg.buffer] })
+            }
           }
         }
-      })
+      },
+      _gpuRenderer: null,
+      _gpuSnapshotPool: [],
+      _canvasctrl: { width: 64, height: 64 },
+      _frameTimeline: null,
+      _renderEpoch: 1,
+      _latestPresentationId: 1,
+      _demandTimings: new Map(),
+      _pendingDemandTimes: [],
+      _activateBaseCanvas: () => {},
+      _finishWorkerSlot: () => {}
+    },
+    overrides
+  )
+  return { renderer, recycled }
+}
 
-      const renderer = Object.create(AkariSub.prototype) as any
-      const base = { style: {}, getAnimations: () => [] }
-      Object.assign(renderer, {
-        _canvas: base,
-        _canvasParent: {
-          appendChild: (el: any) => {
-            el.isConnected = true
-          }
-        },
-        _destroyed: false,
-        _rendererType: 'webgpu',
-        _gpuRenderer: new WebGPURenderer(),
-        _gpuSnapshotPool: [],
-        _lastSubtitleColorSpace: null,
-        _videoColorSpace: null,
-        _videoColorProfile: { matrix: null, primaries: 'unknown', transfer: 'sdr', canvasColorSpace: 'srgb', hdr: false },
-        _predictedDisplayTimes: new Map(),
-        framePrefetch: 2
-      })
-
+describe('bitmaprenderer zero-copy staging and pooling', () => {
+  test('uses bitmaprenderer without closing consumed bitmaps, reuses pooled stages, and clears on destroy', () => {
+    withStageHarness({}, ({ renderer, created, transfers }) => {
       let closedCount = 0
       const makeFrame = (index: number) => ({
         width: 1920,
         height: 1080,
-        bitmap: { id: index, close: () => closedCount++ }
+        bitmap: Object.assign(new MockImageBitmap(1920, 1080, () => closedCount++), { id: index })
       })
 
       // Stage & commit 3 frames sequentially: frame 1 allocates canvas #1,
@@ -111,13 +160,13 @@ describe('bitmaprenderer zero-copy staging and pooling', () => {
       // Frame 1's stage should be back in the pool WITHOUT calling transferFromImageBitmap(null)
       expect(renderer._bitmapStagePool.length).toBe(1)
       expect(transfers).toEqual([
-        { id: 1, bitmap: { id: 1, close: expect.any(Function) } },
-        { id: 2, bitmap: { id: 2, close: expect.any(Function) } }
+        { id: 1, bitmap: expect.objectContaining({ id: 1 }) },
+        { id: 2, bitmap: expect.objectContaining({ id: 2 }) }
       ])
 
       const f3 = makeFrame(3)
       renderer._stagePreparedFrame(3, f3)
-      expect(createdCount).toBe(2) // Reused canvas #1!
+      expect(created).toHaveLength(2) // Reused canvas #1!
       expect(f3.stage).toBe(created[0])
       expect(closedCount).toBe(0)
 
@@ -128,149 +177,119 @@ describe('bitmaprenderer zero-copy staging and pooling', () => {
       expect(created[0].width).toBe(0)
       expect(created[0].height).toBe(0)
       expect(transfers.some((t) => t.bitmap === null)).toBe(true)
-    } finally {
-      if (originalDocument === undefined) Reflect.deleteProperty(globalThis, 'document')
-      else Object.defineProperty(globalThis, 'document', { configurable: true, value: originalDocument })
-      if (originalIBRC === undefined) Reflect.deleteProperty(globalThis, 'ImageBitmapRenderingContext')
-      else Object.defineProperty(globalThis, 'ImageBitmapRenderingContext', { configurable: true, value: originalIBRC })
-    }
+    })
   })
 
   test('uses pooled WebGPU stage when a non-identity YCbCr color matrix is active', () => {
-    let createdCount = 0
     const released: unknown[] = []
     const rendered: unknown[] = []
-    const originalDocument = globalThis.document
-    const originalIBRC = (globalThis as any).ImageBitmapRenderingContext
-
-    class MockIBRC {
-      transferFromImageBitmap() {}
+    const gpu = new WebGPURenderer() as any
+    gpu.renderBitmapToCanvas = (canvas: unknown) => {
+      rendered.push(canvas)
+      return true
     }
+    gpu.releaseCanvas = (canvas: unknown) => released.push(canvas)
 
-    try {
-      Object.defineProperty(globalThis, 'ImageBitmapRenderingContext', {
-        configurable: true,
-        value: MockIBRC
-      })
-      Object.defineProperty(globalThis, 'document', {
-        configurable: true,
-        value: {
-          createElement: () => mockCanvas(++createdCount, () => {
-            throw new Error('bitmaprenderer should not be used when YCbCr matrix is active')
-          })
+    withStageHarness(
+      {
+        onTransfer: () => {
+          throw new Error('bitmaprenderer should not be used when YCbCr matrix is active')
+        },
+        renderer: {
+          _gpuRenderer: gpu,
+          _lastSubtitleColorSpace: 'BT601',
+          _videoColorSpace: 'BT709',
+          _videoColorProfile: { matrix: 'BT709', primaries: 'bt709', transfer: 'sdr', canvasColorSpace: 'srgb', hdr: false }
         }
-      })
+      },
+      ({ renderer, created }) => {
+        const f1: any = { width: 1920, height: 1080, bitmap: new MockImageBitmap(1920, 1080) }
+        renderer._stagePreparedFrame(1, f1)
+        const firstStage = f1.stage
+        renderer._presentation.store(1, f1)
+        renderer._presentation.present(f1, 100)
 
-      const gpu = new WebGPURenderer() as any
-      gpu.renderBitmapToCanvas = (canvas: unknown) => {
-        rendered.push(canvas)
-        return true
+        const f2: any = { width: 1920, height: 1080, bitmap: new MockImageBitmap(1920, 1080) }
+        renderer._stagePreparedFrame(2, f2)
+        renderer._presentation.store(2, f2)
+        renderer._presentation.present(f2, 200)
+
+        // Stage 1 was pooled instead of unconfigured, and retired frame detached its stage ref
+        expect(f1.stage).toBeUndefined()
+        expect(released).toHaveLength(0)
+        expect(renderer._webgpuStagePool).toHaveLength(1)
+
+        const f3: any = { width: 1920, height: 1080, bitmap: new MockImageBitmap(1920, 1080) }
+        renderer._stagePreparedFrame(3, f3)
+        expect(created).toHaveLength(2) // Reused pooled WebGPU stage!
+        expect(f3.stage).toBe(firstStage)
+        expect(rendered).toHaveLength(3)
+
+        // Clearing pools releases all pooled WebGPU swap chains
+        renderer._presentation.destroy()
+        renderer._clearStagePools()
+        expect(released).toHaveLength(2)
       }
-      gpu.releaseCanvas = (canvas: unknown) => released.push(canvas)
-
-      const renderer = Object.create(AkariSub.prototype) as any
-      Object.assign(renderer, {
-        _canvas: { style: {}, getAnimations: () => [] },
-        _canvasParent: { appendChild: (el: any) => { el.isConnected = true } },
-        _destroyed: false,
-        _rendererType: 'webgpu',
-        _gpuRenderer: gpu,
-        _gpuSnapshotPool: [],
-        _lastSubtitleColorSpace: 'BT601',
-        _videoColorSpace: 'BT709',
-        _videoColorProfile: { matrix: 'BT709', primaries: 'bt709', transfer: 'sdr', canvasColorSpace: 'srgb', hdr: false },
-        _predictedDisplayTimes: new Map(),
-        framePrefetch: 2
-      })
-
-      const f1: any = { width: 1920, height: 1080, bitmap: { close: () => {} } }
-      renderer._stagePreparedFrame(1, f1)
-      const firstStage = f1.stage
-      renderer._presentation.store(1, f1)
-      renderer._presentation.present(f1, 100)
-
-      const f2: any = { width: 1920, height: 1080, bitmap: { close: () => {} } }
-      renderer._stagePreparedFrame(2, f2)
-      renderer._presentation.store(2, f2)
-      renderer._presentation.present(f2, 200)
-
-      // Stage 1 was pooled instead of unconfigured, and retired frame detached its stage ref
-      expect(f1.stage).toBeUndefined()
-      expect(released).toHaveLength(0)
-      expect(renderer._webgpuStagePool).toHaveLength(1)
-
-      const f3: any = { width: 1920, height: 1080, bitmap: { close: () => {} } }
-      renderer._stagePreparedFrame(3, f3)
-      expect(createdCount).toBe(2) // Reused pooled WebGPU stage!
-      expect(f3.stage).toBe(firstStage)
-      expect(rendered).toHaveLength(3)
-
-      // Clearing pools releases all pooled WebGPU swap chains
-      renderer._presentation.destroy()
-      renderer._clearStagePools()
-      expect(released).toHaveLength(2)
-    } finally {
-      if (originalDocument === undefined) Reflect.deleteProperty(globalThis, 'document')
-      else Object.defineProperty(globalThis, 'document', { configurable: true, value: originalDocument })
-      if (originalIBRC === undefined) Reflect.deleteProperty(globalThis, 'ImageBitmapRenderingContext')
-      else Object.defineProperty(globalThis, 'ImageBitmapRenderingContext', { configurable: true, value: originalIBRC })
-    }
+    )
   })
 
-  test('falls back to pooled Canvas2D stages with clearRect when bitmaprenderer is unavailable', () => {
-    const ops: Array<{ id: number; op: string }> = []
-    let createdCount = 0
-    const originalDocument = globalThis.document
-    const originalIBRC = (globalThis as any).ImageBitmapRenderingContext
-
-    try {
-      Reflect.deleteProperty(globalThis, 'ImageBitmapRenderingContext')
-      Object.defineProperty(globalThis, 'document', {
-        configurable: true,
-        value: {
-          createElement: () => mockCanvas(++createdCount, () => {}, (id, op) => ops.push({ id, op }))
+  test('falls back to pooled Canvas2D stages with clearRect, enforces framePrefetch + 2 cap, and zeroes on destroy', () => {
+    withStageHarness(
+      {
+        bitmapRenderer: false,
+        renderer: {
+          _rendererType: 'canvas2d',
+          _gpuRenderer: null,
+          framePrefetch: 1
         }
-      })
+      },
+      ({ renderer, created, ops }) => {
+        const f1: any = { width: 1280, height: 720, bitmap: new MockImageBitmap(1280, 720) }
+        renderer._stagePreparedFrame(1, f1)
+        const firstStage = f1.stage
+        renderer._presentation.store(1, f1)
+        renderer._presentation.present(f1, 100)
 
-      const renderer = Object.create(AkariSub.prototype) as any
-      Object.assign(renderer, {
-        _canvas: { style: {}, getAnimations: () => [] },
-        _canvasParent: { appendChild: (el: any) => { el.isConnected = true } },
-        _destroyed: false,
-        _rendererType: 'canvas2d',
-        _gpuRenderer: null,
-        _videoColorProfile: { matrix: null, primaries: 'unknown', transfer: 'sdr', canvasColorSpace: 'srgb', hdr: false },
-        _predictedDisplayTimes: new Map(),
-        framePrefetch: 2
-      })
+        const f2: any = { width: 1280, height: 720, bitmap: new MockImageBitmap(1280, 720) }
+        renderer._stagePreparedFrame(2, f2)
+        renderer._presentation.store(2, f2)
+        renderer._presentation.present(f2, 200)
 
-      const f1: any = { width: 1280, height: 720, bitmap: { close: () => {} } }
-      renderer._stagePreparedFrame(1, f1)
-      const firstStage = f1.stage
-      renderer._presentation.store(1, f1)
-      renderer._presentation.present(f1, 100)
+        expect(f1.stage).toBeUndefined()
 
-      const f2: any = { width: 1280, height: 720, bitmap: { close: () => {} } }
-      renderer._stagePreparedFrame(2, f2)
-      renderer._presentation.store(2, f2)
-      renderer._presentation.present(f2, 200)
+        const f3: any = { width: 1280, height: 720, bitmap: new MockImageBitmap(1280, 720) }
+        renderer._stagePreparedFrame(3, f3)
 
-      expect(f1.stage).toBeUndefined()
+        expect(created).toHaveLength(2) // Reused 2D canvas #1
+        expect(f3.stage).toBe(firstStage)
+        expect(ops.filter((o) => o.op === 'clearRect')).toHaveLength(3)
+        expect(ops.filter((o) => o.op === 'drawImage')).toHaveLength(3)
 
-      const f3: any = { width: 1280, height: 720, bitmap: { close: () => {} } }
-      renderer._stagePreparedFrame(3, f3)
+        // Stage 3 more concurrent frames (so 4 stages exist alongside active f2 -> 5 total),
+        // then clear them: pool is capped at framePrefetch + 2 = 3 and excess stages are zeroed.
+        const concurrent = [4, 5, 6].map((index) => {
+          const frame: any = { width: 1280, height: 720, bitmap: new MockImageBitmap(1280, 720) }
+          renderer._stagePreparedFrame(index, frame)
+          renderer._presentation.store(index, frame)
+          return frame
+        })
+        renderer._presentation.store(3, f3)
+        renderer._presentation.clear(true)
+        expect(renderer._2dStagePool).toHaveLength(3)
+        expect(created.filter((s) => s.width === 0 && s.height === 0)).toHaveLength(1)
+        expect(concurrent.every((f) => f.stage === undefined)).toBe(true)
 
-      expect(createdCount).toBe(2) // Reused 2D canvas #1
-      expect(f3.stage).toBe(firstStage)
-      expect(ops.filter((o) => o.op === 'clearRect')).toHaveLength(3)
-      expect(ops.filter((o) => o.op === 'drawImage')).toHaveLength(3)
-    } finally {
-      if (originalDocument === undefined) Reflect.deleteProperty(globalThis, 'document')
-      else Object.defineProperty(globalThis, 'document', { configurable: true, value: originalDocument })
-      if (originalIBRC !== undefined) {
-        Object.defineProperty(globalThis, 'ImageBitmapRenderingContext', { configurable: true, value: originalIBRC })
+        // Destroy zeroes both the active stage (via _releaseStage destroyed branch) and pooled 2D stages.
+        renderer._destroyed = true
+        renderer._presentation.destroy()
+        renderer._clearStagePools()
+        expect(renderer._2dStagePool).toHaveLength(0)
+        for (const stage of created) {
+          expect(stage.width).toBe(0)
+          expect(stage.height).toBe(0)
+        }
       }
-    }
+    )
   })
 })
 
@@ -278,7 +297,8 @@ describe('zero per-frame GPU->2D readback and buffer recycle lifetime', () => {
   test('skips snapshot readbacks in Canvas2D mode and defers stage snapshots until GPU recovery begins', () => {
     let snapshotCalls = 0
     const renderer = Object.create(AkariSub.prototype) as any
-    const stage = { width: 1920, height: 1080, style: {}, isConnected: true, getAnimations: () => [], remove: () => {} }
+    const makeStage = () => ({ width: 1920, height: 1080, style: {}, isConnected: true, getAnimations: () => [], remove: () => {} })
+    const stage = makeStage()
     const materializedCanvas = { width: 1920, height: 1080 }
 
     Object.assign(renderer, {
@@ -308,11 +328,11 @@ describe('zero per-frame GPU->2D readback and buffer recycle lifetime', () => {
     expect(snapshotCalls).toBe(0)
     expect(renderer._gpuRecovery.snapshot).toBeNull()
 
-    // 2. GPU mode: committing a prepared frame records a lazy GPUStageFrameSnapshot (ZERO readback!).
+    // 2. GPU mode (non-GPU stage): committing records a lazy GPUStageFrameSnapshot with colorManaged: false (ZERO readback!).
     const gpu = new WebGPURenderer()
     renderer._gpuRenderer = gpu
     renderer._rendererType = 'webgpu'
-    const stage2 = { width: 1920, height: 1080, style: {}, isConnected: true, getAnimations: () => [], remove: () => {} }
+    const stage2 = makeStage()
     renderer._presentation.register(stage2, 2)
     renderer._presentation.commit({ width: 1920, height: 1080, stage: stage2, index: 2, ready: true })
     expect(snapshotCalls).toBe(0)
@@ -324,48 +344,41 @@ describe('zero per-frame GPU->2D readback and buffer recycle lifetime', () => {
       colorManaged: false
     })
 
-    // 3. When GPU recovery actually begins, the stage is materialized BEFORE stages are cleared!
+    // 3. GPU mode (gpuStage: true): records colorManaged: true without eager readback.
+    const stage3 = makeStage()
+    renderer._presentation.register(stage3, 3)
+    renderer._presentation.commit({ width: 1920, height: 1080, stage: stage3, index: 3, gpuStage: true, ready: true })
+    expect(snapshotCalls).toBe(0)
+    expect(renderer._gpuRecovery.snapshot).toEqual({
+      stage: stage3,
+      width: 1920,
+      height: 1080,
+      sequence: 2,
+      colorManaged: true
+    })
+
+    // 4. When GPU recovery actually begins, the stage is materialized BEFORE stages are cleared!
     expect(renderer._gpuRecovery.begin(gpu, 'device-lost')).toBe(true)
     expect(snapshotCalls).toBe(1)
     expect(renderer._gpuRecovery.snapshot).toEqual({
       canvas: materializedCanvas,
-      sequence: 1,
-      colorManaged: false
+      sequence: 2,
+      colorManaged: true
     })
   })
 
   test('recycles transferable ArrayBuffers only after _gpuRecovery supersedes a retained GPU frame', () => {
-    const recycled: ArrayBuffer[] = []
-    const gpu = {
-      render: () => true,
-      clear: () => true,
-      updateSize: () => {}
-    }
-    const renderer = Object.create(AkariSub.prototype) as any
-    Object.assign(renderer, {
-      _destroyed: false,
-      _workerReady: true,
-      _worker: {
-        postMessage: (msg: any, transfer?: Transferable[]) => {
-          if (msg.target === 'recycleBuffer' && msg.buffer) {
-            recycled.push(msg.buffer)
-            // Simulate browser transfer detaching the ArrayBuffer
-            if (transfer?.length) structuredClone(msg.buffer, { transfer: [msg.buffer] })
-          }
-        }
+    const { renderer, recycled } = createRenderHarness(
+      {
+        _gpuRenderer: {
+          render: () => true,
+          clear: () => true,
+          updateSize: () => {}
+        },
+        _rendererType: 'webgl2'
       },
-      _gpuRenderer: gpu,
-      _rendererType: 'webgl2',
-      _gpuSnapshotPool: [],
-      _canvasctrl: { width: 64, height: 64 },
-      _frameTimeline: null,
-      _renderEpoch: 1,
-      _latestPresentationId: 1,
-      _demandTimings: new Map(),
-      _pendingDemandTimes: [],
-      _activateBaseCanvas: () => {},
-      _finishWorkerSlot: () => {}
-    })
+      true
+    )
 
     const buf1 = new ArrayBuffer(64 * 64 * 4)
     const view1 = new Uint8ClampedArray(buf1)
@@ -411,28 +424,8 @@ describe('zero per-frame GPU->2D readback and buffer recycle lifetime', () => {
   })
 
   test('recycles transferable ArrayBuffers immediately in Canvas2D mode and on stale frames', () => {
-    const previousImageData = (globalThis as any).ImageData
-    class FakeImageData {
-      constructor(
-        public readonly data: Uint8ClampedArray,
-        public readonly width: number,
-        public readonly height: number
-      ) {}
-    }
-    ;(globalThis as any).ImageData = FakeImageData
-
-    try {
-      const recycled: ArrayBuffer[] = []
-      const renderer = Object.create(AkariSub.prototype) as any
-      Object.assign(renderer, {
-        _destroyed: false,
-        _workerReady: true,
-        _worker: {
-          postMessage: (msg: any) => {
-            if (msg.target === 'recycleBuffer' && msg.buffer) recycled.push(msg.buffer)
-          }
-        },
-        _gpuRenderer: null,
+    withGlobals({ ImageData: FakeImageData }, () => {
+      const { renderer, recycled } = createRenderHarness({
         _ctx: {
           filter: 'none',
           clearRect: () => {},
@@ -442,13 +435,8 @@ describe('zero per-frame GPU->2D readback and buffer recycle lifetime', () => {
         _bufferCanvas: { width: 4, height: 4 },
         _bufferCtx: { putImageData: () => {} },
         _canvasctrl: { width: 4, height: 4 },
-        _frameTimeline: null,
         _renderEpoch: 2,
-        _latestPresentationId: 5,
-        _demandTimings: new Map(),
-        _pendingDemandTimes: [],
-        _activateBaseCanvas: () => {},
-        _finishWorkerSlot: () => {}
+        _latestPresentationId: 5
       })
 
       const bufOk = new ArrayBuffer(16)
@@ -480,51 +468,24 @@ describe('zero per-frame GPU->2D readback and buffer recycle lifetime', () => {
         presentationId: 5
       })
       expect(recycled).toEqual([bufOk, bufStale])
-    } finally {
-      if (previousImageData === undefined) Reflect.deleteProperty(globalThis, 'ImageData')
-      else (globalThis as any).ImageData = previousImageData
-    }
+    })
   })
 
   test('retains ImageBitmaps directly in GPU recovery without per-frame rasterization and closes when superseded', () => {
-    const originalImageBitmap = (globalThis as any).ImageBitmap
-    class MockImageBitmap {
-      closed = false
-      constructor(
-        public readonly width: number,
-        public readonly height: number
-      ) {}
-      close() {
-        this.closed = true
-      }
-    }
-    ;(globalThis as any).ImageBitmap = MockImageBitmap
-
-    try {
+    withGlobals({ ImageBitmap: MockImageBitmap }, () => {
       let rasterizeCalls = 0
-      const renderer = Object.create(AkariSub.prototype) as any
-      Object.assign(renderer, {
-        _destroyed: false,
+      const { renderer } = createRenderHarness({
         _gpuRenderer: {
           renderBitmaps: () => true,
           clear: () => true,
           updateSize: () => {}
         },
         _rendererType: 'webgl2',
-        _gpuSnapshotPool: [],
         _gpuBitmapImages: [],
-        _canvasctrl: { width: 64, height: 64 },
-        _frameTimeline: null,
-        _renderEpoch: 1,
-        _latestPresentationId: 1,
-        _demandTimings: new Map(),
-        _pendingDemandTimes: [],
         _rasterizeGPUFrame: () => {
           rasterizeCalls++
           return null
-        },
-        _activateBaseCanvas: () => {},
-        _finishWorkerSlot: () => {}
+        }
       })
 
       const bmp1 = new MockImageBitmap(64, 64)
@@ -560,9 +521,6 @@ describe('zero per-frame GPU->2D readback and buffer recycle lifetime', () => {
 
       renderer._gpuRecovery.destroy()
       expect(bmp2.closed).toBe(true)
-    } finally {
-      if (originalImageBitmap === undefined) Reflect.deleteProperty(globalThis, 'ImageBitmap')
-      else (globalThis as any).ImageBitmap = originalImageBitmap
-    }
+    })
   })
 })

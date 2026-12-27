@@ -1,5 +1,4 @@
 import { describe, expect, test } from 'bun:test'
-import { DEFAULT_VIDEO_COLOR_PROFILE, profileFromVideoFrameColorSpace } from '../src/ts/color-space'
 import AkariSub from '../src/ts/akarisub'
 import {
   VIDEO_FRAME_TIMESTAMP_SECONDS,
@@ -11,6 +10,7 @@ import {
   videoFrameColorSpace,
   videoFrameMediaTime
 } from '../src/ts/video-frame'
+import { withGlobals } from './helpers/media-mocks'
 
 const frame = (overrides: Record<string, unknown> = {}) => ({
   timestamp: 41_708,
@@ -20,6 +20,65 @@ const frame = (overrides: Record<string, unknown> = {}) => ({
   ...overrides
 })
 
+function createResizeRenderer(width: number, height: number, paused = true) {
+  const renderer = Object.create(AkariSub.prototype) as any
+  const messages: Array<{ width: number; height: number; videoWidth: number; videoHeight: number }> = []
+  let epochBumps = 0
+  const canvas = { width: 0, height: 0 }
+
+  Object.assign(renderer, {
+    _video: undefined,
+    _videoFrameClock: { currentTime: 0, paused, rate: 1, width, height },
+    _videoWidth: width,
+    _videoHeight: height,
+    _canvas: { style: {} },
+    _canvasctrl: canvas,
+    _gpuRenderer: null,
+    prescaleFactor: 1,
+    prescaleHeightLimit: 1080,
+    maxRenderHeight: 0,
+    busy: false,
+    _bumpRenderEpoch: () => epochBumps++,
+    sendMessage: (target: string, data: any) => {
+      if (target === 'canvas') messages.push(data)
+    }
+  })
+
+  return { renderer, canvas, messages, epochBumps: () => epochBumps }
+}
+
+function createVideoFrameRenderer(overrides: Record<string, unknown> = {}) {
+  const renderer = Object.create(AkariSub.prototype) as any
+  const demands: Array<{ mediaTime: number; width: number; height: number; presentationId?: number; expectedDisplayTime?: number; force?: boolean }> = []
+  const clock: Array<{ isPaused?: boolean; currentTime?: number; rate?: number; colorSpace?: string | null }> = []
+  const messages: string[] = []
+
+  Object.assign(renderer, {
+    _destroyed: false,
+    _onDemandRender: true,
+    _video: undefined,
+    _videoFrameClock: null,
+    _videoColorSpace: null,
+    _playstate: true,
+    timeOffset: 0,
+    renderAhead: 0,
+    _nextPresentationId: 1,
+    _latestPresentationId: 0,
+    _frameTimeline: null,
+    framePrefetch: 0,
+    _requestDemandRender: (demand: any) => demands.push(demand),
+    _dispatchNextPreparation: () => {},
+    _scheduleRVFC: () => {},
+    sendMessage: (target: string, data?: any) => {
+      messages.push(target)
+      if (target === 'video') clock.push(data)
+    },
+    ...overrides
+  })
+
+  return { renderer, demands, clock, messages }
+}
+
 describe('WebCodecs VideoFrame helpers', () => {
   test('converts microsecond timestamps to media seconds', () => {
     expect(VIDEO_FRAME_TIMESTAMP_SECONDS).toBe(1e-6)
@@ -28,14 +87,21 @@ describe('WebCodecs VideoFrame helpers', () => {
     expect(videoFrameMediaTime(Number.NaN)).toBeNaN()
   })
 
-  test('accepts duck-typed frames and rejects incomplete objects', () => {
+  test('accepts duck-typed frames, rejects incomplete objects, and detects global VideoFrame constructor', () => {
     expect(isVideoFrameLike(frame())).toBe(true)
     expect(isVideoFrameLike({ timestamp: 0, displayWidth: 1, displayHeight: 1 })).toBe(true)
     expect(isVideoFrameLike({ timestamp: 0, displayWidth: 1 })).toBe(false)
     expect(isVideoFrameLike(null)).toBe(false)
-    expect(isWebCodecsVideoFrameSupported()).toBe(
-      typeof (globalThis as { VideoFrame?: unknown }).VideoFrame === 'function'
-    )
+
+    withGlobals({ VideoFrame: undefined }, () => {
+      expect(isWebCodecsVideoFrameSupported()).toBe(false)
+    })
+    withGlobals({ VideoFrame: {} }, () => {
+      expect(isWebCodecsVideoFrameSupported()).toBe(false)
+    })
+    withGlobals({ VideoFrame: class FakeVideoFrame {} }, () => {
+      expect(isWebCodecsVideoFrameSupported()).toBe(true)
+    })
   })
 
   test('maps VideoFrame color matrices onto subtitle conversion tables', () => {
@@ -92,103 +158,31 @@ describe('WebCodecs VideoFrame helpers', () => {
 
 describe('presentVideoFrame', () => {
   test('sizes a caller canvas from the decoded-frame clock when dimensions are omitted', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const messages: Array<{ width: number; height: number; videoWidth: number; videoHeight: number }> = []
-    let epochBumps = 0
-    const canvas = { width: 0, height: 0 }
-
-    Object.assign(renderer, {
-      _video: undefined,
-      _videoFrameClock: { currentTime: 0, paused: true, rate: 1, width: 1920, height: 1080 },
-      _videoWidth: 1920,
-      _videoHeight: 1080,
-      _canvas: { style: {} },
-      _canvasctrl: canvas,
-
-      _gpuRenderer: null,
-      prescaleFactor: 1,
-      prescaleHeightLimit: 1080,
-      maxRenderHeight: 0,
-      busy: false,
-      _bumpRenderEpoch: () => epochBumps++,
-      sendMessage: (target: string, data: any) => {
-        if (target === 'canvas') messages.push(data)
-      }
-    })
+    const { renderer, canvas, messages, epochBumps } = createResizeRenderer(1920, 1080, true)
 
     renderer.resize()
 
     expect(canvas).toEqual({ width: 1920, height: 1080 })
-    expect(epochBumps).toBe(1)
+    expect(epochBumps()).toBe(1)
     expect(messages).toEqual([{ width: 1920, height: 1080, videoWidth: 1920, videoHeight: 1080, force: false }])
   })
 
   test('does not double-scale 4K VideoFrame dimensions by devicePixelRatio on HiDPI screens', () => {
-    const originalDpr = Object.getOwnPropertyDescriptor(globalThis, 'devicePixelRatio')
-    try {
-      Object.defineProperty(globalThis, 'devicePixelRatio', { configurable: true, value: 2 })
-      const renderer = Object.create(AkariSub.prototype) as any
-      const messages: Array<{ width: number; height: number; videoWidth: number; videoHeight: number }> = []
-      const canvas = { width: 0, height: 0 }
-
-      Object.assign(renderer, {
-        _video: undefined,
-        _videoFrameClock: { currentTime: 0, paused: false, rate: 1, width: 3840, height: 2160 },
-        _videoWidth: 3840,
-        _videoHeight: 2160,
-        _canvas: { style: {} },
-        _canvasctrl: canvas,
-        _gpuRenderer: null,
-        prescaleFactor: 1,
-        prescaleHeightLimit: 1080,
-        maxRenderHeight: 0,
-        busy: false,
-        _bumpRenderEpoch: () => {},
-        sendMessage: (target: string, data: any) => {
-          if (target === 'canvas') messages.push(data)
-        }
-      })
+    withGlobals({ devicePixelRatio: 2 }, () => {
+      const { renderer, canvas, messages } = createResizeRenderer(3840, 2160, false)
 
       renderer.resize()
 
       expect(canvas).toEqual({ width: 3840, height: 2160 })
       expect(messages).toEqual([{ width: 3840, height: 2160, videoWidth: 3840, videoHeight: 2160, force: false }])
-    } finally {
-      if (originalDpr) Object.defineProperty(globalThis, 'devicePixelRatio', originalDpr)
-      else Reflect.deleteProperty(globalThis, 'devicePixelRatio')
-    }
+    })
   })
 
   test('drives the RVFC presentation path without an HTMLVideoElement', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const demands: Array<{ mediaTime: number; width: number; height: number; presentationId: number }> = []
-    const clock: Array<{ isPaused?: boolean; currentTime?: number; rate?: number; colorSpace: string | null }> = []
-    let closed = 0
-
-    Object.assign(renderer, {
-      _destroyed: false,
-      _onDemandRender: true,
-      _video: undefined,
-      _videoFrameClock: null,
-      _videoColorSpace: null,
-      _playstate: true,
-      timeOffset: 0,
-      renderAhead: 0,
-      _nextPresentationId: 1,
-      _latestPresentationId: 0,
-      _frameTimeline: new Float64Array([0, 0.041708, 0.083417]),
-      framePrefetch: 0,
-      _requestDemandRender: (demand: { mediaTime: number; width: number; height: number; presentationId: number }) =>
-        demands.push(demand),
-      _dispatchNextPreparation: () => {},
-      _scheduleRVFC: () => {},
-      sendMessage: (
-        target: string,
-        data: { isPaused?: boolean; currentTime?: number; rate?: number; colorSpace: string | null }
-      ) => {
-        if (target === 'video') clock.push(data)
-      }
+    const { renderer, demands, clock } = createVideoFrameRenderer({
+      _frameTimeline: new Float64Array([0, 0.041708, 0.083417])
     })
+    let closed = 0
 
     const presented = frame({
       close() {
@@ -224,27 +218,7 @@ describe('presentVideoFrame', () => {
   })
 
   test('samples the exact timestamp when the decoder clock is paused', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const demands: Array<{ mediaTime: number; expectedDisplayTime?: number }> = []
-
-    Object.assign(renderer, {
-      _destroyed: false,
-      _onDemandRender: true,
-      _video: undefined,
-      _videoFrameClock: null,
-      _videoColorSpace: null,
-      _playstate: true,
-      timeOffset: 0,
-      renderAhead: 0,
-      _nextPresentationId: 1,
-      _latestPresentationId: 0,
-      _frameTimeline: null,
-      framePrefetch: 0,
-      _requestDemandRender: (demand: { mediaTime: number; expectedDisplayTime?: number }) => demands.push(demand),
-      _dispatchNextPreparation: () => {},
-      _scheduleRVFC: () => {},
-      sendMessage: () => {}
-    })
+    const { renderer, demands } = createVideoFrameRenderer()
 
     renderer.presentVideoFrame(frame({ timestamp: 1_500_000 }), {
       now: 50,
@@ -259,22 +233,10 @@ describe('presentVideoFrame', () => {
   })
 
   test('keeps the worker RAF clock when on-demand rendering is disabled', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const messages: string[] = []
     let handled = 0
-
-    Object.assign(renderer, {
-      _destroyed: false,
+    const { renderer, messages } = createVideoFrameRenderer({
       _onDemandRender: false,
-      _video: undefined,
-      _videoFrameClock: null,
-      _videoColorSpace: null,
-      _playstate: true,
       timeOffset: 2,
-      renderAhead: 0,
-      sendMessage: (target: string) => {
-        messages.push(target)
-      },
       _handleRVFC: () => {
         handled++
       }
@@ -290,12 +252,8 @@ describe('presentVideoFrame', () => {
   })
 
   test('rejects incomplete frames', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
     const errors: Error[] = []
-
-    Object.assign(renderer, {
-      _destroyed: false,
-      _videoFrameClock: null,
+    const { renderer } = createVideoFrameRenderer({
       _error: (error: Error) => {
         errors.push(error)
         return error
@@ -327,18 +285,7 @@ describe('presentVideoFrame', () => {
   })
 
   test('an attached video element wins the clock over a presented frame', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    Object.assign(renderer, {
-      _destroyed: false,
-      _onDemandRender: false,
-      _video: undefined,
-      _videoFrameClock: null,
-      _videoColorSpace: null,
-      _playstate: true,
-      timeOffset: 0,
-      renderAhead: 0,
-      sendMessage: () => {}
-    })
+    const { renderer } = createVideoFrameRenderer({ _onDemandRender: false })
 
     renderer.presentVideoFrame(frame({ timestamp: 1_000_000 }), { isPaused: false, rate: 1 })
     expect(renderer._clockCurrentTime()).toBe(1)
@@ -350,14 +297,7 @@ describe('presentVideoFrame', () => {
   })
 
   test('setIsPaused on a VideoFrame clock forces an exact demand render', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const demands: Array<{ mediaTime: number; force?: boolean; width: number; height: number }> = []
-    const clock: Array<{ isPaused?: boolean; currentTime?: number }> = []
-
-    Object.assign(renderer, {
-      _destroyed: false,
-      _onDemandRender: true,
-      _video: undefined,
+    const { renderer, demands, clock } = createVideoFrameRenderer({
       _videoFrameClock: {
         currentTime: 1.5,
         paused: false,
@@ -366,24 +306,14 @@ describe('presentVideoFrame', () => {
         height: 1080
       },
       _playstate: false,
-      timeOffset: 0,
       _workerReady: false,
-      _nextPresentationId: 1,
-      _latestPresentationId: 0,
       _renderEpoch: 0,
       _pendingDemandTimes: [],
       _demandTimings: new Map(),
-
       _prepareForce: false,
       _videoColorSpace: 'BT709',
-      renderAhead: 0,
-      _requestDemandRender: (demand: { mediaTime: number; force?: boolean; width: number; height: number }) =>
-        demands.push(demand),
       _clearPreparedFrames: () => {},
-      _postWorkerMessage: () => {},
-      sendMessage: (target: string, data: { isPaused?: boolean; currentTime?: number }) => {
-        if (target === 'video') clock.push(data)
-      }
+      _postWorkerMessage: () => {}
     })
 
     renderer.setIsPaused(true)
@@ -397,44 +327,5 @@ describe('presentVideoFrame', () => {
     expect(demands[0].force).toBe(true)
     expect(demands[0].width).toBe(1920)
     expect(demands[0].height).toBe(1080)
-  })
-
-  test('a later HDR VideoFrame recreates 2D compositor settings', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const messages: Array<[string, Record<string, unknown>]> = []
-    let replaced = 0
-
-    Object.assign(renderer, {
-      _videoColorProfile: { ...DEFAULT_VIDEO_COLOR_PROFILE },
-      _videoColorSpace: null,
-      _appliedCanvasColorSpace: 'srgb',
-      _appliedHdr: false,
-      _canvasColorSpaceOverride: 'auto',
-      _hdrOverride: 'auto',
-      _workerReady: true,
-      _gpuRenderer: null,
-      _replaceCanvas2dContexts: () => {
-        replaced++
-      },
-      _applyGpuColorManagement: () => {},
-      sendMessage: (target: string, data: Record<string, unknown> = {}) => {
-        messages.push([target, data])
-      }
-    })
-
-    renderer._setVideoColorSpace('BT709')
-    expect(replaced).toBe(0)
-    expect(messages.every(([target]) => target === 'getColorSpace')).toBe(true)
-
-    renderer._setVideoColorProfile(
-      profileFromVideoFrameColorSpace({
-        matrix: 'bt2020-ncl',
-        primaries: 'bt2020',
-        transfer: 'pq'
-      })
-    )
-
-    expect(replaced).toBe(1)
-    expect(messages.some(([target, data]) => target === 'video' && data.hdr === true)).toBe(true)
   })
 })

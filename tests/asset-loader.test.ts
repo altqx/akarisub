@@ -149,6 +149,39 @@ describe('fetchBoundedAsset (default streaming GET)', () => {
     ])
   })
 
+  test('streams multiple chunks in order without retaining raw bytes when collectBytes is false', async () => {
+    const file = patternedBytes(1024, 9)
+    const chunks: Uint8Array[] = []
+    const offsets: number[] = []
+
+    const bytes = await fetchBoundedAsset('https://cdn.example/sub.ass', {
+      maxBytes: 4096,
+      timeoutMs: 1000,
+      collectBytes: false,
+      fetchImpl: (async () =>
+        new Response(
+          streamFromChunks([
+            file.subarray(0, 256),
+            file.subarray(256, 512),
+            file.subarray(512, 768),
+            file.subarray(768)
+          ]),
+          {
+            status: 200,
+            headers: { 'content-length': String(file.byteLength) }
+          }
+        )) as typeof fetch,
+      onChunk: (chunk, info) => {
+        chunks.push(chunk)
+        offsets.push(info.offset)
+      }
+    })
+
+    expect(bytes.byteLength).toBe(0)
+    expect(offsets).toEqual([0, 256, 512, 768])
+    expect(concatBytes(chunks)).toEqual(file)
+  })
+
   test('reports null total when Content-Length is absent and supports gzip responses', async () => {
     const file = encoder.encode('Dialogue: 0,0:00:00.00,0:00:01.00,Default,compressed payload\n')
     const totals: Array<number | null> = []
@@ -532,205 +565,224 @@ describe('fetchBoundedAsset (dropped-connection recovery)', () => {
     expect(calls).toBe(3) // 1 initial GET + 2 bounded resume attempts
   })
 
-  test('never splices corrupted bytes when ETag changes on 206 resume and falls back to clean GET', async () => {
+  test.each([
+    {
+      name: 'ETag changes on 206 resume',
+      fileV1: patternedBytes(800, 1),
+      fileV2: patternedBytes(800, 99),
+      dropAt: 400,
+      resumeRange: 'bytes 400-799/800',
+      resumeEtag: '"v2"',
+      resumeStart: 400,
+      cleanHeaders: { 'content-length': '800', 'accept-ranges': 'bytes', etag: '"v2"' } as HeadersInit
+    },
+    {
+      name: '206 Content-Range start offset mismatches bytesRead',
+      fileV1: patternedBytes(600, 4),
+      fileV2: patternedBytes(600, 4),
+      dropAt: 200,
+      resumeRange: 'bytes 150-599/600',
+      resumeEtag: '"v1"',
+      resumeStart: 150,
+      cleanHeaders: { 'content-length': '600', etag: '"v1"' } as HeadersInit
+    }
+  ])(
+    'never splices corrupted bytes when $name and falls back to clean GET',
+    async ({ fileV1, fileV2, dropAt, resumeRange, resumeEtag, resumeStart, cleanHeaders }) => {
+      const requests: string[] = []
+      let getCount = 0
+
+      const bytes = await fetchBoundedAsset('https://cdn.example/sub.ass', {
+        maxBytes: 4096,
+        timeoutMs: 1000,
+        fetchImpl: (async (_input, init) => {
+          const range = new Headers(init?.headers).get('range')
+          requests.push(range || 'GET')
+          if (!range) {
+            getCount++
+            if (getCount === 1) {
+              return new Response(streamFromChunks([fileV1.subarray(0, dropAt)], new TypeError('drop')), {
+                status: 200,
+                headers: { 'content-length': String(fileV1.byteLength), 'accept-ranges': 'bytes', etag: '"v1"' }
+              })
+            }
+            return new Response(streamFromChunks([fileV2]), { status: 200, headers: cleanHeaders })
+          }
+          const body = fileV2.subarray(resumeStart)
+          return new Response(streamFromChunks([body]), {
+            status: 206,
+            headers: {
+              'content-length': String(body.byteLength),
+              'content-range': resumeRange,
+              etag: resumeEtag
+            }
+          })
+        }) as typeof fetch
+      })
+
+      expect(requests).toEqual(['GET', `bytes=${dropAt}-`, 'GET'])
+      expect(bytes).toEqual(fileV2)
+    }
+  )
+
+  test('rejects instead of splicing onChunk bytes when ETag changes on 206 resume', async () => {
     const fileV1 = patternedBytes(800, 1)
     const fileV2 = patternedBytes(800, 99)
     const requests: string[] = []
-    let getCount = 0
+    const emitted: Uint8Array[] = []
 
-    const bytes = await fetchBoundedAsset('https://cdn.example/sub.ass', {
-      maxBytes: 4096,
-      timeoutMs: 1000,
-      fetchImpl: (async (_input, init) => {
-        const range = new Headers(init?.headers).get('range')
-        requests.push(range || 'GET')
-        if (!range) {
-          getCount++
-          if (getCount === 1) {
+    await expect(
+      fetchBoundedAsset('https://cdn.example/sub.ass', {
+        maxBytes: 4096,
+        timeoutMs: 1000,
+        collectBytes: false,
+        fetchImpl: (async (_input, init) => {
+          const range = new Headers(init?.headers).get('range')
+          requests.push(range || 'GET')
+          if (!range) {
             return new Response(streamFromChunks([fileV1.subarray(0, 400)], new TypeError('drop')), {
               status: 200,
               headers: { 'content-length': '800', 'accept-ranges': 'bytes', etag: '"v1"' }
             })
           }
-          return new Response(streamFromChunks([fileV2]), {
-            status: 200,
-            headers: { 'content-length': '800', 'accept-ranges': 'bytes', etag: '"v2"' }
+          return new Response(streamFromChunks([fileV2.subarray(400)]), {
+            status: 206,
+            headers: { 'content-length': '400', 'content-range': 'bytes 400-799/800', etag: '"v2"' }
           })
+        }) as typeof fetch,
+        onChunk: (chunk) => {
+          emitted.push(chunk)
         }
-        // Server mutated file to v2 before resume arrived
-        return new Response(streamFromChunks([fileV2.subarray(400)]), {
-          status: 206,
-          headers: {
-            'content-length': '400',
-            'content-range': 'bytes 400-799/800',
-            etag: '"v2"'
-          }
-        })
-      }) as typeof fetch
-    })
+      })
+    ).rejects.toMatchObject({ name: 'AssetVersionMismatchError' })
 
-    expect(requests).toEqual(['GET', 'bytes=400-', 'GET'])
-    expect(bytes).toEqual(fileV2)
+    expect(requests).toEqual(['GET', 'bytes=400-'])
+    expect(concatBytes(emitted)).toEqual(fileV1.subarray(0, 400))
   })
 
-  test('never splices when 206 Content-Range start offset mismatches bytesRead', async () => {
-    const file = patternedBytes(600, 4)
+  test('rejects instead of splicing onChunk bytes when an unvalidated clean retry serves mutated content', async () => {
+    const fileV1 = patternedBytes(600, 15)
+    const fileV2 = patternedBytes(600, 77)
     const requests: string[] = []
-    let getCount = 0
+    const emitted: Uint8Array[] = []
+    let attempt = 0
 
-    const bytes = await fetchBoundedAsset('https://cdn.example/sub.ass', {
-      maxBytes: 4096,
-      timeoutMs: 1000,
-      fetchImpl: (async (_input, init) => {
-        const range = new Headers(init?.headers).get('range')
-        requests.push(range || 'GET')
-        if (!range) {
-          getCount++
-          if (getCount === 1) {
-            return new Response(streamFromChunks([file.subarray(0, 200)], new TypeError('drop')), {
+    await expect(
+      fetchBoundedAsset('https://cdn.example/dynamic.ass', {
+        maxBytes: 4096,
+        timeoutMs: 1000,
+        collectBytes: false,
+        fetchImpl: (async (_input, init) => {
+          requests.push(new Headers(init?.headers).get('range') || 'GET')
+          attempt++
+          if (attempt === 1) {
+            return new Response(streamFromChunks([fileV1.subarray(0, 250)], new TypeError('drop')), {
               status: 200,
-              headers: { 'content-length': '600', 'accept-ranges': 'bytes', etag: '"v1"' }
+              headers: { 'content-length': '600', 'accept-ranges': 'bytes' }
             })
           }
-          return new Response(streamFromChunks([file]), {
-            status: 200,
-            headers: { 'content-length': '600', etag: '"v1"' }
-          })
+          return new Response(
+            streamFromChunks([fileV2.subarray(0, 200), fileV2.subarray(200, 450), fileV2.subarray(450)]),
+            {
+              status: 200,
+              headers: { 'content-length': '600', 'accept-ranges': 'bytes' }
+            }
+          )
+        }) as typeof fetch,
+        onChunk: (chunk) => {
+          emitted.push(chunk)
         }
-        // Misbehaving server returns wrong start offset 150 instead of 200
-        return new Response(streamFromChunks([file.subarray(150)]), {
-          status: 206,
-          headers: {
-            'content-length': '450',
-            'content-range': 'bytes 150-599/600',
-            etag: '"v1"'
+      })
+    ).rejects.toMatchObject({ name: 'AssetVersionMismatchError' })
+
+    expect(requests).toEqual(['GET', 'GET'])
+    expect(concatBytes(emitted)).toEqual(fileV1.subarray(0, 250))
+  })
+
+  test.each([
+    {
+      name: 'weak ETag (W/...)',
+      url: 'https://cdn.example/weak.ass',
+      file: patternedBytes(600, 12),
+      dropAt: 250,
+      retrySlices: [[0, 300], [300, 600]] as const,
+      expectedOffsets: [0, 250, 300],
+      firstHeaders: {
+        'content-length': '600',
+        'accept-ranges': 'bytes',
+        etag: 'W/"weak-v1"',
+        'last-modified': 'Wed, 21 Oct 2025 07:28:00 GMT'
+      } as HeadersInit,
+      retryHeaders: { 'content-length': '600', 'accept-ranges': 'bytes', etag: 'W/"weak-v1"' } as HeadersInit
+    },
+    {
+      name: 'unvalidated dynamic response lacking ETag and Last-Modified',
+      url: 'https://cdn.example/dynamic.ass',
+      file: patternedBytes(600, 15),
+      dropAt: 200,
+      retrySlices: [[0, 600]] as const,
+      expectedOffsets: [0, 200],
+      firstHeaders: { 'content-length': '600', 'accept-ranges': 'bytes' } as HeadersInit,
+      retryHeaders: { 'content-length': '600', 'accept-ranges': 'bytes' } as HeadersInit
+    },
+    {
+      name: 'compressed gzip stream',
+      url: 'https://cdn.example/sub.ass',
+      file: patternedBytes(700, 21),
+      dropAt: 300,
+      retrySlices: [[0, 200], [200, 450], [450, 700]] as const,
+      expectedOffsets: [0, 300, 450],
+      firstHeaders: { 'content-encoding': 'gzip', 'accept-ranges': 'bytes', etag: '"gz-v1"' } as HeadersInit,
+      retryHeaders: { 'content-encoding': 'gzip', 'accept-ranges': 'bytes', etag: '"gz-v1"' } as HeadersInit
+    },
+    {
+      name: 'strong-validator response without Accept-Ranges',
+      url: 'https://cdn.example/no-range.ass',
+      file: patternedBytes(500, 7),
+      dropAt: 200,
+      retrySlices: [[0, 250], [250, 500]] as const,
+      expectedOffsets: [0, 200, 250],
+      // Strong ETag isolates acceptsByteRanges(response) === false as the sole reason Range resume is skipped.
+      firstHeaders: { 'content-length': '500', etag: '"no-range-v1"' } as HeadersInit,
+      retryHeaders: { 'content-length': '500', etag: '"no-range-v1"' } as HeadersInit
+    }
+  ])(
+    'falls back to clean GET retry without duplicating onChunk bytes for $name',
+    async ({ url, file, dropAt, retrySlices, expectedOffsets, firstHeaders, retryHeaders }) => {
+      const requests: string[] = []
+      const emitted: Uint8Array[] = []
+      const offsets: number[] = []
+      let attempt = 0
+
+      const bytes = await fetchBoundedAsset(url, {
+        maxBytes: 4096,
+        timeoutMs: 1000,
+        fetchImpl: (async (_input, init) => {
+          requests.push(new Headers(init?.headers).get('range') || 'GET')
+          attempt++
+          if (attempt === 1) {
+            return new Response(streamFromChunks([file.subarray(0, dropAt)], new TypeError('drop')), {
+              status: 200,
+              headers: firstHeaders
+            })
           }
-        })
-      }) as typeof fetch
-    })
-
-    expect(requests).toEqual(['GET', 'bytes=200-', 'GET'])
-    expect(bytes).toEqual(file)
-  })
-
-  test('rejects weak ETag (W/...) for Range byte-splicing and falls back to clean GET retry', async () => {
-    const file = patternedBytes(600, 12)
-    const requests: string[] = []
-    const emitted: Uint8Array[] = []
-    let attempt = 0
-
-    const bytes = await fetchBoundedAsset('https://cdn.example/weak.ass', {
-      maxBytes: 4096,
-      timeoutMs: 1000,
-      fetchImpl: (async (_input, init) => {
-        requests.push(new Headers(init?.headers).get('range') || 'GET')
-        attempt++
-        if (attempt === 1) {
-          return new Response(streamFromChunks([file.subarray(0, 250)], new TypeError('drop')), {
-            status: 200,
-            headers: {
-              'content-length': '600',
-              'accept-ranges': 'bytes',
-              etag: 'W/"weak-v1"',
-              'last-modified': 'Wed, 21 Oct 2025 07:28:00 GMT'
-            }
-          })
+          return new Response(
+            streamFromChunks(retrySlices.map(([start, end]) => file.subarray(start, end))),
+            { status: 200, headers: retryHeaders }
+          )
+        }) as typeof fetch,
+        onChunk: (chunk, info) => {
+          emitted.push(chunk)
+          offsets.push(info.offset)
         }
-        return new Response(streamFromChunks([file.subarray(0, 300), file.subarray(300)]), {
-          status: 200,
-          headers: { 'content-length': '600', 'accept-ranges': 'bytes', etag: 'W/"weak-v1"' }
-        })
-      }) as typeof fetch,
-      onChunk: (chunk) => {
-        emitted.push(chunk)
-      }
-    })
+      })
 
-    expect(requests).toEqual(['GET', 'GET'])
-    expect(bytes).toEqual(file)
-    expect(concatBytes(emitted)).toEqual(file)
-  })
-
-  test('does not byte-splice unvalidated dynamic responses lacking both ETag and Last-Modified', async () => {
-    const file = patternedBytes(600, 15)
-    const requests: string[] = []
-    const emitted: Uint8Array[] = []
-    let attempt = 0
-
-    const bytes = await fetchBoundedAsset('https://cdn.example/dynamic.ass', {
-      maxBytes: 4096,
-      timeoutMs: 1000,
-      fetchImpl: (async (_input, init) => {
-        requests.push(new Headers(init?.headers).get('range') || 'GET')
-        attempt++
-        if (attempt === 1) {
-          return new Response(streamFromChunks([file.subarray(0, 200)], new TypeError('drop')), {
-            status: 200,
-            headers: {
-              'content-length': '600',
-              'accept-ranges': 'bytes'
-              // Neither ETag nor Last-Modified present
-            }
-          })
-        }
-        return new Response(streamFromChunks([file]), {
-          status: 200,
-          headers: { 'content-length': '600', 'accept-ranges': 'bytes' }
-        })
-      }) as typeof fetch,
-      onChunk: (chunk) => {
-        emitted.push(chunk)
-      }
-    })
-
-    expect(requests).toEqual(['GET', 'GET'])
-    expect(bytes).toEqual(file)
-    expect(concatBytes(emitted)).toEqual(file)
-  })
-
-  test('cleanly retries compressed gzip stream on mid-stream drop without duplicating onChunk bytes', async () => {
-    const file = patternedBytes(700, 21)
-    const requests: string[] = []
-    const emitted: Uint8Array[] = []
-    const offsets: number[] = []
-    let attempt = 0
-
-    const bytes = await fetchBoundedAsset('https://cdn.example/sub.ass', {
-      maxBytes: 4096,
-      timeoutMs: 1000,
-      fetchImpl: (async (_input, init) => {
-        requests.push(new Headers(init?.headers).get('range') || 'GET')
-        attempt++
-        if (attempt === 1) {
-          return new Response(streamFromChunks([file.subarray(0, 300)], new TypeError('gzip drop')), {
-            status: 200,
-            headers: {
-              'content-encoding': 'gzip',
-              'accept-ranges': 'bytes',
-              etag: '"gz-v1"'
-            }
-          })
-        }
-        return new Response(streamFromChunks([file.subarray(0, 200), file.subarray(200, 450), file.subarray(450)]), {
-          status: 200,
-          headers: {
-            'content-encoding': 'gzip',
-            'accept-ranges': 'bytes',
-            etag: '"gz-v1"'
-          }
-        })
-      }) as typeof fetch,
-      onChunk: (chunk, info) => {
-        emitted.push(chunk)
-        offsets.push(info.offset)
-      }
-    })
-
-    expect(requests).toEqual(['GET', 'GET'])
-    expect(bytes).toEqual(file)
-    expect(concatBytes(emitted)).toEqual(file)
-    expect(offsets).toEqual([0, 300, 450])
-  })
+      expect(requests).toEqual(['GET', 'GET'])
+      expect(bytes).toEqual(file)
+      expect(concatBytes(emitted)).toEqual(file)
+      expect(offsets).toEqual([...expectedOffsets])
+    }
+  )
 
   test('times out cleanly when timeout fires during a mid-stream Range resume attempt', async () => {
     const file = patternedBytes(800, 6)
@@ -761,39 +813,6 @@ describe('fetchBoundedAsset (dropped-connection recovery)', () => {
     ).rejects.toThrow('Font request timed out')
 
     expect(requests).toEqual(['GET', 'bytes=300-'])
-  })
-
-  test('performs one clean retry without duplicating onChunk bytes when server lacks Range support', async () => {
-    const file = patternedBytes(500, 7)
-    const requests: string[] = []
-    const emitted: Uint8Array[] = []
-    let attempt = 0
-
-    const bytes = await fetchBoundedAsset('https://cdn.example/sub.ass', {
-      maxBytes: 4096,
-      timeoutMs: 1000,
-      fetchImpl: (async (_input, init) => {
-        requests.push(new Headers(init?.headers).get('range') || 'GET')
-        attempt++
-        if (attempt === 1) {
-          return new Response(streamFromChunks([file.subarray(0, 200)], new TypeError('drop')), {
-            status: 200,
-            headers: { 'content-length': '500' } // no Accept-Ranges
-          })
-        }
-        return new Response(streamFromChunks([file.subarray(0, 250), file.subarray(250)]), {
-          status: 200,
-          headers: { 'content-length': '500' }
-        })
-      }) as typeof fetch,
-      onChunk: (chunk) => {
-        emitted.push(chunk)
-      }
-    })
-
-    expect(requests).toEqual(['GET', 'GET'])
-    expect(bytes).toEqual(file)
-    expect(concatBytes(emitted)).toEqual(file)
   })
 
   test('retries once on transient initial network failure and fails if retry also fails', async () => {

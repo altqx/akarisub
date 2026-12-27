@@ -172,7 +172,7 @@ describe('CueIntervalIndex', () => {
       { start: 1000, duration: 1000 },
       { start: 3000, duration: 1000 }
     ]
-    let buf = new Int32Array(32)
+    let buf: Int32Array = new Int32Array(32)
     buf.set(packCues(cues))
 
     const index = new CueIntervalIndex()
@@ -230,15 +230,12 @@ export default async function initMockWasm() {
   let heapTop = 4096;
   const events = [];
   const styles = [{ Name: 'Default' }];
-  let lastRenderWasActive = false;
   let lastRenderSignature = '';
   const stats = {
     getEmptyWindowCalls: 0,
     getEventTimeRangeCalls: 0,
-    eventGetIntCalls: 0,
-    renderCalls: 0
+    eventGetIntCalls: 0
   };
-  globalThis.__mockWasmStats = stats;
 
   const alloc = (bytes) => {
     const ptr = heapTop;
@@ -260,6 +257,28 @@ export default async function initMockWasm() {
 
   const styleNamePtr = writeCString('Default');
   const emptyStrPtr = writeCString('');
+
+  const parseDialogues = (text) => {
+    for (const line of text.split(/\\r?\\n/)) {
+      const m = line.match(/^Dialogue:\\s*(\\d+),(\\d+):(\\d+):(\\d+)\\.(\\d+),(\\d+):(\\d+):(\\d+)\\.(\\d+),([^,]*),([^,]*),\\d+,\\d+,\\d+,[^,]*,(.*)$/);
+      if (!m) continue;
+      const start = ((+m[2] * 3600 + +m[3] * 60 + +m[4]) * 1000) + (+m[5] * 10);
+      const end = ((+m[6] * 3600 + +m[7] * 60 + +m[8]) * 1000) + (+m[9] * 10);
+      events.push({
+        Start: start,
+        Duration: Math.max(0, end - start),
+        ReadOrder: events.length,
+        Layer: +m[1],
+        Style: 0,
+        MarginL: 0,
+        MarginR: 0,
+        MarginV: 0,
+        NamePtr: writeCString(m[11]),
+        EffectPtr: emptyStrPtr,
+        TextPtr: writeCString(m[12])
+      });
+    }
+  };
 
   self.wasmMemory = memory;
   self.HEAPU8 = heapU8;
@@ -286,52 +305,13 @@ export default async function initMockWasm() {
     _akarisub_set_adaptive_blend_layouts: () => {},
     _akarisub_create_track_mem: (_h, ptr) => {
       events.length = 0;
-      lastRenderWasActive = false;
       lastRenderSignature = '';
-      const text = readCString(ptr);
-      for (const line of text.split(/\\r?\\n/)) {
-        const m = line.match(/^Dialogue:\\s*(\\d+),(\\d+):(\\d+):(\\d+)\\.(\\d+),(\\d+):(\\d+):(\\d+)\\.(\\d+),([^,]*),([^,]*),\\d+,\\d+,\\d+,[^,]*,(.*)$/);
-        if (!m) continue;
-        const start = ((+m[2] * 3600 + +m[3] * 60 + +m[4]) * 1000) + (+m[5] * 10);
-        const end = ((+m[6] * 3600 + +m[7] * 60 + +m[8]) * 1000) + (+m[9] * 10);
-        events.push({
-          Start: start,
-          Duration: Math.max(0, end - start),
-          ReadOrder: events.length,
-          Layer: +m[1],
-          Style: 0,
-          MarginL: 0,
-          MarginR: 0,
-          MarginV: 0,
-          NamePtr: writeCString(m[10]),
-          EffectPtr: emptyStrPtr,
-          TextPtr: writeCString(m[12])
-        });
-      }
+      parseDialogues(readCString(ptr));
     },
     _akarisub_remove_track: () => { events.length = 0; lastRenderSignature = ''; },
     _akarisub_new_track: () => { events.length = 0; lastRenderSignature = ''; },
     _akarisub_process_data: (_h, ptr, size) => {
-      const text = new TextDecoder().decode(heapU8.subarray(ptr, ptr + size));
-      for (const line of text.split(/\\r?\\n/)) {
-        const m = line.match(/^Dialogue:\\s*(\\d+),(\\d+):(\\d+):(\\d+)\\.(\\d+),(\\d+):(\\d+):(\\d+)\\.(\\d+),([^,]*),([^,]*),\\d+,\\d+,\\d+,[^,]*,(.*)$/);
-        if (!m) continue;
-        const start = ((+m[2] * 3600 + +m[3] * 60 + +m[4]) * 1000) + (+m[5] * 10);
-        const end = ((+m[6] * 3600 + +m[7] * 60 + +m[8]) * 1000) + (+m[9] * 10);
-        events.push({
-          Start: start,
-          Duration: Math.max(0, end - start),
-          ReadOrder: events.length,
-          Layer: +m[1],
-          Style: 0,
-          MarginL: 0,
-          MarginR: 0,
-          MarginV: 0,
-          NamePtr: writeCString(m[10]),
-          EffectPtr: emptyStrPtr,
-          TextPtr: writeCString(m[12])
-        });
-      }
+      parseDialogues(new TextDecoder().decode(heapU8.subarray(ptr, ptr + size)));
     },
     _akarisub_process_codec_private: () => {},
     _akarisub_process_chunk: (_h, ptr, size, startMs, durMs) => {
@@ -450,7 +430,6 @@ export default async function initMockWasm() {
       return 1;
     },
     _akarisub_render_blend_collect: (_h, tm, force, outPtr) => {
-      stats.renderCalls++;
       const now = Math.floor(tm * 1000);
       const active = [];
       for (let i = 0; i < events.length; i++) {
@@ -460,7 +439,6 @@ export default async function initMockWasm() {
       const sig = active.join(',');
       const changed = sig !== lastRenderSignature ? 2 : 0;
       lastRenderSignature = sig;
-      lastRenderWasActive = active.length > 0;
       const base = outPtr >> 2;
       heap32[base] = changed;
       heap32[base + 2] = 0;
@@ -585,6 +563,8 @@ export default async function initMockWasm() {
       let cues = drainCues()
       expect(cues).toHaveLength(1)
       expect(cues[0].entered.map((c: any) => c.index)).toEqual([0])
+      expect(cues[0].entered[0].style).toBe('Default')
+      expect(cues[0].entered[0].name).toBe('')
       expect(cues[0].exited).toEqual([])
 
       // 2. Unchanged static subtitle frames at 1.6s, 1.7s -> no cue events, no empty window false trigger.
@@ -694,7 +674,7 @@ export default async function initMockWasm() {
   })
 
   test('createEvent and setEvent scale linearly (no O(N^2) rebuildCueTimes) and cueTracking=false skips computeEmptyWindow on static frames', async () => {
-    const { worker, demand, getMockStats } = await createMockWorker({ cueTracking: true })
+    const { worker, getMockStats } = await createMockWorker({ cueTracking: true })
     try {
       const before = await getMockStats()
       const N = 200

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { existsSync, readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 
 import AkariSub from '../src/ts/akarisub'
 import type { ASSEvent } from '../src/ts/types'
@@ -14,6 +14,8 @@ import {
   stripLeadingEmbeddedAssetTail,
   unpackEvents
 } from '../src/ts/utils'
+import { withGlobals } from './helpers/media-mocks'
+import { WASM_PATHS, hasBuiltWasm, loadStWasm, readCString, withCString } from './helpers/wasm-harness'
 
 const encoder = new TextEncoder()
 
@@ -309,43 +311,16 @@ describe('embedded [Fonts] and [Graphics] preservation', () => {
   })
 })
 
-const wasmGluePath = resolve(import.meta.dir, '../pkg/akarisub.js')
-const wasmBinPath = resolve(import.meta.dir, '../pkg/akarisub.wasm')
-const defaultFontPath = resolve(import.meta.dir, '../assets/default.woff2')
-const hasWasm = existsSync(wasmGluePath) && existsSync(wasmBinPath) && existsSync(defaultFontPath)
+const hasWasm = hasBuiltWasm('st')
 
-async function loadWasmModule() {
-  if (typeof (globalThis as any).self === 'undefined') {
-    ;(globalThis as any).self = globalThis
-  }
-  const { default: factory } = await import(wasmGluePath)
-  const wasmBytes = readFileSync(wasmBinPath)
-  const mod = await factory({ wasm: wasmBytes })
-  return mod as any
-}
-
-const writeCString = (mod: any, str: string): number => {
-  const bytes = encoder.encode(str)
-  const ptr = mod._malloc(bytes.length + 1)
-  ;(globalThis as any).HEAPU8.set(bytes, ptr)
-  ;(globalThis as any).HEAPU8[ptr + bytes.length] = 0
-  return ptr
-}
-
-const readCStringFromHeap = (ptr: number): string => {
-  if (!ptr) return ''
-  const heap: Uint8Array = (globalThis as any).HEAPU8
-  let end = ptr
-  while (heap[end] !== 0) end++
-  return new TextDecoder('utf-8').decode(heap.subarray(ptr, end))
-}
+const loadWasm = () =>
+  withGlobals({ self: globalThis, location: { href: 'http://localhost/worker.js' } }, () => loadStWasm())
 
 describe.skipIf(!hasWasm)('WASM integration: pack_events, log_level, styleOverride slot reuse', () => {
   test('akarisub_pack_events matches legacy per-field getters 100% identically', async () => {
-    const mod = await loadWasmModule()
-    const fallbackPtr = writeCString(mod, '')
-    const handle = mod._akarisub_create(1280, 720, fallbackPtr, 0)
-    mod._free(fallbackPtr)
+    const loaded = await loadWasm()
+    const mod = loaded.Module
+    const handle = withCString(loaded, '', (fallbackPtr) => mod._akarisub_create(1280, 720, fallbackPtr, 0))
 
     try {
       const lines = [
@@ -375,9 +350,7 @@ describe.skipIf(!hasWasm)('WASM integration: pack_events, log_level, styleOverri
         lines.push(`Dialogue: ${i % 3},${ts},${te},${i % 2 === 0 ? 'Default' : 'Sign'},Speaker${i % 5},0,0,0,,Line #${i} テスト`)
       }
 
-      const trackPtr = writeCString(mod, lines.join('\n'))
-      mod._akarisub_create_track_mem(handle, trackPtr)
-      mod._free(trackPtr)
+      withCString(loaded, lines.join('\n'), (trackPtr) => mod._akarisub_create_track_mem(handle, trackPtr))
 
       const count: number = mod._akarisub_get_event_count(handle)
       expect(count).toBe(503)
@@ -394,9 +367,9 @@ describe.skipIf(!hasWasm)('WASM integration: pack_events, log_level, styleOverri
           MarginL: mod._akarisub_event_get_int(handle, i, 5),
           MarginR: mod._akarisub_event_get_int(handle, i, 6),
           MarginV: mod._akarisub_event_get_int(handle, i, 7),
-          Name: readCStringFromHeap(mod._akarisub_event_get_str(handle, i, 0)),
-          Text: readCStringFromHeap(mod._akarisub_event_get_str(handle, i, 2)),
-          Effect: readCStringFromHeap(mod._akarisub_event_get_str(handle, i, 1)),
+          Name: readCString(loaded, mod._akarisub_event_get_str(handle, i, 0)),
+          Text: readCString(loaded, mod._akarisub_event_get_str(handle, i, 2)),
+          Effect: readCString(loaded, mod._akarisub_event_get_str(handle, i, 1)),
           _index: i
         })
       }
@@ -408,7 +381,7 @@ describe.skipIf(!hasWasm)('WASM integration: pack_events, log_level, styleOverri
       try {
         const ok = mod._akarisub_pack_events(handle, 0, metaPtr)
         expect(ok).toBe(1)
-        const heap: Uint8Array = (globalThis as any).HEAPU8
+        const heap = loaded.getHeapU8()
         const meta = new Int32Array(heap.buffer, metaPtr, 4)
         const packedCount = meta[0]
         intsPtr = meta[1] >>> 0
@@ -435,7 +408,7 @@ describe.skipIf(!hasWasm)('WASM integration: pack_events, log_level, styleOverri
       try {
         const ok = mod._akarisub_pack_events(handle, 1, metaPtr2)
         expect(ok).toBe(1)
-        const heap: Uint8Array = (globalThis as any).HEAPU8
+        const heap = loaded.getHeapU8()
         const meta = new Int32Array(heap.buffer, metaPtr2, 4)
         const packedCount = meta[0]
         intsPtr2 = meta[1] >>> 0
@@ -460,7 +433,8 @@ describe.skipIf(!hasWasm)('WASM integration: pack_events, log_level, styleOverri
   })
 
   test('log_level suppresses MSGL_WARN spam when debug is false and enables it when debug is true', async () => {
-    const mod = await loadWasmModule()
+    const loaded = await loadWasm()
+    const mod = loaded.Module
     const assMissingGlyphs = [
       '[Script Info]',
       'ScriptType: v4.00+',
@@ -485,21 +459,18 @@ describe.skipIf(!hasWasm)('WASM integration: pack_events, log_level, styleOverri
     const outPtr = mod._malloc(4096 * 4)
     try {
       // 1. debug = 0 => zero warning spam on missing glyphs
-      const fbPtr = writeCString(mod, 'Liberation Sans')
-      const hSilent = mod._akarisub_create(1280, 720, fbPtr, 0)
-      mod._free(fbPtr)
+      const hSilent = withCString(loaded, 'Liberation Sans', (fbPtr) => mod._akarisub_create(1280, 720, fbPtr, 0))
 
-      const fontBytes = readFileSync(defaultFontPath)
+      const fontBytes = readFileSync(WASM_PATHS.defaultFont)
       const fPtr = mod._malloc(fontBytes.length)
-      ;(globalThis as any).HEAPU8.set(fontBytes, fPtr)
-      const fnPtr = writeCString(mod, 'default.woff2')
-      expect(mod._akarisub_add_font(hSilent, fnPtr, fPtr, fontBytes.length)).toBe(1)
-      mod._free(fnPtr)
+      loaded.getHeapU8().set(fontBytes, fPtr)
+      const accepted = withCString(loaded, 'default.woff2', (fnPtr) =>
+        mod._akarisub_add_font(hSilent, fnPtr, fPtr, fontBytes.length)
+      )
+      expect(accepted).toBe(1)
       mod._akarisub_reload_fonts(hSilent)
 
-      const trackPtr1 = writeCString(mod, assMissingGlyphs)
-      mod._akarisub_create_track_mem(hSilent, trackPtr1)
-      mod._free(trackPtr1)
+      withCString(loaded, assMissingGlyphs, (trackPtr) => mod._akarisub_create_track_mem(hSilent, trackPtr))
       mod._akarisub_render_blend_collect(hSilent, 1.0, 1, outPtr, 4096)
 
       const silentWarnings = logs.filter((line) => line.includes('fontselect:'))
@@ -525,11 +496,40 @@ describe.skipIf(!hasWasm)('WASM integration: pack_events, log_level, styleOverri
     }
   })
 
-  test('repeated styleOverride reuses a single style slot instead of growing getStyleCount', async () => {
-    const mod = await loadWasmModule()
-    const fbPtr = writeCString(mod, '')
-    const handle = mod._akarisub_create(1280, 720, fbPtr, 0)
-    mod._free(fbPtr)
+  test('worker styleOverride reuses a single style slot and resets stale override fields', async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        if (new URL(req.url).pathname === '/akarisub.wasm') {
+          return new Response(readFileSync(WASM_PATHS.stWasm), {
+            headers: { 'content-type': 'application/wasm' }
+          })
+        }
+        return new Response('not found', { status: 404 })
+      }
+    })
+    const worker = new Worker(new URL('../src/ts/worker.ts', import.meta.url))
+    const messages: any[] = []
+    const waiters: Array<() => void> = []
+    worker.onmessage = (event: MessageEvent) => {
+      messages.push(event.data)
+      while (waiters.length > 0) waiters.shift()!()
+    }
+    const waitFor = async (predicate: (msg: any) => boolean, timeoutMs = 5000): Promise<any> => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        const idx = messages.findIndex(predicate)
+        if (idx >= 0) return messages.splice(idx, 1)[0]
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 20)
+          waiters.push(() => {
+            clearTimeout(timer)
+            resolve()
+          })
+        })
+      }
+      throw new Error(`Timed out waiting for worker message. Seen: ${JSON.stringify(messages.map((m) => m?.target))}`)
+    }
 
     try {
       const ass = [
@@ -542,24 +542,67 @@ describe.skipIf(!hasWasm)('WASM integration: pack_events, log_level, styleOverri
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
         'Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,Test'
       ].join('\n')
-      const trackPtr = writeCString(mod, ass)
-      mod._akarisub_create_track_mem(handle, trackPtr)
-      mod._free(trackPtr)
 
-      const initialStyles = mod._akarisub_get_style_count(handle)
-      // Simulate worker's overrideStyleIndex slot reuse pattern directly against WASM
-      let overrideIdx = -1
-      for (let i = 0; i < 50; i++) {
-        if (overrideIdx < 0 || overrideIdx >= mod._akarisub_get_style_count(handle)) {
-          overrideIdx = mod._akarisub_alloc_style(handle)
-        }
-        mod._akarisub_style_set_num(handle, overrideIdx, 0, 20 + i)
-        mod._akarisub_style_override_index(handle, overrideIdx)
+      worker.postMessage({
+        target: 'init',
+        wasmUrl: `http://127.0.0.1:${server.port}/akarisub.wasm`,
+        glueUrl: pathToFileURL(WASM_PATHS.stJs).href,
+        subContent: ass,
+        fonts: [],
+        availableFonts: {},
+        fallbackFonts: [],
+        lazyFonts: false,
+        debug: false,
+        targetFps: 60,
+        renderAhead: 0,
+        adaptiveTiming: false,
+        frameTimelineMode: false,
+        cueTracking: false,
+        useLocalFonts: false,
+        useFontconfigProvider: false,
+        hasBitmapBug: false,
+        width: 640,
+        height: 360,
+        onDemandRender: true,
+        blendMode: 'wasm',
+        asyncRender: false
+      })
+      await waitFor((m) => m?.target === 'ready')
+
+      worker.postMessage({ target: 'getStyleCount' })
+      const initialStyles: number = (await waitFor((m) => m?.target === 'getStyleCount')).count
+
+      // First styleOverride allocates one override slot with Bold/Italic/PrimaryColour set.
+      worker.postMessage({
+        target: 'styleOverride',
+        style: { FontSize: 20, Bold: 1, Italic: 1, PrimaryColour: 0x00112233 }
+      })
+      // Repeated styleOverride calls must reuse that single slot and reset omitted fields.
+      for (let i = 0; i < 25; i++) {
+        worker.postMessage({ target: 'styleOverride', style: { FontSize: 21 + i } })
       }
-      expect(mod._akarisub_get_style_count(handle)).toBe(initialStyles + 1)
-      expect(mod._akarisub_style_get_num(handle, overrideIdx, 0)).toBe(69)
+      worker.postMessage({ target: 'getStyleCount' })
+      expect((await waitFor((m) => m?.target === 'getStyleCount')).count).toBe(initialStyles + 1)
+
+      worker.postMessage({ target: 'getStyles' })
+      const styles = (await waitFor((m) => m?.target === 'getStyles')).styles
+      const overrideSlot = styles[initialStyles]
+      expect(overrideSlot.FontSize).toBe(45)
+      expect(overrideSlot.Bold).toBe(0)
+      expect(overrideSlot.Italic).toBe(0)
+      expect(overrideSlot.PrimaryColour).toBe(0)
+
+      // Removing the override slot resets overrideStyleIndex so the next override allocates cleanly.
+      worker.postMessage({ target: 'removeStyle', index: initialStyles })
+      worker.postMessage({ target: 'styleOverride', style: { FontSize: 60 } })
+      worker.postMessage({ target: 'getStyleCount' })
+      expect((await waitFor((m) => m?.target === 'getStyleCount')).count).toBe(initialStyles + 1)
+      worker.postMessage({ target: 'getStyles' })
+      const stylesAfterRemove = (await waitFor((m) => m?.target === 'getStyles')).styles
+      expect(stylesAfterRemove[initialStyles].FontSize).toBe(60)
     } finally {
-      mod._akarisub_destroy(handle)
+      worker.terminate()
+      server.stop(true)
     }
   })
 })

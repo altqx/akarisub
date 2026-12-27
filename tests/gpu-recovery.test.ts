@@ -1,15 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import AkariSub from '../src/ts/akarisub'
 import { GPURecovery, type GPURenderer, type GPUFrameSnapshot } from '../src/ts/gpu-recovery'
+import { MockImageBitmap, deferred, withGlobals } from './helpers/media-mocks'
 
-const deferred = <T>() => {
-  let resolve!: (value: T) => void, reject!: (error: unknown) => void
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes
-    reject = no
-  })
-  return { promise, resolve, reject }
-}
 function harness(replay: () => Promise<void> = async () => {}) {
   const events: string[] = [],
     discarded: GPUFrameSnapshot[] = []
@@ -215,32 +208,11 @@ describe('GPU recovery lifetime', () => {
 })
 
 describe('GPU startup race & base activation fast-path', () => {
-  const makeFakeBitmap = (id: number, closed: number[]) => {
-    const FakeBitmap =
-      typeof ImageBitmap !== 'undefined'
-        ? ImageBitmap
-        : class FakeImageBitmap {
-            close() {}
-          }
-    const bm = Object.create(FakeBitmap.prototype)
-    bm.width = 100
-    bm.height = 50
-    bm.id = id
-    bm.close = () => {
-      closed.push(id)
-    }
-    return bm
-  }
+  const makeFakeBitmap = (id: number, closed: number[]) =>
+    Object.assign(new MockImageBitmap(100, 50, () => closed.push(id)), { id })
 
-  test('holds latest render while GPU init is pending without locking canvas to 2D and replays cleanly', () => {
-    const originalImageBitmap = (globalThis as any).ImageBitmap
-    class MockImageBitmap {
-      close() {}
-    }
-    if (typeof originalImageBitmap === 'undefined') {
-      ;(globalThis as any).ImageBitmap = MockImageBitmap
-    }
-    try {
+  test('holds latest render while GPU init is pending without locking canvas to 2D and replays cleanly', () =>
+    withGlobals({ ImageBitmap: MockImageBitmap }, () => {
       const renderer = Object.create(AkariSub.prototype) as any
       const closed: number[] = []
       const contextRequests: string[] = []
@@ -271,11 +243,9 @@ describe('GPU startup race & base activation fast-path', () => {
         _lastRenderWidth: 0,
         _lastRenderHeight: 0,
         _gpuBitmapImages: [],
-        _demandTimings: new Map(),
         _verifyColorSpace: () => {},
         _unbusy: () => unbusyCalls++,
         _observeDemandCompletion: () => {},
-        _snapshotRenderImages: () => null,
         _gpuRecoveryOwner: {
           retainAfter: (c: any) => c
         }
@@ -331,22 +301,10 @@ describe('GPU startup race & base activation fast-path', () => {
       expect(gpuRenders).toEqual([2])
       expect(closed).toEqual([1, 2])
       expect(unbusyCalls).toBe(2)
-    } finally {
-      if (typeof originalImageBitmap === 'undefined') {
-        delete (globalThis as any).ImageBitmap
-      }
-    }
-  })
+    }))
 
-  test('clears pending GPU render payload and closes bitmaps on freeTrack and destroy', () => {
-    const originalImageBitmap = (globalThis as any).ImageBitmap
-    class MockImageBitmap {
-      close() {}
-    }
-    if (typeof originalImageBitmap === 'undefined') {
-      ;(globalThis as any).ImageBitmap = MockImageBitmap
-    }
-    try {
+  test('clears pending GPU render payload and closes bitmaps on freeTrack and destroy', () =>
+    withGlobals({ ImageBitmap: MockImageBitmap }, () => {
       const closed: number[] = []
       const renderer = Object.create(AkariSub.prototype) as any
       const bm1 = makeFakeBitmap(10, closed)
@@ -393,12 +351,7 @@ describe('GPU startup race & base activation fast-path', () => {
       renderer.destroy()
       expect(renderer._pendingGPURender).toBeNull()
       expect(closed).toEqual([10, 20])
-    } finally {
-      if (typeof originalImageBitmap === 'undefined') {
-        delete (globalThis as any).ImageBitmap
-      }
-    }
-  })
+    }))
 
   test('_activateBaseCanvas returns immediately without creating PreparedPresentation when no stages exist', () => {
     const renderer = Object.create(AkariSub.prototype) as any

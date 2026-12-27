@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { IDENTITY_COLOR_MATRIX, getColorMatrix3 } from '../src/ts/color-space'
 import { RawASSImageWebGPURenderer, isWorkerWebGPUSupported } from '../src/ts/raw-ass-webgpu'
 import type { RawASSAtlasFrame } from '../src/ts/raw-ass-atlas'
+import { deferred } from './helpers/media-mocks'
 
 type Call = { name: string; args: any[] }
 
@@ -11,14 +12,6 @@ interface FakeDevice {
   loseNow: (info?: Partial<GPUDeviceLostInfo>) => void
   destroyed: boolean
   device: any
-}
-
-const deferred = <T>() => {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>((r) => {
-    resolve = r
-  })
-  return { promise, resolve }
 }
 
 const fakeDevice = (options: { rejectShared?: boolean } = {}): FakeDevice => {
@@ -188,6 +181,22 @@ const heapWithInstances = (buffer: ArrayBufferLike = new ArrayBuffer(1024 + 64 *
 
 const named = (device: FakeDevice, name: string) => device.calls.filter((c) => c.name === name)
 
+const installProbeCanvas = (onConfigure?: () => void) => {
+  install(
+    globalThis,
+    'OffscreenCanvas',
+    class {
+      getContext() {
+        return {
+          configure: () => onConfigure?.(),
+          unconfigure: () => undefined,
+          getCurrentTexture: () => ({ createView: () => ({}) })
+        }
+      }
+    }
+  )
+}
+
 const initRenderer = async () => {
   const renderer = new RawASSImageWebGPURenderer()
   const canvas = fakeCanvas()
@@ -212,52 +221,30 @@ describe('worker WebGPU raw ASS renderer', () => {
   })
 
   test('rejects software/fallback WebGPU adapters without binding the canvas', async () => {
-    const softwareAdapters = [
-      { isFallbackAdapter: true, requestDevice: async () => fakeDevice().device },
-      { info: { isFallbackAdapter: true }, requestDevice: async () => fakeDevice().device },
-      { info: { architecture: 'swiftshader', description: '' }, requestDevice: async () => fakeDevice().device },
-      { info: { description: 'Google SwiftShader' }, requestDevice: async () => fakeDevice().device },
-      { info: { description: 'llvmpipe (LLVM 17.0.6, 256 bits)' }, requestDevice: async () => fakeDevice().device },
-      { info: { description: 'lavapipe' }, requestDevice: async () => fakeDevice().device },
-      { info: { description: 'Microsoft Basic Render Driver' }, requestDevice: async () => fakeDevice().device }
+    const softwareAdapters: Array<Record<string, unknown>> = [
+      { isFallbackAdapter: true },
+      { info: { isFallbackAdapter: true } },
+      { info: { architecture: 'swiftshader', description: '' } },
+      { info: { description: 'Google SwiftShader' } },
+      { info: { description: 'llvmpipe (LLVM 17.0.6, 256 bits)' } },
+      { info: { description: 'lavapipe' } },
+      { info: { description: 'Microsoft Basic Render Driver' } }
     ]
     for (const adapter of softwareAdapters) {
-      let requestedDevice = false
-      install(navigator, 'gpu', {
-        requestAdapter: async () => ({
-          ...adapter,
-          requestDevice: async () => {
-            requestedDevice = true
-            return fakeDevice().device
-          }
-        }),
-        getPreferredCanvasFormat: () => 'bgra8unorm'
-      })
+      adapterExtra = adapter
       const { ok, canvas } = await initRenderer()
       expect(ok).toBe(false)
-      expect(requestedDevice).toBe(false)
+      expect(devices).toHaveLength(0)
       expect(canvas.contextRequests).toBe(0)
     }
   })
 
   test('leaves the canvas free when a probe canvas loses the device', async () => {
     let probes = 0
-    install(
-      globalThis,
-      'OffscreenCanvas',
-      class {
-        getContext() {
-          return {
-            configure: () => {
-              probes++
-              devices.at(-1)!.loseNow({ reason: 'destroyed' as GPUDeviceLostReason })
-            },
-            unconfigure: () => undefined,
-            getCurrentTexture: () => ({ createView: () => ({}) })
-          }
-        }
-      }
-    )
+    installProbeCanvas(() => {
+      probes++
+      devices.at(-1)!.loseNow({ reason: 'destroyed' as GPUDeviceLostReason })
+    })
     const { ok, canvas } = await initRenderer()
     expect(ok).toBe(false)
     expect(probes).toBe(1)
@@ -266,19 +253,7 @@ describe('worker WebGPU raw ASS renderer', () => {
   })
 
   test('binds the canvas when the probe canvas presents', async () => {
-    install(
-      globalThis,
-      'OffscreenCanvas',
-      class {
-        getContext() {
-          return {
-            configure: () => undefined,
-            unconfigure: () => undefined,
-            getCurrentTexture: () => ({ createView: () => ({}) })
-          }
-        }
-      }
-    )
+    installProbeCanvas()
     const { ok, renderer, canvas } = await initRenderer()
     expect(ok).toBe(true)
     expect(canvas.contextRequests).toBe(1)
@@ -611,36 +586,26 @@ describe('worker WebGPU raw ASS renderer', () => {
   })
 
   test('skips the 100ms present probe sleep on confirmed hardware adapters', async () => {
-    install(
-      globalThis,
-      'OffscreenCanvas',
-      class {
-        getContext() {
-          return {
-            configure: () => undefined,
-            unconfigure: () => undefined,
-            getCurrentTexture: () => ({ createView: () => ({}) })
-          }
-        }
-      }
-    )
+    installProbeCanvas()
+    const probeTimeouts: Array<number | undefined> = []
+    install(globalThis, 'setTimeout', (fn: () => void, ms?: number) => {
+      probeTimeouts.push(ms)
+      fn()
+      return 0
+    })
 
-    // Confirmed hardware adapter (adapter.info.isFallbackAdapter === false) completes immediately.
+    // Confirmed hardware adapter (adapter.info.isFallbackAdapter === false) skips the probe timer.
     adapterExtra = { info: { isFallbackAdapter: false } }
-    const t0 = performance.now()
     const hw = await initRenderer()
-    const hwMs = performance.now() - t0
     expect(hw.ok).toBe(true)
-    expect(hwMs).toBeLessThan(50)
+    expect(probeTimeouts).toEqual([])
     hw.renderer.destroy()
 
-    // Adapter without explicit isFallbackAdapter flag keeps the 100ms presentation probe wait.
+    // Adapter without explicit isFallbackAdapter flag schedules the 100ms presentation probe wait.
     adapterExtra = {}
-    const t1 = performance.now()
     const unknown = await initRenderer()
-    const unknownMs = performance.now() - t1
     expect(unknown.ok).toBe(true)
-    expect(unknownMs).toBeGreaterThanOrEqual(85)
+    expect(probeTimeouts).toEqual([100])
     unknown.renderer.destroy()
   })
 

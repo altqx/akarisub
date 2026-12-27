@@ -1,13 +1,18 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync } from 'node:fs'
-import { fileURLToPath, pathToFileURL } from 'node:url'
 import { admitAndPersistFontBytes, type FontAdmissionRuntime } from '../src/ts/font-admission'
+import { withGlobals } from './helpers/media-mocks'
+import { WASM_PATHS, hasBuiltWasm, loadStWasm, withCString } from './helpers/wasm-harness'
 
-const repoRoot = fileURLToPath(new URL('..', import.meta.url))
-const wasmGluePath = `${repoRoot}/pkg/akarisub.js`
-const wasmBinaryPath = `${repoRoot}/pkg/akarisub.wasm`
-const hasBuiltWasm = existsSync(wasmGluePath) && existsSync(wasmBinaryPath)
-const defaultWoff2 = new Uint8Array(readFileSync(`${repoRoot}/assets/default.woff2`))
+const hasStWasm = hasBuiltWasm('st')
+const defaultWoff2 = new Uint8Array(readFileSync(WASM_PATHS.defaultFont))
+
+const ARABIC_FONT_CANDIDATES = [
+  '/usr/share/fonts/noto/NotoNaskhArabic-Regular.ttf',
+  '/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf',
+  '/usr/share/fonts/google-noto/NotoNaskhArabic-Regular.ttf'
+]
+const arabicFontPath = ARABIC_FONT_CANDIDATES.find((p) => existsSync(p))
 
 const FONTS_CONF = `<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
@@ -24,6 +29,18 @@ const FONTS_CONF = `<?xml version="1.0"?>
 </fontconfig>
 `
 
+const ASS_LATIN = `[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,72,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,Hello World
+`
+
 describe('font admission JS helper (budgets & cleanup)', () => {
   const makeMockRuntime = (overrides: {
     addFontFileResult?: (size: number, maxRetainedBytes: number) => number
@@ -31,13 +48,19 @@ describe('font admission JS helper (budgets & cleanup)', () => {
     cStringFails?: boolean
   }) => {
     const freed: number[] = []
-    const addFontFileCalls: Array<{ size: number; maxRetainedBytes: number }> = []
+    const ptrToStr = new Map<number, string>()
+    const addFontFileCalls: Array<{ name: string; dir: string; size: number; maxRetainedBytes: number }> = []
     let nextPtr = 1024
 
     const runtime: FontAdmissionRuntime = {
       api: {
-        addFontFile: (_handle, _namePtr, _dirPtr, _dataPtr, dataSize, maxRetainedBytes) => {
-          addFontFileCalls.push({ size: dataSize, maxRetainedBytes })
+        addFontFile: (_handle, namePtr, dirPtr, _dataPtr, dataSize, maxRetainedBytes) => {
+          addFontFileCalls.push({
+            name: ptrToStr.get(namePtr) ?? '',
+            dir: ptrToStr.get(dirPtr) ?? '',
+            size: dataSize,
+            maxRetainedBytes
+          })
           return overrides.addFontFileResult ? overrides.addFontFileResult(dataSize, maxRetainedBytes) : dataSize
         }
       },
@@ -47,65 +70,49 @@ describe('font admission JS helper (budgets & cleanup)', () => {
         freed.push(ptr)
       },
       writeBytes: () => {},
-      withCString: (_input, cb) => cb(overrides.cStringFails ? 0 : nextPtr++)
+      withCString: (input, cb) => {
+        if (overrides.cStringFails) return cb(0)
+        const ptr = nextPtr++
+        ptrToStr.set(ptr, input)
+        return cb(ptr)
+      }
     }
 
     return { runtime, freed, addFontFileCalls }
   }
 
-  test('uses addFontFile and accounts exact retained SFNT bytes against remaining budget', () => {
+  test('forwards args to addFontFile, returns exact retained SFNT bytes, and rejects over-budget inputs early', () => {
     const mock = makeMockRuntime({
-      addFontFileResult: (size, maxRetained) => {
-        const expanded = size * 3
-        return expanded <= maxRetained ? expanded : size
-      }
+      addFontFileResult: () => 600
     })
 
-    const maxRuntimeBudget = 1000
-    let runtimeFontBytes = 0
-    const font = new Uint8Array(200)
-
-    // First font expands 3x (600 <= 1000) -> charges 600 bytes.
     const r1 = admitAndPersistFontBytes(
       mock.runtime,
-      font,
+      new Uint8Array(200),
       '/fonts/fallback',
       'f-0',
       'fallback-0',
       32 * 1024 * 1024,
-      maxRuntimeBudget - runtimeFontBytes
+      1000
     )
     expect(r1).toEqual({ accepted: true, retainedBytes: 600 })
-    runtimeFontBytes += r1.retainedBytes
-    expect(runtimeFontBytes).toBe(600)
+    expect(mock.addFontFileCalls).toEqual([
+      { name: 'fallback-0', dir: '/fonts/fallback/f-0', size: 200, maxRetainedBytes: 1000 }
+    ])
+    expect(mock.freed).toEqual([])
 
-    // Second font: expanded 600 > remaining 400, so native falls back to compressed 200.
+    // Input exceeding maxRetainedBytes (250 > 200) is rejected before malloc or native call.
     const r2 = admitAndPersistFontBytes(
       mock.runtime,
-      font,
+      new Uint8Array(250),
       '/fonts/fallback',
       'f-1',
       'fallback-1',
       32 * 1024 * 1024,
-      maxRuntimeBudget - runtimeFontBytes
+      200
     )
-    expect(r2).toEqual({ accepted: true, retainedBytes: 200 })
-    runtimeFontBytes += r2.retainedBytes
-    expect(runtimeFontBytes).toBe(800)
-
-    // Third font (250 bytes) exceeds remaining 200 -> rejected before malloc or native call.
-    const r3 = admitAndPersistFontBytes(
-      mock.runtime,
-      new Uint8Array(250),
-      '/fonts/fallback',
-      'f-2',
-      'fallback-2',
-      32 * 1024 * 1024,
-      maxRuntimeBudget - runtimeFontBytes
-    )
-    expect(r3).toEqual({ accepted: false, retainedBytes: 0 })
-    expect(mock.addFontFileCalls).toHaveLength(2)
-    expect(runtimeFontBytes).toBeLessThanOrEqual(maxRuntimeBudget)
+    expect(r2).toEqual({ accepted: false, retainedBytes: 0 })
+    expect(mock.addFontFileCalls).toHaveLength(1)
   })
 
   test('frees allocated WASM buffer if C-string allocation fails before native handoff', () => {
@@ -126,48 +133,27 @@ describe('font admission JS helper (budgets & cleanup)', () => {
   })
 })
 
-describe.skipIf(!hasBuiltWasm)('real WASM font admission, budget safety & Fontconfig subdirs', () => {
+describe.skipIf(!hasStWasm)('real WASM font admission, budget safety & Fontconfig subdirs', () => {
   const enc = new TextEncoder()
 
   async function createWasmHarness() {
-    ;(globalThis as unknown as { self: unknown }).self = globalThis
-    const glueMod = await import(pathToFileURL(wasmGluePath).href)
-    const wasmBytes = readFileSync(wasmBinaryPath)
-    const memory = new WebAssembly.Memory({ initial: 256, maximum: 32768 })
-    const Module = await glueMod.default({
-      wasm: wasmBytes,
-      wasmMemory: memory,
-      instantiateWasm(imports: WebAssembly.Imports, cb: (inst: WebAssembly.Instance, mod: WebAssembly.Module) => void) {
-        WebAssembly.instantiate(wasmBytes, imports).then((res) => cb(res.instance, res.module))
-        return {}
-      }
-    })
+    const loaded = await withGlobals(
+      { self: globalThis, location: { href: 'http://localhost/worker.js' } },
+      () => loadStWasm({ fresh: true })
+    )
+    const { Module, getHeapU8, getHeap32 } = loaded
+    const withCStr = <T>(input: string, fn: (ptr: number) => T): T => withCString(loaded, input, fn)
 
-    const heapU8 = () => new Uint8Array((globalThis as unknown as { wasmMemory: WebAssembly.Memory }).wasmMemory.buffer)
-    const withCStr = <T>(input: string, fn: (ptr: number) => T): T => {
-      const bytes = enc.encode(input)
-      const ptr = Module._malloc(bytes.length + 1)
-      if (!ptr) return fn(0)
-      try {
-        const heap = heapU8()
-        heap.set(bytes, ptr)
-        heap[ptr + bytes.length] = 0
-        return fn(ptr)
-      } finally {
-        Module._free(ptr)
-      }
-    }
-
-    Module.FS_createPath('/', 'fonts', true, true)
-    Module.FS_createPath('/fonts', 'attached', true, true)
-    Module.FS_createPath('/fonts', 'fallback', true, true)
-    Module.FS_createPath('/', 'fontconfig', true, true)
-    Module.FS_createPath('/', 'assets', true, true)
-    Module.FS_createPath('/', 'etc', true, true)
-    Module.FS_createPath('/etc', 'fonts', true, true)
+    Module.FS_createPath!('/', 'fonts', true, true)
+    Module.FS_createPath!('/fonts', 'attached', true, true)
+    Module.FS_createPath!('/fonts', 'fallback', true, true)
+    Module.FS_createPath!('/', 'fontconfig', true, true)
+    Module.FS_createPath!('/', 'assets', true, true)
+    Module.FS_createPath!('/', 'etc', true, true)
+    Module.FS_createPath!('/etc', 'fonts', true, true)
     const confBytes = enc.encode(FONTS_CONF)
-    Module.FS_createDataFile('/assets', 'fonts.conf', confBytes, true, false, false)
-    Module.FS_createDataFile('/etc/fonts', 'fonts.conf', confBytes, true, false, false)
+    Module.FS_createDataFile!('/assets', 'fonts.conf', confBytes, true, false, false)
+    Module.FS_createDataFile!('/etc/fonts', 'fonts.conf', confBytes, true, false, false)
 
     const handle: number = withCStr('liberation sans', (p) => Module._akarisub_create(1920, 1080, p, 0))
 
@@ -178,24 +164,37 @@ describe.skipIf(!hasBuiltWasm)('real WASM font admission, budget safety & Fontco
       handle,
       malloc: Module._malloc,
       free: Module._free,
-      writeBytes: (bytes, ptr) => heapU8().set(bytes, ptr),
+      writeBytes: (bytes, ptr) => getHeapU8().set(bytes, ptr),
       withCString: withCStr
     }
 
-    const dirExists = (dirPath: string): boolean => {
+    // Non-mutating, idempotent MEMFS directory probe:
+    // Passing b='' bypasses Emscripten's lexical path normalization so lookupPath resolves the
+    // target directory directly and FS.mknod throws EEXIST on '.' (proving existence without
+    // creating files) and ENOENT on '__probe_nonexistent__/..' (proving it is a directory, not a file).
+    const probeErrno = (path: string): number | undefined => {
       try {
-        Module.FS_createDataFile(dirPath, '.probe', new Uint8Array(0), true, true, true)
-        return true
-      } catch {
-        return false
+        Module.FS_createDataFile!(path, '', new Uint8Array(0), true, true, true)
+        return undefined
+      } catch (err) {
+        return err && typeof err === 'object'
+          ? (Object.values(err).find((v) => typeof v === 'number') as number | undefined)
+          : undefined
       }
+    }
+    const eexistErrno = probeErrno('/.')
+    const enoentErrno = probeErrno('/__probe_nonexistent__/..')
+    const dirExists = (dirPath: string): boolean => {
+      const base = dirPath.replace(/\/+$/, '')
+      return probeErrno(`${base}/.`) === eexistErrno && probeErrno(`${base}/__probe_nonexistent__/..`) === enoentErrno
     }
 
     return {
       Module,
       handle,
       runtime,
-      heapU8,
+      heapU8: getHeapU8,
+      heap32: getHeap32,
       withCStr,
       dirExists,
       destroy: () => Module._akarisub_destroy(handle)
@@ -273,6 +272,9 @@ describe.skipIf(!hasBuiltWasm)('real WASM font admission, budget safety & Fontco
       expect(expanded.retainedBytes).toBeGreaterThan(defaultWoff2.byteLength)
       expect(expanded.retainedBytes).toBeLessThanOrEqual(8 * 1024 * 1024)
       expect(h.dirExists('/fonts/fallback/f-expanded')).toBe(true)
+      // Repeated dirExists checks must remain idempotent without mutating MEMFS
+      expect(h.dirExists('/fonts/fallback/f-expanded')).toBe(true)
+      expect(h.dirExists('/fonts/fallback/f-expanded/font')).toBe(false)
 
       // Tight budget (fits compressed WOFF2, smaller than decompressed SFNT):
       // must fall back to retaining compressed WOFF2 and never exceed tightBudget.
@@ -332,55 +334,73 @@ describe.skipIf(!hasBuiltWasm)('real WASM font admission, budget safety & Fontco
     }
   })
 
-  test('discovers fonts in immutable /fonts/fallback/f-*/font subdirs and resolves Fontconfig glyph fallback', async () => {
+  test('admits fonts into immutable /fonts/fallback/f-*/font subdirs and renders after reloadFonts()', async () => {
     const h = await createWasmHarness()
     try {
-      const okDefault = admitAndPersistFontBytes(
-        h.runtime,
-        defaultWoff2,
-        '/fonts/fallback',
-        'f-0',
-        'fallback-0',
-        32 * 1024 * 1024,
-        0
-      )
-      expect(okDefault.accepted).toBe(true)
       h.Module._akarisub_set_use_fontconfig_provider(h.handle, 1)
-
-      const assLatin = `[Script Info]
-ScriptType: v4.00+
-PlayResX: 1920
-PlayResY: 1080
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Liberation Sans,72,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,Hello World
-`
-      h.withCStr(assLatin, (p) => h.Module._akarisub_create_track_mem(h.handle, p))
+      h.withCStr(ASS_LATIN, (p) => h.Module._akarisub_create_track_mem(h.handle, p))
       const bufInts = 3 + 8 * 128
       const bufPtr = h.Module._malloc(bufInts * 4)
       try {
+        expect(h.Module._akarisub_render_raw_collect(h.handle, 1.0, 1, bufPtr, bufInts)).toBe(0)
+
+        const okDefault = admitAndPersistFontBytes(
+          h.runtime,
+          defaultWoff2,
+          '/fonts/fallback',
+          'f-0',
+          'fallback-0',
+          32 * 1024 * 1024,
+          0
+        )
+        expect(okDefault.accepted).toBe(true)
+        expect(h.dirExists('/fonts/fallback/f-0')).toBe(true)
+        h.Module._akarisub_reload_fonts(h.handle)
+
         const latinImages = h.Module._akarisub_render_raw_collect(h.handle, 1.0, 1, bufPtr, bufInts)
         expect(latinImages).toBeGreaterThan(0)
+      } finally {
+        h.Module._free(bufPtr)
+      }
+    } finally {
+      h.destroy()
+    }
+  })
 
-        // When a host Arabic font is present, also verify Fontconfig glyph-level
-        // fallback across immutable subdirectories on incremental reloadFonts().
-        const arabicFontPath = '/usr/share/fonts/noto/NotoNaskhArabic-Regular.ttf'
-        if (existsSync(arabicFontPath)) {
-          const arabicBytes = new Uint8Array(readFileSync(arabicFontPath))
-          const assArabic = assLatin.replace('Hello World', 'مرحبا بالعالم')
-          h.withCStr(assArabic, (p) => h.Module._akarisub_create_track_mem(h.handle, p))
+  test.skipIf(!arabicFontPath)(
+    'discovers fonts in immutable /fonts/fallback/f-*/font subdirs and resolves Fontconfig glyph fallback on incremental reloadFonts()',
+    async () => {
+      const h = await createWasmHarness()
+      try {
+        const okDefault = admitAndPersistFontBytes(
+          h.runtime,
+          defaultWoff2,
+          '/fonts/fallback',
+          'f-0',
+          'fallback-0',
+          32 * 1024 * 1024,
+          0
+        )
+        expect(okDefault.accepted).toBe(true)
+        h.Module._akarisub_set_use_fontconfig_provider(h.handle, 1)
+
+        const arabicBytes = new Uint8Array(readFileSync(arabicFontPath!))
+        const assArabic = ASS_LATIN.replace('Hello World', 'مرحبا بالعالم')
+        h.withCStr(assArabic, (p) => h.Module._akarisub_create_track_mem(h.handle, p))
+
+        const bufInts = 3 + 8 * 128
+        const bufPtr = h.Module._malloc(bufInts * 4)
+        try {
+          const sumArea = (count: number): number => {
+            const view = h.heap32()
+            const base = bufPtr >> 2
+            let area = 0
+            for (let i = 0; i < count; i++) area += view[base + 3 + i * 8 + 2] * view[base + 3 + i * 8 + 3]
+            return area
+          }
 
           const withoutCount = h.Module._akarisub_render_raw_collect(h.handle, 1.0, 1, bufPtr, bufInts)
-          const v1 = new Int32Array(
-            (globalThis as unknown as { wasmMemory: WebAssembly.Memory }).wasmMemory.buffer,
-            bufPtr,
-            bufInts
-          )
-          let areaWithout = 0
-          for (let i = 0; i < withoutCount; i++) areaWithout += v1[3 + i * 8 + 2] * v1[3 + i * 8 + 3]
+          const areaWithout = sumArea(withoutCount)
 
           await new Promise((r) => setTimeout(r, 5))
           const okArabic = admitAndPersistFontBytes(
@@ -396,22 +416,16 @@ Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,Hello World
           h.Module._akarisub_reload_fonts(h.handle)
 
           const withCount = h.Module._akarisub_render_raw_collect(h.handle, 1.0, 1, bufPtr, bufInts)
-          const v2 = new Int32Array(
-            (globalThis as unknown as { wasmMemory: WebAssembly.Memory }).wasmMemory.buffer,
-            bufPtr,
-            bufInts
-          )
-          let areaWith = 0
-          for (let i = 0; i < withCount; i++) areaWith += v2[3 + i * 8 + 2] * v2[3 + i * 8 + 3]
+          const areaWith = sumArea(withCount)
 
           expect(withCount).toBeGreaterThan(0)
           expect(areaWith).not.toBe(areaWithout)
+        } finally {
+          h.Module._free(bufPtr)
         }
       } finally {
-        h.Module._free(bufPtr)
+        h.destroy()
       }
-    } finally {
-      h.destroy()
     }
-  })
+  )
 })

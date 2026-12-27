@@ -136,25 +136,60 @@ describe('vector clip scaling', () => {
 })
 
 describe('release workflow', () => {
+  type WorkflowStep = { uses?: string; run?: string }
+  type WorkflowJob = {
+    uses?: string
+    permissions?: string | Record<string, string>
+    steps?: WorkflowStep[]
+  }
+  type WorkflowDoc = {
+    permissions?: string | Record<string, string>
+    jobs?: Record<string, WorkflowJob>
+  }
+
   const workflow = readFileSync(new URL('../.github/workflows/build.yml', import.meta.url), 'utf8')
+  const parsed = Bun.YAML.parse(workflow) as WorkflowDoc
+  const jobs = Object.entries(parsed.jobs ?? {})
 
   test('pins every action to a full commit SHA', () => {
-    const uses = [...workflow.matchAll(/uses:\s*(\S+)/g)].map((m) => m[1])
+    const uses: string[] = []
+    for (const [, job] of jobs) {
+      if (typeof job.uses === 'string') uses.push(job.uses)
+      for (const step of job.steps ?? []) {
+        if (typeof step.uses === 'string') uses.push(step.uses)
+      }
+    }
     expect(uses.length).toBeGreaterThan(0)
     for (const ref of uses) expect(ref).toMatch(/@[0-9a-f]{40}$/)
   })
 
   test('grants no workflow-wide write or OIDC authority', () => {
-    expect(workflow).toMatch(/^permissions: \{\}$/m)
-    const publish = workflow.slice(workflow.indexOf('\n  publish:'))
-    expect(publish).toContain('id-token: write')
-    expect(workflow.slice(0, workflow.indexOf('\n  publish:'))).not.toContain('id-token: write')
+    expect(parsed.permissions).toEqual({})
+    expect(jobs.length).toBeGreaterThan(0)
+    expect(parsed.jobs?.publish).toBeDefined()
+
+    for (const [jobName, job] of jobs) {
+      const perms = job.permissions
+      expect(perms).not.toBe('write-all')
+      const idToken = perms && typeof perms === 'object' ? perms['id-token'] : undefined
+      if (jobName === 'publish') {
+        expect(idToken).toBe('write')
+      } else {
+        expect(idToken).not.toBe('write')
+      }
+    }
   })
 
   test('never interpolates step outputs into shell source', () => {
-    for (const block of workflow.split(/\n\s+- /)) {
-      const run = block.match(/\brun: \|?\n?([\s\S]*)/)?.[1]
-      if (run) expect(run).not.toMatch(/\$\{\{\s*steps\./)
+    const runScripts: string[] = []
+    for (const [, job] of jobs) {
+      for (const step of job.steps ?? []) {
+        if (typeof step.run === 'string') runScripts.push(step.run)
+      }
+    }
+    expect(runScripts.length).toBeGreaterThan(0)
+    for (const run of runScripts) {
+      expect(run).not.toMatch(/\$\{\{\s*steps\./)
     }
   })
 })

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import AkariSub from '../src/ts/akarisub'
+import { withGlobals } from './helpers/media-mocks'
 
 interface MockStyle {
   width: string
@@ -46,6 +47,8 @@ const createResizeHarness = (options: { paused?: boolean; maxRenderHeight?: numb
     videoHeight: options.videoHeight ?? 1080,
     offsetWidth: 640,
     offsetHeight: 360,
+    removeEventListener: () => {},
+    parentNode: { removeChild: () => {} } as { removeChild: (node: unknown) => void } | null,
     getBoundingClientRect: () => ({ top: 100, left: 0, width: video.offsetWidth, height: video.offsetHeight })
   }
 
@@ -126,7 +129,61 @@ const createResizeHarness = (options: { paused?: boolean; maxRenderHeight?: numb
   }
 }
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+interface FakeClock {
+  now: number
+  advance(ms: number): void
+}
+
+const withFakeResizeClock = <T>(fn: (clock: FakeClock) => T, startMs = 1000): T => {
+  let now = startMs
+  let nextTimerId = 1
+  const timers = new Map<ReturnType<typeof setTimeout>, { fireAt: number; cb: () => void }>()
+  const origPerfNow = performance.now
+
+  const fakeSetTimeout = ((cb: () => void, delay = 0) => {
+    const id = nextTimerId++ as unknown as ReturnType<typeof setTimeout>
+    timers.set(id, { fireAt: now + Math.max(0, delay), cb })
+    return id
+  }) as typeof setTimeout
+
+  const fakeClearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    timers.delete(id)
+  }) as typeof clearTimeout
+
+  const clock: FakeClock = {
+    get now() {
+      return now
+    },
+    set now(value: number) {
+      now = value
+    },
+    advance(ms: number) {
+      const target = now + ms
+      while (true) {
+        let nextId: ReturnType<typeof setTimeout> | null = null
+        let nextEntry: { fireAt: number; cb: () => void } | null = null
+        for (const [id, entry] of timers) {
+          if (entry.fireAt <= target && (!nextEntry || entry.fireAt < nextEntry.fireAt)) {
+            nextId = id
+            nextEntry = entry
+          }
+        }
+        if (!nextId || !nextEntry) break
+        timers.delete(nextId)
+        now = nextEntry.fireAt
+        nextEntry.cb()
+      }
+      now = target
+    }
+  }
+
+  performance.now = () => now
+  try {
+    return withGlobals({ setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout }, () => fn(clock))
+  } finally {
+    performance.now = origPerfNow
+  }
+}
 
 describe('resize no-op guard and ResizeObserver coalescing', () => {
   test('explicit renderer.resize remains immediate and synchronous', () => {
@@ -234,43 +291,48 @@ describe('resize no-op guard and ResizeObserver coalescing', () => {
     expect(h.renderer._resizeDebounceTimer).toBeNull()
   })
 
-  test('ResizeObserver 40-step burst updates CSS immediately while coalescing backing-store and worker IPC', async () => {
-    const h = createResizeHarness({ paused: true })
-    h.setVideoLayout(640, 360)
-    h.renderer.resize()
-    h.renderer.busy = false
-    h.messages.length = 0
-    h.gpuSizes.length = 0
+  test('ResizeObserver 40-step burst updates CSS immediately while coalescing backing-store and worker IPC', () => {
+    withFakeResizeClock((clock) => {
+      const h = createResizeHarness({ paused: true })
+      h.setVideoLayout(640, 360)
+      h.renderer.resize()
+      h.renderer.busy = false
+      h.messages.length = 0
+      h.gpuSizes.length = 0
 
-    // Simulate a 40-step continuous drag burst (exact 16:9 steps).
-    for (let i = 1; i <= 40; i++) {
-      const nextW = 640 + i * 16
-      const nextH = 360 + i * 9
-      h.setVideoLayout(nextW, nextH)
-      h.renderer._handleResizeObserver()
+      // Simulate a 40-step continuous drag burst (exact 16:9 steps).
+      for (let i = 1; i <= 40; i++) {
+        const nextW = 640 + i * 16
+        const nextH = 360 + i * 9
+        h.setVideoLayout(nextW, nextH)
+        h.renderer._handleResizeObserver()
 
-      // CSS must reflect every single drag step immediately (zero visual lag).
-      expect(h.trackedStyle.values.width).toBe(`${nextW}px`)
-      expect(h.trackedStyle.values.height).toBe(`${nextH}px`)
+        // CSS must reflect every single drag step immediately (zero visual lag).
+        expect(h.trackedStyle.values.width).toBe(`${nextW}px`)
+        expect(h.trackedStyle.values.height).toBe(`${nextH}px`)
 
-      // Simulate worker finishing the leading forced render immediately.
-      if (h.renderer.busy) h.renderer.busy = false
-    }
+        // Simulate worker finishing the leading forced render immediately.
+        if (h.renderer.busy) h.renderer.busy = false
+      }
 
-    // Only the leading edge committed during the burst (1 instead of 40!).
-    expect(h.messages).toHaveLength(1)
-    expect(h.messages[0].data.width).toBe(656)
+      // Only the leading edge committed during the burst (1 instead of 40!).
+      expect(h.messages).toHaveLength(1)
+      expect(h.messages[0].data.width).toBe(656)
 
-    // After the trailing debounce settles, final backing-store + worker update commits once.
-    await wait(95)
+      // Before the 64ms debounce elapses, trailing commit has not fired yet.
+      clock.advance(63)
+      expect(h.messages).toHaveLength(1)
 
-    expect(h.messages).toHaveLength(2)
-    expect(h.messages[1].data.width).toBe(1280)
-    expect(h.messages[1].data.height).toBe(720)
-    expect(h.messages[1].data.force).toBe(true)
-    expect(h.canvas.width).toBe(1280)
-    expect(h.canvas.height).toBe(720)
-    expect(h.renderer._resizeDebounceTimer).toBeNull()
+      // After the trailing debounce settles, final backing-store + worker update commits once.
+      clock.advance(1)
+      expect(h.messages).toHaveLength(2)
+      expect(h.messages[1].data.width).toBe(1280)
+      expect(h.messages[1].data.height).toBe(720)
+      expect(h.messages[1].data.force).toBe(true)
+      expect(h.canvas.width).toBe(1280)
+      expect(h.canvas.height).toBe(720)
+      expect(h.renderer._resizeDebounceTimer).toBeNull()
+    })
   })
 
   test('ResizeObserver defers backing-store commit while worker is busy and flushes on worker slot completion', () => {
@@ -311,95 +373,105 @@ describe('resize no-op guard and ResizeObserver coalescing', () => {
     expect(h.renderer._resizeDebounceTimer).toBeNull()
   })
 
-  test('explicit resize and destroy cleanly cancel pending ResizeObserver debounce timers', async () => {
-    // 1. Explicit resize cancels pending timer
-    const h1 = createResizeHarness({ paused: false })
-    h1.setVideoLayout(640, 360)
-    h1.renderer.resize()
-    h1.messages.length = 0
+  test('explicit resize and destroy cleanly cancel pending ResizeObserver debounce timers', () => {
+    withFakeResizeClock((clock) => {
+      // 1. Explicit resize cancels pending timer
+      const h1 = createResizeHarness({ paused: false })
+      h1.setVideoLayout(640, 360)
+      h1.renderer.resize()
+      h1.messages.length = 0
 
-    h1.setVideoLayout(700, 394)
-    h1.renderer._handleResizeObserver() // leading commit
-    h1.setVideoLayout(750, 422)
-    h1.renderer._handleResizeObserver() // schedules trailing timer
-    expect(h1.renderer._resizeDebounceTimer).not.toBeNull()
+      h1.setVideoLayout(700, 394)
+      h1.renderer._handleResizeObserver() // leading commit
+      h1.setVideoLayout(750, 422)
+      h1.renderer._handleResizeObserver() // schedules trailing timer
+      expect(h1.renderer._resizeDebounceTimer).not.toBeNull()
 
-    // Explicit resize overrides immediately and cancels the timer.
-    h1.renderer.resize(960, 540, 0, 0, false)
-    expect(h1.renderer._resizeDebounceTimer).toBeNull()
-    expect(h1.messages).toHaveLength(2)
-    expect(h1.messages[1].data.width).toBe(960)
+      // Explicit resize overrides immediately and cancels the timer.
+      h1.renderer.resize(960, 540, 0, 0, false)
+      expect(h1.renderer._resizeDebounceTimer).toBeNull()
+      expect(h1.messages).toHaveLength(2)
+      expect(h1.messages[1].data.width).toBe(960)
 
-    // Waiting past debounce window must NOT fire any stale callback.
-    await wait(95)
-    expect(h1.messages).toHaveLength(2)
-    expect(h1.canvas.width).toBe(960)
+      // Advancing past debounce window must NOT fire any stale callback.
+      clock.advance(200)
+      expect(h1.messages).toHaveLength(2)
+      expect(h1.canvas.width).toBe(960)
 
-    // 2. destroy() cancels pending timer and prevents any late commit
-    const h2 = createResizeHarness({ paused: false })
-    let disconnected = 0
-    h2.renderer._ro = { unobserve: () => {}, disconnect: () => disconnected++ }
-    h2.renderer._cancelRVFC = () => {}
-    h2.renderer._clearPreparedFrames = () => {}
-    h2.renderer._gpuRecoveryOwner = { destroy: () => {} }
-    h2.renderer._presentationOwner = { destroy: () => {}, layout: () => {} }
-    h2.renderer._gpuRenderer = { updateSize: () => {}, destroy: () => {} }
-    h2.renderer._gpuSnapshotPool = []
-    h2.renderer._pendingWorkerRejectors = new Set()
-    h2.renderer._worker = { terminate: () => {} }
-    h2.renderer._postWorkerMessage = () => {}
-    h2.video.removeEventListener = () => {}
-    h2.video.parentNode = { removeChild: () => {} }
+      // 2. destroy() cancels pending timer and prevents any late commit
+      const h2 = createResizeHarness({ paused: false })
+      let disconnected = 0
+      h2.renderer._ro = { unobserve: () => {}, disconnect: () => disconnected++ }
+      h2.renderer._cancelRVFC = () => {}
+      h2.renderer._clearPreparedFrames = () => {}
+      h2.renderer._gpuRecoveryOwner = { destroy: () => {} }
+      h2.renderer._presentationOwner = { destroy: () => {}, layout: () => {} }
+      h2.renderer._gpuRenderer = { updateSize: () => {}, destroy: () => {} }
+      h2.renderer._gpuSnapshotPool = []
+      h2.renderer._pendingWorkerRejectors = new Set()
+      h2.renderer._worker = { terminate: () => {} }
+      h2.renderer._postWorkerMessage = () => {}
 
-    h2.setVideoLayout(640, 360)
-    h2.renderer.resize()
-    h2.messages.length = 0
+      h2.setVideoLayout(640, 360)
+      h2.renderer.resize()
+      h2.messages.length = 0
 
-    h2.setVideoLayout(700, 394)
-    h2.renderer._handleResizeObserver() // leading
-    h2.setVideoLayout(800, 450)
-    h2.renderer._handleResizeObserver() // pending timer
-    expect(h2.renderer._resizeDebounceTimer).not.toBeNull()
+      h2.setVideoLayout(700, 394)
+      h2.renderer._handleResizeObserver() // leading
+      h2.setVideoLayout(800, 450)
+      h2.renderer._handleResizeObserver() // pending timer
+      expect(h2.renderer._resizeDebounceTimer).not.toBeNull()
 
-    h2.renderer.destroy()
-    expect(h2.renderer._resizeDebounceTimer).toBeNull()
-    expect(disconnected).toBe(1)
+      h2.renderer.destroy()
+      expect(h2.renderer._resizeDebounceTimer).toBeNull()
+      expect(disconnected).toBe(1)
 
-    await wait(95)
-    expect(h2.messages).toHaveLength(1)
-    expect(h2.canvas.width).toBe(700)
+      clock.advance(200)
+      expect(h2.messages).toHaveLength(1)
+      expect(h2.canvas.width).toBe(700)
+    })
   })
 
-  test('long continuous ResizeObserver burst progressively sharpens on maxWait without burning renders', async () => {
-    const h = createResizeHarness({ paused: false })
-    h.setVideoLayout(640, 360)
-    h.renderer.resize()
-    h.messages.length = 0
+  test('long continuous ResizeObserver burst progressively sharpens on maxWait without burning renders', () => {
+    withFakeResizeClock((clock) => {
+      const h = createResizeHarness({ paused: false })
+      h.setVideoLayout(640, 360)
+      h.renderer.resize()
+      h.messages.length = 0
 
-    // Leading edge commits immediately.
-    h.setVideoLayout(720, 405)
-    h.renderer._handleResizeObserver()
-    expect(h.messages).toHaveLength(1)
-    expect(h.messages[0].data.width).toBe(720)
-
-    // Simulate continuous burst updates across ~250ms (every 25ms, never letting 64ms debounce expire).
-    let width = 720
-    let height = 405
-    for (let step = 0; step < 10; step++) {
-      await wait(25)
-      width += 32
-      height += 18
-      h.setVideoLayout(width, height)
+      // Leading edge commits immediately at t=1000.
+      h.setVideoLayout(720, 405)
       h.renderer._handleResizeObserver()
-    }
+      expect(h.messages).toHaveLength(1)
+      expect(h.messages[0].data.width).toBe(720)
 
-    // Should have sharpened once via maxWait (2 total commits, not 11!).
-    expect(h.messages.length).toBeGreaterThanOrEqual(2)
-    expect(h.messages.length).toBeLessThanOrEqual(3)
+      // Simulate 10 continuous burst updates spaced 25ms apart (never letting 64ms debounce expire):
+      // step 0 starts burst at t=1025; step 8 at t=1225 hits maxWait (200ms); step 9 at t=1250 schedules trailing debounce.
+      let width = 720
+      let height = 405
+      for (let step = 0; step < 10; step++) {
+        clock.advance(25)
+        width += 32
+        height += 18
+        h.setVideoLayout(width, height)
+        h.renderer._handleResizeObserver()
+      }
 
-    // After drag ends, trailing debounce commits the exact final width.
-    await wait(95)
-    expect(h.canvas.width).toBe(width)
-    expect(h.messages[h.messages.length - 1].data.width).toBe(width)
+      // Exactly 2 commits so far (leading edge + single maxWait sharpen), with trailing debounce still pending.
+      expect(h.messages).toHaveLength(2)
+      expect(h.messages[1].data.width).toBe(720 + 9 * 32)
+      expect(h.renderer._resizeDebounceTimer).not.toBeNull()
+
+      // Before debounce expires, final width has not committed yet.
+      clock.advance(63)
+      expect(h.messages).toHaveLength(2)
+
+      // After drag ends and 64ms debounce elapses, trailing debounce commits the exact final width.
+      clock.advance(1)
+      expect(h.messages).toHaveLength(3)
+      expect(h.canvas.width).toBe(width)
+      expect(h.messages[2].data.width).toBe(width)
+      expect(h.renderer._resizeDebounceTimer).toBeNull()
+    })
   })
 })

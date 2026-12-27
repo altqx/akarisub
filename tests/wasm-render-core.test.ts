@@ -1,38 +1,37 @@
 import { describe, expect, test } from 'bun:test'
-import { existsSync, readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 
 import AkariSub from '../src/ts/akarisub'
+import { FakeImageData, withGlobals } from './helpers/media-mocks'
+import {
+  allocCString,
+  createWasmInstance,
+  hasBuiltWasm,
+  loadStWasm,
+  loadTrackMem,
+  maxPixelDiff,
+  readCString
+} from './helpers/wasm-harness'
 
-const repoRoot = resolve(import.meta.dir, '..')
-const wasmPath = resolve(repoRoot, 'pkg/akarisub.wasm')
-const gluePath = resolve(repoRoot, 'pkg/akarisub.js')
-const fontPath = resolve(repoRoot, 'assets/default.woff2')
-const hasWasm = existsSync(wasmPath) && existsSync(gluePath) && existsSync(fontPath)
+const hasWasm = hasBuiltWasm('st')
+
+interface RgbaRect {
+  x: number
+  y: number
+  w: number
+  h: number
+  rgba: Uint8Array
+}
 
 interface WasmHarness {
   mod: any
-  mem: WebAssembly.Memory
-  u8: () => Uint8Array
-  i32: () => Int32Array
-  u32: () => Uint32Array
   allocStr: (s: string) => number
   readStr: (ptr: number) => string
   createInstance: (w: number, h: number) => number
   loadTrack: (h: number, ass: string) => void
-  renderBlend: (h: number, tm: number, force?: number) => {
-    changed: number
-    count: number
-    planes: Array<{ x: number; y: number; w: number; h: number; rgba: Uint8Array }>
-  }
-  renderImage: (h: number, tm: number, force?: number) => {
-    changed: number
-    count: number
-    images: Array<{ x: number; y: number; w: number; h: number; rgba: Uint8Array }>
-  }
+  renderBlend: (h: number, tm: number, force?: number) => { changed: number; planes: RgbaRect[] }
+  renderImage: (h: number, tm: number, force?: number) => { changed: number; images: RgbaRect[] }
   renderRaw: (h: number, tm: number, force?: number) => {
     changed: number
-    count: number
     images: Array<{
       x: number
       y: number
@@ -41,7 +40,6 @@ interface WasmHarness {
       bitmap: Uint8Array
       color: number
       stride: number
-      type: number
     }>
   }
   renderAtlas: (
@@ -52,7 +50,6 @@ interface WasmHarness {
     maxPages?: number
   ) => {
     changed: number
-    count: number
     status: number
     nInstances: number
     pageWidth: number
@@ -65,85 +62,33 @@ interface WasmHarness {
   getEventTimeRange: (h: number) => { hasEvents: boolean; minStartMs: number; maxEndMs: number }
 }
 
-const TEXT_ENCODER = new TextEncoder()
-const TEXT_DECODER = new TextDecoder()
-
 let cachedHarness: Promise<WasmHarness> | null = null
 
 async function getHarness(): Promise<WasmHarness> {
   if (cachedHarness) return cachedHarness
   cachedHarness = (async () => {
-    const wasmBytes = readFileSync(wasmPath)
-    const fontBytes = readFileSync(fontPath)
-    ;(globalThis as any).self = globalThis
-    const origFetch = globalThis.fetch
-    ;(globalThis as any).fetch = async () =>
-      new Response(wasmBytes, { headers: { 'Content-Type': 'application/wasm' } })
-    let mod: any
-    try {
-      const glue = await import(gluePath)
-      mod = await glue.default({
-        wasm: wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength)
-      })
-    } finally {
-      ;(globalThis as any).fetch = origFetch
-    }
-    const mem: WebAssembly.Memory = (globalThis as any).wasmMemory
-    const u8 = () => new Uint8Array(mem.buffer)
-    const i32 = () => new Int32Array(mem.buffer)
-    const u32 = () => new Uint32Array(mem.buffer)
-
-    const allocStr = (s: string): number => {
-      const bytes = TEXT_ENCODER.encode(s)
-      const ptr = mod._malloc(bytes.length + 1)
-      const heap = u8()
-      heap.set(bytes, ptr)
-      heap[ptr + bytes.length] = 0
-      return ptr
-    }
-
-    const readStr = (ptr: number): string => {
-      if (!ptr) return ''
-      const heap = u8()
-      let end = ptr
-      while (heap[end] !== 0) end++
-      return TEXT_DECODER.decode(heap.subarray(ptr, end))
-    }
-
-    const createInstance = (w: number, h: number): number => {
-      const defFontPtr = allocStr('Liberation Sans')
-      const handle = mod._akarisub_create(w, h, defFontPtr, 0)
-      mod._free(defFontPtr)
-
-      // Attach default font so glyphs render identically without fontconfig
-      const namePtr = allocStr('default.woff2')
-      const dataPtr = mod._malloc(fontBytes.length)
-      u8().set(fontBytes, dataPtr)
-      const accepted = mod._akarisub_add_font(handle, namePtr, dataPtr, fontBytes.length)
-      mod._free(namePtr)
-      expect(accepted).toBe(1)
-      mod._akarisub_reload_fonts(handle)
-      return handle
-    }
-
-    const loadTrack = (h: number, ass: string): void => {
-      const ptr = allocStr(ass)
-      mod._akarisub_create_track_mem(h, ptr)
-      mod._free(ptr)
-    }
+    const loaded = await withGlobals(
+      { self: globalThis, location: { href: 'http://localhost/worker.js' } },
+      () => loadStWasm()
+    )
+    const { Module: mod, getHeapU8: u8, getHeap32: i32 } = loaded
 
     const MAX_ITEMS = 3 + 4096 * 8
     const outPtr = mod._malloc(MAX_ITEMS * 4)
     const atlasOutPtr = mod._malloc(9 * 4)
     const rangeOutPtr = mod._malloc(2 * 4)
 
-    const renderBlend = (h: number, tm: number, force = 0) => {
-      const written = mod._akarisub_render_blend_collect(h, tm, force, outPtr, MAX_ITEMS)
+    const collectRgbaRects = (
+      collect: (h: number, tm: number, force: number, out: number, max: number) => number,
+      h: number,
+      tm: number,
+      force: number
+    ) => {
+      const written = collect(h, tm, force, outPtr, MAX_ITEMS)
       const view = i32()
       const base = outPtr >> 2
       const changed = view[base]
-      const count = view[base + 1]
-      const planes: Array<{ x: number; y: number; w: number; h: number; rgba: Uint8Array }> = []
+      const rects: RgbaRect[] = []
       const heap = u8()
       for (let i = 0; i < written; i++) {
         const off = base + 3 + i * 5
@@ -152,29 +97,19 @@ async function getHarness(): Promise<WasmHarness> {
         const w = view[off + 2]
         const hh = view[off + 3]
         const ptr = view[off + 4] >>> 0
-        planes.push({ x, y, w, h: hh, rgba: heap.slice(ptr, ptr + w * hh * 4) })
+        rects.push({ x, y, w, h: hh, rgba: heap.slice(ptr, ptr + w * hh * 4) })
       }
-      return { changed, count, planes }
+      return { changed, rects }
+    }
+
+    const renderBlend = (h: number, tm: number, force = 0) => {
+      const { changed, rects: planes } = collectRgbaRects(mod._akarisub_render_blend_collect, h, tm, force)
+      return { changed, planes }
     }
 
     const renderImage = (h: number, tm: number, force = 0) => {
-      const written = mod._akarisub_render_image_collect(h, tm, force, outPtr, MAX_ITEMS)
-      const view = i32()
-      const base = outPtr >> 2
-      const changed = view[base]
-      const count = view[base + 1]
-      const images: Array<{ x: number; y: number; w: number; h: number; rgba: Uint8Array }> = []
-      const heap = u8()
-      for (let i = 0; i < written; i++) {
-        const off = base + 3 + i * 5
-        const x = view[off]
-        const y = view[off + 1]
-        const w = view[off + 2]
-        const hh = view[off + 3]
-        const ptr = view[off + 4] >>> 0
-        images.push({ x, y, w, h: hh, rgba: heap.slice(ptr, ptr + w * hh * 4) })
-      }
-      return { changed, count, images }
+      const { changed, rects: images } = collectRgbaRects(mod._akarisub_render_image_collect, h, tm, force)
+      return { changed, images }
     }
 
     const renderRaw = (h: number, tm: number, force = 0) => {
@@ -182,7 +117,6 @@ async function getHarness(): Promise<WasmHarness> {
       const view = i32()
       const base = outPtr >> 2
       const changed = view[base]
-      const count = view[base + 1]
       const images: Array<{
         x: number
         y: number
@@ -191,7 +125,6 @@ async function getHarness(): Promise<WasmHarness> {
         bitmap: Uint8Array
         color: number
         stride: number
-        type: number
       }> = []
       const heap = u8()
       for (let i = 0; i < written; i++) {
@@ -203,30 +136,19 @@ async function getHarness(): Promise<WasmHarness> {
         const ptr = view[off + 4] >>> 0
         const color = view[off + 5] >>> 0
         const stride = view[off + 6]
-        const type = view[off + 7]
         const len = hh > 0 ? stride * (hh - 1) + w : 0
-        images.push({ x, y, w, h: hh, bitmap: heap.slice(ptr, ptr + len), color, stride, type })
+        images.push({ x, y, w, h: hh, bitmap: heap.slice(ptr, ptr + len), color, stride })
       }
-      return { changed, count, images }
+      return { changed, images }
     }
 
     const renderAtlas = (h: number, tm: number, force = 0, maxSize = 2048, maxPages = 16) => {
-      const written = mod._akarisub_render_atlas_collect(
-        h,
-        tm,
-        force,
-        outPtr,
-        MAX_ITEMS,
-        atlasOutPtr,
-        maxSize,
-        maxPages
-      )
+      mod._akarisub_render_atlas_collect(h, tm, force, outPtr, MAX_ITEMS, atlasOutPtr, maxSize, maxPages)
       const view = i32()
       const base = outPtr >> 2
       const ab = atlasOutPtr >> 2
       return {
         changed: view[base],
-        count: written,
         status: view[ab],
         nInstances: view[ab + 1],
         pageWidth: view[ab + 4],
@@ -252,14 +174,10 @@ async function getHarness(): Promise<WasmHarness> {
 
     return {
       mod,
-      mem,
-      u8,
-      i32,
-      u32,
-      allocStr,
-      readStr,
-      createInstance,
-      loadTrack,
+      allocStr: (s) => allocCString(loaded, s),
+      readStr: (ptr) => readCString(loaded, ptr),
+      createInstance: (w, h) => createWasmInstance(loaded, w, h),
+      loadTrack: (h, ass) => loadTrackMem(loaded, h, ass),
       renderBlend,
       renderImage,
       renderRaw,
@@ -271,11 +189,7 @@ async function getHarness(): Promise<WasmHarness> {
   return cachedHarness
 }
 
-function compositePlanes(
-  width: number,
-  height: number,
-  planes: Array<{ x: number; y: number; w: number; h: number; rgba: Uint8Array }>
-): Uint8Array {
+function compositePlanes(width: number, height: number, planes: RgbaRect[]): Uint8Array {
   const canvas = new Uint8Array(width * height * 4)
   for (const p of planes) {
     for (let y = 0; y < p.h; y++) {
@@ -289,13 +203,15 @@ function compositePlanes(
   return canvas
 }
 
-function countDiffBytes(a: Uint8Array, b: Uint8Array): number {
-  expect(a.length).toBe(b.length)
-  let diffs = 0
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) diffs++
-  }
-  return diffs
+function fmtMs(ms: number): string {
+  const clamped = Math.max(0, ms)
+  const cs = Math.floor(clamped / 10)
+  const cc = cs % 100
+  const totS = Math.floor(cs / 100)
+  const ss = totS % 60
+  const mm = Math.floor(totS / 60) % 60
+  const hh = Math.floor(totS / 3600)
+  return `${hh}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(cc).padStart(2, '0')}`
 }
 
 function assHeader(w = 1280, h = 720): string {
@@ -316,65 +232,41 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 describe('adaptiveBlendLayouts default option', () => {
   test('defaults to true and preserves explicit false override', async () => {
     const posted: any[] = []
-    const origWorker = globalThis.Worker
-    const origDoc = globalThis.document
-    const origHtmlCanvas = globalThis.HTMLCanvasElement
-    const origImageData = globalThis.ImageData
-    const origCreateImageBitmap = (globalThis as any).createImageBitmap
-
-    class MockWorker {
-      onmessage: any = null
-      onerror: any = null
-      postMessage(msg: any) {
-        posted.push(msg)
-      }
-      terminate() {}
-    }
-
     const fakeCtx = {
       clearRect() {},
       putImageData() {},
       drawImage() {},
       getImageData: () => ({ data: new Uint8ClampedArray(4) })
     }
-    const fakeCanvas = () => ({
-      width: 640,
-      height: 360,
-      style: {},
-      getContext: () => fakeCtx,
-      remove() {}
-    })
+    const fakeCanvas = () => ({ width: 640, height: 360, style: {}, getContext: () => fakeCtx, remove() {} })
 
-    ;(globalThis as any).Worker = MockWorker
-    ;(globalThis as any).document = {
-      createElement: () => fakeCanvas()
-    }
-    ;(globalThis as any).HTMLCanvasElement = function () {}
-    ;(globalThis as any).ImageData = class {
-      data: Uint8ClampedArray
-      constructor(d: Uint8ClampedArray) {
-        this.data = d
+    await withGlobals(
+      {
+        Worker: class {
+          onmessage: any = null
+          onerror: any = null
+          postMessage(msg: any) {
+            posted.push(msg)
+          }
+          terminate() {}
+        },
+        document: { createElement: fakeCanvas },
+        HTMLCanvasElement: function () {},
+        ImageData: FakeImageData,
+        createImageBitmap: undefined
+      },
+      async () => {
+        const a = new AkariSub({ canvas: fakeCanvas() as any, offscreenRender: false })
+        const b = new AkariSub({ canvas: fakeCanvas() as any, offscreenRender: false, adaptiveBlendLayouts: false })
+        await new Promise((r) => setTimeout(r, 10))
+        const inits = posted.filter((m) => m?.target === 'init')
+        expect(inits.length).toBe(2)
+        expect(inits[0].adaptiveBlendLayouts).toBe(true)
+        expect(inits[1].adaptiveBlendLayouts).toBe(false)
+        a.destroy()
+        b.destroy()
       }
-    }
-    ;(globalThis as any).createImageBitmap = undefined
-
-    try {
-      const a = new AkariSub({ canvas: fakeCanvas() as any, offscreenRender: false })
-      const b = new AkariSub({ canvas: fakeCanvas() as any, offscreenRender: false, adaptiveBlendLayouts: false })
-      await new Promise((r) => setTimeout(r, 10))
-      const inits = posted.filter((m) => m?.target === 'init')
-      expect(inits.length).toBe(2)
-      expect(inits[0].adaptiveBlendLayouts).toBe(true)
-      expect(inits[1].adaptiveBlendLayouts).toBe(false)
-      a.destroy()
-      b.destroy()
-    } finally {
-      ;(globalThis as any).Worker = origWorker
-      ;(globalThis as any).document = origDoc
-      ;(globalThis as any).HTMLCanvasElement = origHtmlCanvas
-      ;(globalThis as any).ImageData = origImageData
-      ;(globalThis as any).createImageBitmap = origCreateImageBitmap
-    }
+    )
   })
 })
 
@@ -408,7 +300,7 @@ describe.skipIf(!hasWasm)('WASM render core optimizations & parity', () => {
       expect(legacy.planes.length).toBeLessThanOrEqual(2)
       const legacyCanvas = compositePlanes(w, h, legacy.planes)
 
-      expect(countDiffBytes(adaptiveCanvas, legacyCanvas)).toBe(0)
+      expect(maxPixelDiff(adaptiveCanvas, legacyCanvas)).toBe(0)
       // Sanity check that pixels are actually non-empty
       let nonZero = 0
       for (let i = 3; i < adaptiveCanvas.length; i += 4) if (adaptiveCanvas[i] > 0) nonZero++
@@ -516,7 +408,7 @@ describe.skipIf(!hasWasm)('WASM render core optimizations & parity', () => {
 
       // Forced render inside static window produces identical pixels
       const f1Force = H.renderBlend(handle, 2.5, 1)
-      expect(countDiffBytes(compositePlanes(w, h, f1Force.planes), c1)).toBe(0)
+      expect(maxPixelDiff(compositePlanes(w, h, f1Force.planes), c1)).toBe(0)
 
       // Leave cue 1 at exact End=4.0s -> empty and changed != 0
       const fGap = H.renderBlend(handle, 4.0, 0)
@@ -526,7 +418,7 @@ describe.skipIf(!hasWasm)('WASM render core optimizations & parity', () => {
       // Enter cue 2 at 5.0s -> visible and different from cue 1
       const f2 = H.renderBlend(handle, 5.0, 0)
       expect(f2.changed).not.toBe(0)
-      expect(countDiffBytes(compositePlanes(w, h, f2.planes), c1)).toBeGreaterThan(0)
+      expect(maxPixelDiff(compositePlanes(w, h, f2.planes), c1)).toBeGreaterThan(0)
 
       // Mutation 1: eventSetStr (EVENT_TEXT = 2) invalidates static window immediately
       const newTextPtr = H.allocStr('Mutated Static Cue Two!')
@@ -534,7 +426,7 @@ describe.skipIf(!hasWasm)('WASM render core optimizations & parity', () => {
       H.mod._free(newTextPtr)
       const f2MutText = H.renderBlend(handle, 5.5, 0)
       expect(f2MutText.changed).not.toBe(0)
-      expect(countDiffBytes(compositePlanes(w, h, f2MutText.planes), compositePlanes(w, h, f2.planes))).toBeGreaterThan(0)
+      expect(maxPixelDiff(compositePlanes(w, h, f2MutText.planes), compositePlanes(w, h, f2.planes))).toBeGreaterThan(0)
 
       // Populate static window again, then test Mutation 2: styleSetNum (STYLE_PRIMARY_COLOUR = 1)
       expect(H.renderBlend(handle, 5.6, 0).changed).toBe(0)
@@ -665,7 +557,7 @@ describe.skipIf(!hasWasm)('WASM render core optimizations & parity', () => {
         const f1 = H.renderBlend(handle, tc.t1, 0)
         const f2 = H.renderBlend(handle, tc.t2, 0)
         expect(f2.changed, `${tc.name} must change between t1 and t2`).not.toBe(0)
-        const diffs = countDiffBytes(compositePlanes(w, h, f1.planes), compositePlanes(w, h, f2.planes))
+        const diffs = maxPixelDiff(compositePlanes(w, h, f1.planes), compositePlanes(w, h, f2.planes))
         expect(diffs, `${tc.name} pixels must differ between t1 and t2`).toBeGreaterThan(0)
       } finally {
         H.mod._akarisub_destroy(handle)
@@ -742,14 +634,9 @@ describe.skipIf(!hasWasm)('WASM render core optimizations & parity', () => {
       H.mod._akarisub_set_drop_animations(handle, 1)
       const lines = [assHeader(1280, 720)]
       for (let i = 0; i < 200; i++) {
-        const s = i
-        const e = i + 2
-        const fmt = (sec: number) => {
-          const mm = Math.floor(sec / 60)
-          const ss = sec % 60
-          return `0:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}.00`
-        }
-        lines.push(`Dialogue: 0,${fmt(s)},${fmt(e)},Default,,0,0,0,,{\\fad(200,200)\\t(0,500,\\fs60)}Line ${i}`)
+        lines.push(
+          `Dialogue: 0,${fmtMs(i * 1000)},${fmtMs((i + 2) * 1000)},Default,,0,0,0,,{\\fad(200,200)\\t(0,500,\\fs60)}Line ${i}`
+        )
       }
       H.loadTrack(handle, lines.join('\n'))
       expect(H.mod._akarisub_get_event_count(handle)).toBe(200)
@@ -788,15 +675,6 @@ describe.skipIf(!hasWasm)('WASM render core optimizations & parity', () => {
       // Build 320 unsorted events spanning 5 blocks, including gaps and zero-duration events
       const events: Array<{ start: number; dur: number }> = []
       const lines = [assHeader(1280, 720)]
-      const fmtMs = (ms: number) => {
-        const cs = Math.floor(ms / 10)
-        const cc = cs % 100
-        const totS = Math.floor(cs / 100)
-        const ss = totS % 60
-        const mm = Math.floor(totS / 60) % 60
-        const hh = Math.floor(totS / 3600)
-        return `${hh}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(cc).padStart(2, '0')}`
-      }
       for (let i = 0; i < 320; i++) {
         // Permuted order so blocks have mixed ranges
         const slot = ((i * 73) % 320) * 1000
@@ -829,7 +707,10 @@ describe.skipIf(!hasWasm)('WASM render core optimizations & parity', () => {
         expect(range.minStartMs).toBe(expMin)
         expect(range.maxEndMs).toBe(expMax)
 
-        const probes = [0, 100, 399, 400, 500, 999, 1000, 64_500, 128_200, 200_700, 319_200, 319_500, 400_000]
+        const probes = [
+          0, 100, 399, 400, 500, 999, 1000, 64_500, 128_200, 200_700, 309_500, 310_200, 319_200, 319_500, 400_000,
+          502_500, 600_500, 602_000
+        ]
         for (const ms of probes) {
           const got = H.getEmptyWindow(handle, ms / 1000)
           const exp = oracleEmpty(ms)
@@ -848,17 +729,25 @@ describe.skipIf(!hasWasm)('WASM render core optimizations & parity', () => {
       events[100] = { start: 500_000, dur: 2000 }
       verifyAll()
 
-      // Remove an event in the middle
+      // Remove event 70 ([310_000, 310_400)) and verify probes directly observe its removal
+      expect(H.getEmptyWindow(handle, 310.2).empty).toBe(false)
+      expect(H.getEmptyWindow(handle, 309.5)).toEqual({ empty: true, nextStartMs: 310_000 })
       H.mod._akarisub_remove_event(handle, 70)
       events.splice(70, 1)
+      expect(H.getEmptyWindow(handle, 310.2)).toEqual({ empty: true, nextStartMs: 311_000 })
+      expect(H.getEmptyWindow(handle, 309.5)).toEqual({ empty: true, nextStartMs: 311_000 })
       verifyAll()
 
-      // Append an event via processChunk
+      // Append an event via processChunk ([600_000, 601_500)) and verify empty-window probes observe it
+      expect(H.getEmptyWindow(handle, 502.5)).toEqual({ empty: true, nextStartMs: -1 })
+      expect(H.getEmptyWindow(handle, 600.5)).toEqual({ empty: true, nextStartMs: -1 })
       const chunk = '9999,0,Default,,0,0,0,,Appended'
       const ptr = H.allocStr(chunk)
       H.mod._akarisub_process_chunk(handle, ptr, chunk.length, 600_000, 1500)
       H.mod._free(ptr)
       events.push({ start: 600_000, dur: 1500 })
+      expect(H.getEmptyWindow(handle, 502.5)).toEqual({ empty: true, nextStartMs: 600_000 })
+      expect(H.getEmptyWindow(handle, 600.5).empty).toBe(false)
       verifyAll()
     } finally {
       H.mod._akarisub_destroy(handle)
@@ -881,17 +770,6 @@ describe.skipIf(!hasWasm)('WASM render core optimizations & parity', () => {
       return seed >>> 0
     }
     const randInt = (lo: number, hi: number) => lo + (nextU32() % (hi - lo + 1))
-
-    const fmtMs = (ms: number) => {
-      const clamped = Math.max(0, ms)
-      const cs = Math.floor(clamped / 10)
-      const cc = cs % 100
-      const totS = Math.floor(cs / 100)
-      const ss = totS % 60
-      const mm = Math.floor(totS / 60) % 60
-      const hh = Math.floor(totS / 3600)
-      return `${hh}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(cc).padStart(2, '0')}`
-    }
 
     // Build an adversarial track combining static cues, staggered collisions,
     // all animated tags, effects, malformed/nested braces, and zero-duration cues.
@@ -957,7 +835,7 @@ describe.skipIf(!hasWasm)('WASM render core optimizations & parity', () => {
         if (resCached.changed !== 0) {
           cachedFb = compositePlanes(curW, curH, resCached.planes)
         }
-        const diffs = countDiffBytes(cachedFb, oracleFb)
+        const diffs = maxPixelDiff(cachedFb, oracleFb)
         expect(diffs, `${label} @ t=${tm.toFixed(4)}s (changed=${resCached.changed})`).toBe(0)
         checkedSteps++
       }
@@ -1145,12 +1023,37 @@ describe.skipIf(!hasWasm)('WASM render core optimizations & parity', () => {
 
       // Re-rendering the identical 4K overlay after scratch release must be bit-exact
       const second4k = H.renderBlend(handle, 11.0, 1)
-      expect(countDiffBytes(compositePlanes(w, h, second4k.planes), firstCanvas)).toBe(0)
+      expect(maxPixelDiff(compositePlanes(w, h, second4k.planes), firstCanvas)).toBe(0)
 
-      // Lifecycle cleanup (flushEvents + resizeCanvas downscale + removeTrack) must not crash or corrupt
-      H.mod._akarisub_flush_events(handle)
+      // 1. resizeCanvas downscale while 4K oversized scratch is live triggers primaryCap release
       H.mod._akarisub_resize_canvas(handle, 1280, 720, 1280, 720)
+      const downscaled = H.renderBlend(handle, 11.0, 1)
+      expect(downscaled.planes.length).toBeGreaterThan(0)
+      for (const p of downscaled.planes) {
+        expect(p.x + p.w).toBeLessThanOrEqual(1280)
+        expect(p.y + p.h).toBeLessThanOrEqual(720)
+      }
+
+      // 2. Re-allocate live 4K scratch, then trigger flushEvents oversized release
+      H.mod._akarisub_resize_canvas(handle, w, h, w, h)
+      const beforeFlush = H.renderBlend(handle, 11.0, 1)
+      expect(maxPixelDiff(compositePlanes(w, h, beforeFlush.planes), firstCanvas)).toBe(0)
+      H.mod._akarisub_flush_events(handle)
+      expect(H.mod._akarisub_get_event_count(handle)).toBe(0)
+      expect(H.renderBlend(handle, 11.0, 1).planes.length).toBe(0)
+
+      // 3. Reload track and re-allocate live 4K scratch, then trigger removeTrack oversized release
+      H.loadTrack(handle, fullScreenAss)
+      const beforeRemove = H.renderBlend(handle, 11.0, 1)
+      expect(maxPixelDiff(compositePlanes(w, h, beforeRemove.planes), firstCanvas)).toBe(0)
       H.mod._akarisub_remove_track(handle)
+      expect(H.mod._akarisub_get_event_count(handle)).toBe(0)
+      expect(H.renderBlend(handle, 11.0, 1).planes.length).toBe(0)
+
+      // 4. Reload track after all three release paths and confirm bit-exact 4K render integrity
+      H.loadTrack(handle, fullScreenAss)
+      const afterAllCleanup = H.renderBlend(handle, 1.0, 1)
+      expect(maxPixelDiff(compositePlanes(w, h, afterAllCleanup.planes), firstCanvas)).toBe(0)
     } finally {
       H.mod._akarisub_destroy(handle)
     }

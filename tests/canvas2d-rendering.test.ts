@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import AkariSub from '../src/ts/akarisub'
 import { Canvas2DDirtyRectTracker } from '../src/ts/canvas2d-dirty-rects'
-import { type PreparedFrame } from '../src/ts/prepared-presentation'
+import { FakeImageData, withGlobals } from './helpers/media-mocks'
 
 /** Software 2D pixel grid verifying zero ghosting across frames. */
 class PixelCanvas2D {
@@ -117,22 +117,10 @@ describe('Canvas2DDirtyRectTracker', () => {
 
 describe('AkariSub Canvas2D bufferCanvas and dirty-rect rendering', () => {
   test('uses exact-sized CPU-backed bufferCanvas without Skia copy-on-write bloat and dirty-rect clearRect only on direct putImageData', () => {
-    const previousImageData = globalThis.ImageData
-    class FakeImageData {
-      constructor(
-        public readonly data: Uint8ClampedArray,
-        public readonly width: number,
-        public readonly height: number
-      ) {}
-    }
-    ;(globalThis as any).ImageData = FakeImageData
-
-    try {
+    withGlobals({ ImageData: FakeImageData }, () => {
       const clearCalls: Array<[number, number, number, number]> = []
       const drawCalls: Array<[number, number, number, number]> = []
       const putCalls: Array<[number, number]> = []
-      let bw = 1
-      let bh = 1
 
       const renderer = Object.create(AkariSub.prototype) as any
       Object.assign(renderer, {
@@ -147,20 +135,7 @@ describe('AkariSub Canvas2D bufferCanvas and dirty-rect rendering', () => {
           putImageData: (_img: unknown, x: number, y: number) => putCalls.push([x, y])
         },
         _canvasctrl: { width: 1920, height: 1080 },
-        _bufferCanvas: {
-          get width() {
-            return bw
-          },
-          set width(v: number) {
-            bw = v
-          },
-          get height() {
-            return bh
-          },
-          set height(v: number) {
-            bh = v
-          }
-        },
+        _bufferCanvas: { width: 1, height: 1 },
         _bufferCtx: { putImageData: () => undefined },
         _ensureMainThreadCanvas2d: () => undefined,
         _activateBaseCanvas: () => undefined,
@@ -217,9 +192,7 @@ describe('AkariSub Canvas2D bufferCanvas and dirty-rect rendering', () => {
         [100, 900],
         [150, 910]
       ])
-    } finally {
-      ;(globalThis as any).ImageData = previousImageData
-    }
+    })
   })
 
   test('creates staging bufferCanvas with willReadFrequently: true and OffscreenCanvas when available', () => {
@@ -231,7 +204,6 @@ describe('AkariSub Canvas2D bufferCanvas and dirty-rect rendering', () => {
     expect(bufferSettings.willReadFrequently).toBe(true)
     expect(displaySettings.willReadFrequently).toBeUndefined()
 
-    const originalOffscreen = globalThis.OffscreenCanvas
     const seenSettings: unknown[] = []
     class FakeOffscreen {
       constructor(
@@ -243,145 +215,12 @@ describe('AkariSub Canvas2D bufferCanvas and dirty-rect rendering', () => {
         return { putImageData: () => undefined }
       }
     }
-    try {
-      Object.defineProperty(globalThis, 'OffscreenCanvas', { configurable: true, value: FakeOffscreen })
+    withGlobals({ OffscreenCanvas: FakeOffscreen }, () => {
       const created = renderer._createBufferCanvas()
       expect(created.canvas).toBeInstanceOf(FakeOffscreen)
       expect(created.canvas.width).toBe(1)
       expect(created.canvas.height).toBe(1)
       expect((seenSettings[0] as any).willReadFrequently).toBe(true)
-    } finally {
-      if (originalOffscreen === undefined) Reflect.deleteProperty(globalThis, 'OffscreenCanvas')
-      else Object.defineProperty(globalThis, 'OffscreenCanvas', { configurable: true, value: originalOffscreen })
-    }
-  })
-})
-
-describe('PreparedPresentation 2D stage canvas pooling and snapshot gating', () => {
-  test('pools 2D stage canvases up to framePrefetch + 2, skips _snapshotRenderedCanvas in 2D mode, and zeroes on destroy', () => {
-    const originalDocument = globalThis.document
-    let createdCanvases = 0
-    const allStages: any[] = []
-
-    const makeStage = () => {
-      createdCanvases++
-      const clears: number[][] = []
-      const draws: number[][] = []
-      const ctx = {
-        clearRect: (...args: number[]) => clears.push(args),
-        drawImage: (_bm: unknown, x: number, y: number) => draws.push([x, y])
-      }
-      const stage = {
-        width: 0,
-        height: 0,
-        style: { opacity: '0' },
-        isConnected: false,
-        clears,
-        draws,
-        getAnimations: () => [],
-        remove() {
-          this.isConnected = false
-        },
-        getContext: (type: string) => (type === '2d' ? ctx : null)
-      }
-      allStages.push(stage)
-      return stage
-    }
-
-    try {
-      Object.defineProperty(globalThis, 'document', {
-        configurable: true,
-        value: { createElement: () => makeStage() }
-      })
-
-      let snapshots = 0
-      const renderer = Object.create(AkariSub.prototype) as any
-      const baseCanvas = {
-        style: { top: '0px', left: '0px', width: '1920px', height: '1080px', opacity: '1' },
-        getAnimations: () => []
-      }
-      Object.assign(renderer, {
-        framePrefetch: 2,
-        _destroyed: false,
-        _rendererType: 'canvas2d',
-        _gpuRenderer: null,
-        _canvas: baseCanvas,
-        _canvasParent: {
-          appendChild: (el: any) => {
-            el.isConnected = true
-          }
-        },
-        _videoColorProfile: { canvasColorSpace: 'srgb', hdr: false },
-        _hdrOverride: false,
-        _predictedDisplayTimes: new Map(),
-        _refreshSamples: [16.6],
-        _snapshotRenderedCanvas: () => {
-          snapshots++
-          return null
-        }
-      })
-
-      // Stage, present, and retire 10 frames sequentially -> should reuse pooled canvases (<= 2 created)!
-      for (let i = 1; i <= 10; i++) {
-        const frame: PreparedFrame = {
-          width: 1920,
-          height: 1080,
-          bitmap: { close: () => undefined } as ImageBitmap
-        }
-        renderer._stagePreparedFrame(i, frame)
-        renderer._presentation.store(i, frame)
-        renderer._presentation.present(frame)
-      }
-
-      // Only 2 canvases ever created (active + recycled previous stage), instead of 10!
-      expect(createdCanvases).toBeLessThanOrEqual(2)
-      // Reused stage cleared previous pixels before drawImage.
-      expect(allStages.some((s) => s.clears.length > 0)).toBe(true)
-      // Canvas2D mode never invokes _snapshotRenderedCanvas on commit.
-      expect(snapshots).toBe(0)
-
-      // Destroy zeroes pooled and retired stage canvas backing stores.
-      renderer._destroyed = true
-      renderer._presentation.destroy()
-      renderer._clearStagePools()
-      for (const stage of allStages) {
-        expect(stage.width).toBe(0)
-        expect(stage.height).toBe(0)
-      }
-    } finally {
-      if (originalDocument === undefined) Reflect.deleteProperty(globalThis, 'document')
-      else Object.defineProperty(globalThis, 'document', { configurable: true, value: originalDocument })
-    }
-  })
-
-  test('commits a lazy GPUStageFrameSnapshot on commit without eager GPU->2D readback when a GPU renderer is active', () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    let snapshots = 0
-    const committedSnapshots: unknown[] = []
-    const baseCanvas = { style: { opacity: '1' }, getAnimations: () => [] }
-    const stage = { style: { opacity: '0' }, getAnimations: () => [], remove: () => undefined } as any
-    Object.assign(renderer, {
-      _destroyed: false,
-      _gpuRenderer: { label: 'fake-gpu' },
-      _canvas: baseCanvas,
-      _refreshSamples: [16.6],
-      _snapshotRenderedCanvas: (_s: unknown, colorManaged: boolean) => {
-        snapshots++
-        return { canvas: stage, sequence: 1, colorManaged }
-      },
-      _gpuRecoveryOwner: {
-        sequence: () => 1,
-        commit: (snap: unknown) => committedSnapshots.push(snap)
-      }
     })
-
-    const frame: PreparedFrame = { width: 1920, height: 1080, stage, index: 1, gpuStage: true, ready: true }
-    renderer._presentation.register(stage, 1)
-    renderer._presentation.commit(frame)
-
-    expect(snapshots).toBe(0)
-    expect(committedSnapshots).toEqual([
-      { stage, width: 1920, height: 1080, sequence: 1, colorManaged: true }
-    ])
   })
 })

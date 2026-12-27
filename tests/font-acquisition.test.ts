@@ -3,6 +3,7 @@ import AkariSub from '../src/ts/akarisub'
 import { fetchBoundedAsset } from '../src/ts/asset-loader'
 import { MAX_CONCURRENT_FONT_FETCHES, createFontAcquisition } from '../src/ts/font-acquisition'
 import { createStartupPrefetchPlan } from '../src/ts/startup-prefetch'
+import { withGlobals } from './helpers/media-mocks'
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
@@ -333,75 +334,82 @@ describe('AkariSub local font handling', () => {
   const invokeGetLocalFont = async (
     navigatorStub: unknown,
     fontName = 'Missing Font'
-  ): Promise<{ target: string; data: any }> => {
-    const originalNavigator = (globalThis as any).navigator
-    ;(globalThis as any).navigator = navigatorStub
-    try {
-      return await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('localFontResult was never sent')), 500)
-        const instance: any = {
-          _destroyed: false,
-          _replyLocalFontFailure: (AkariSub.prototype as any)._replyLocalFontFailure,
-          _sendLocalFont: (AkariSub.prototype as any)._sendLocalFont,
-          sendMessage: async (target: string, data: any) => {
-            clearTimeout(timer)
-            resolve({ target, data })
-          }
-        }
-        ;(AkariSub.prototype as any)._getLocalFont.call(instance, { font: fontName })
-      })
-    } finally {
-      ;(globalThis as any).navigator = originalNavigator
-    }
-  }
-
-  test('replies localFontResult success:false immediately when permission is prompt', async () => {
-    const reply = await invokeGetLocalFont({
-      permissions: { query: async () => ({ state: 'prompt' }) }
-    })
-    expect(reply).toEqual({ target: 'localFontResult', data: { font: 'Missing Font', success: false } })
-  })
-
-  test('replies localFontResult success:false immediately when permission is denied', async () => {
-    const reply = await invokeGetLocalFont({
-      permissions: { query: async () => ({ state: 'denied' }) }
-    })
-    expect(reply).toEqual({ target: 'localFontResult', data: { font: 'Missing Font', success: false } })
-  })
-
-  test('replies localFontResult success:false immediately when permissions.query rejects', async () => {
+  ): Promise<{ reply: { target: string; data: any } | null; sendLocalFontCalls: string[]; warnings: unknown[][] }> => {
+    const sendLocalFontCalls: string[] = []
+    const warnings: unknown[][] = []
     const origWarn = console.warn
-    console.warn = () => {}
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args)
+    }
     try {
-      const reply = await invokeGetLocalFont({
-        permissions: { query: async () => Promise.reject(new TypeError('Unsupported permission')) }
-      })
-      expect(reply).toEqual({ target: 'localFontResult', data: { font: 'Missing Font', success: false } })
+      return await withGlobals({ navigator: navigatorStub }, () =>
+        new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('localFontResult was never sent')), 500)
+          const instance: any = {
+            _destroyed: false,
+            _replyLocalFontFailure: (AkariSub.prototype as any)._replyLocalFontFailure,
+            _sendLocalFont: (font: string) => {
+              sendLocalFontCalls.push(font)
+              clearTimeout(timer)
+              resolve({ reply: null, sendLocalFontCalls, warnings })
+            },
+            sendMessage: async (target: string, data: any) => {
+              clearTimeout(timer)
+              resolve({ reply: { target, data }, sendLocalFontCalls, warnings })
+            }
+          }
+          ;(AkariSub.prototype as any)._getLocalFont.call(instance, { font: fontName })
+        })
+      )
     } finally {
       console.warn = origWarn
     }
-  })
+  }
 
-  test('replies localFontResult success:false immediately when permissions.query throws synchronously', async () => {
-    const origWarn = console.warn
-    console.warn = () => {}
-    try {
-      const reply = await invokeGetLocalFont({
+  test.each([
+    {
+      label: 'permission is prompt',
+      navigatorStub: { permissions: { query: async () => ({ state: 'prompt' }) } },
+      expectWarn: false
+    },
+    {
+      label: 'permissions.query rejects',
+      navigatorStub: { permissions: { query: async () => Promise.reject(new TypeError('Unsupported permission')) } },
+      expectWarn: true
+    },
+    {
+      label: 'permissions.query throws synchronously',
+      navigatorStub: {
         permissions: {
           query: () => {
             throw new TypeError('Sync error')
           }
         }
-      })
-      expect(reply).toEqual({ target: 'localFontResult', data: { font: 'Missing Font', success: false } })
-    } finally {
-      console.warn = origWarn
+      },
+      expectWarn: true
+    },
+    {
+      label: 'navigator.permissions.query is unavailable',
+      navigatorStub: {},
+      expectWarn: false
     }
-  })
+  ])(
+    'replies localFontResult success:false without calling _sendLocalFont when $label',
+    async ({ navigatorStub, expectWarn }) => {
+      const { reply, sendLocalFontCalls, warnings } = await invokeGetLocalFont(navigatorStub)
+      expect(sendLocalFontCalls).toEqual([])
+      expect(reply).toEqual({ target: 'localFontResult', data: { font: 'Missing Font', success: false } })
+      expect(warnings).toHaveLength(expectWarn ? 1 : 0)
+    }
+  )
 
-  test('replies localFontResult success:false immediately when navigator.permissions.query is unavailable', async () => {
-    const reply = await invokeGetLocalFont({})
-    expect(reply).toEqual({ target: 'localFontResult', data: { font: 'Missing Font', success: false } })
+  test('dispatches _sendLocalFont when permission is granted', async () => {
+    const { reply, sendLocalFontCalls, warnings } = await invokeGetLocalFont({
+      permissions: { query: async () => ({ state: 'granted' }) }
+    })
+    expect(sendLocalFontCalls).toEqual(['Missing Font'])
+    expect(reply).toBeNull()
+    expect(warnings).toEqual([])
   })
 
   test('_sendLocalFont transfers freshly allocated ArrayBuffer via Transferable while public addFont does not', async () => {
