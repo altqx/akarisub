@@ -4,42 +4,16 @@
 // The JS worker glue expects `Module._malloc` and `self.HEAPU8`/`self.HEAPU8C`.
 
 const __akarisub_sync_heap = () => {
-  try {
-    if (typeof wasmMemory !== 'undefined') {
-      self['wasmMemory'] = wasmMemory
-      self['HEAPU8C'] = new Uint8ClampedArray(wasmMemory.buffer)
-      // BigInt64 views required for filesystem operations (stat, readdir, seek)
-      if (typeof BigInt64Array !== 'undefined') {
-        self['HEAP64'] = new BigInt64Array(wasmMemory.buffer)
-        self['HEAPU64'] = new BigUint64Array(wasmMemory.buffer)
-      }
-    }
-    if (typeof HEAPU8 !== 'undefined') {
-      self['HEAPU8'] = HEAPU8
-    }
-    // Sync HEAP64 from Emscripten's local variable if available
-    if (typeof HEAP64 !== 'undefined') {
-      self['HEAP64'] = HEAP64
-    }
-    if (typeof HEAPU64 !== 'undefined') {
-      self['HEAPU64'] = HEAPU64
-    }
-  } catch (_) {
-    // older engines or differing builds may not have all symbols.
+  if (typeof wasmMemory !== 'undefined') {
+    self['wasmMemory'] = wasmMemory
+    self['HEAPU8C'] = new Uint8ClampedArray(wasmMemory.buffer)
+  }
+  if (typeof HEAPU8 !== 'undefined') {
+    self['HEAPU8'] = HEAPU8
   }
 }
 
 // Keep self.HEAP* in sync on memory growth.
-if (typeof updateGlobalBufferAndViews === 'function') {
-  const __akarisub_updateGlobalBufferAndViews = updateGlobalBufferAndViews
-  // eslint-disable-next-line no-global-assign
-  updateGlobalBufferAndViews = (b) => {
-    __akarisub_updateGlobalBufferAndViews(b)
-    __akarisub_sync_heap()
-  }
-}
-
-// Emscripten 4.x uses updateMemoryViews instead of updateGlobalBufferAndViews
 if (typeof updateMemoryViews === 'function') {
   const __akarisub_updateMemoryViews = updateMemoryViews
   // eslint-disable-next-line no-global-assign
@@ -112,19 +86,8 @@ const __akarisub_expose = () => {
   __akarisub_sync_heap()
 }
 
-// Emscripten 6.0.6+ MINIMAL_RUNTIME async Modularize awaits WASM instantiation, then
-// runs post-js. By then `ready()` has already been called inside the instantiate
-// continuation, so wrapping `ready` is too late — expose exports immediately.
-// Older runtimes still invoke `ready` after post-js, so keep that path as fallback.
+// Expose exports immediately when WASM is initialized; pthread workers in
+// akarisub-mt.js run post-js before instantiation so `_malloc` is undefined there.
 if (typeof _malloc === 'function') {
   __akarisub_expose()
-} else {
-  const __akarisub_ready = typeof ready === 'function' ? ready : null
-  if (__akarisub_ready) {
-    // eslint-disable-next-line no-global-assign
-    ready = () => {
-      __akarisub_expose()
-      return __akarisub_ready()
-    }
-  }
 }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { defaultVideoColorProfile, profileFromVideoFrameColorSpace } from '../src/ts/color-space'
+import { DEFAULT_VIDEO_COLOR_PROFILE, profileFromVideoFrameColorSpace } from '../src/ts/color-space'
 import AkariSub from '../src/ts/akarisub'
 import {
   VIDEO_FRAME_TIMESTAMP_SECONDS,
@@ -405,7 +405,7 @@ describe('presentVideoFrame', () => {
     let replaced = 0
 
     Object.assign(renderer, {
-      _videoColorProfile: defaultVideoColorProfile(),
+      _videoColorProfile: { ...DEFAULT_VIDEO_COLOR_PROFILE },
       _videoColorSpace: null,
       _appliedCanvasColorSpace: 'srgb',
       _appliedHdr: false,

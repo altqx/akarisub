@@ -153,6 +153,93 @@ export const growAtlasTexture = (
   return { width, height, layers }
 }
 
+export interface AtlasTextureSlot<T> {
+  readonly resource: T
+  readonly width: number
+  readonly height: number
+  readonly layers: number
+}
+
+/**
+ * Dual-slot R8 atlas texture pool with budget-bounded eviction.
+ * Retains an incompatible prior extent in a secondary slot when both fit
+ * within MAX_GPU_TEXTURE_ARRAY_BYTES so alternating large-page and multi-page
+ * frames swap in O(1) without per-frame GPU texture reallocation.
+ */
+export class AtlasTexturePool<T> {
+  private _primary: AtlasTextureSlot<T> | null = null
+  private _alt: AtlasTextureSlot<T> | null = null
+
+  get primary(): AtlasTextureSlot<T> | null {
+    return this._primary
+  }
+
+  /**
+   * Ensures the primary slot holds at least `width` x `height` x `layers`.
+   * Returns `'reused'` when the primary slot already fits, `'swapped'` when
+   * the secondary slot was promoted, or `'allocated'` after `create` ran.
+   */
+  ensure(
+    width: number,
+    height: number,
+    layers: number,
+    layerLimit: number,
+    maxDimension: number,
+    create: (extent: TextureExtent) => T,
+    destroy: (resource: T) => void
+  ): 'reused' | 'swapped' | 'allocated' {
+    const primary = this._primary
+    if (primary && width <= primary.width && height <= primary.height && layers <= primary.layers) {
+      return 'reused'
+    }
+    const alt = this._alt
+    if (alt && width <= alt.width && height <= alt.height && layers <= alt.layers) {
+      this._primary = alt
+      this._alt = primary
+      return 'swapped'
+    }
+    const next = growAtlasTexture(primary, { width, height, layers }, layerLimit, maxDimension)
+    if (!next) return 'reused'
+
+    const nextBytes = next.width * next.height * next.layers
+    const currentBytes = primary ? primary.width * primary.height * primary.layers : 0
+    const shrunk =
+      primary !== null &&
+      (next.width < primary.width || next.height < primary.height || next.layers < primary.layers)
+
+    if (shrunk && primary && currentBytes + nextBytes <= MAX_GPU_TEXTURE_ARRAY_BYTES) {
+      if (alt) destroy(alt.resource)
+      this._alt = primary
+    } else {
+      if (primary) destroy(primary.resource)
+      if (alt) {
+        const altBytes = alt.width * alt.height * alt.layers
+        if (altBytes + nextBytes > MAX_GPU_TEXTURE_ARRAY_BYTES) {
+          destroy(alt.resource)
+          this._alt = null
+        }
+      }
+    }
+    this._primary = null
+    this._primary = { resource: create(next), width: next.width, height: next.height, layers: next.layers }
+    return 'allocated'
+  }
+
+  /** Clears references without destroying resources (e.g. after context/device loss). */
+  reset(): void {
+    this._primary = null
+    this._alt = null
+  }
+
+  /** Destroys any allocated resources and clears both slots. */
+  destroy(destroyResource: (resource: T) => void): void {
+    if (this._primary) destroyResource(this._primary.resource)
+    if (this._alt) destroyResource(this._alt.resource)
+    this._primary = null
+    this._alt = null
+  }
+}
+
 /** Grow-only byte capacity for the instance buffer. */
 export const growInstanceCapacity = (current: number, neededBytes: number): number =>
   neededBytes <= current ? current : Math.max(neededBytes, current * 2, 64 * RAW_ASS_ATLAS_INSTANCE_BYTES)
@@ -257,7 +344,7 @@ export class GPUUploadSource {
     write: (data: ArrayBuffer | SharedArrayBuffer, offset: number) => void
   ): void {
     if (!isSharedBuffer(buffer)) {
-      write(buffer as ArrayBuffer, offset)
+      write(buffer, offset)
       return
     }
     let retryingAfterSharedTypeError = false

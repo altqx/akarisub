@@ -1,12 +1,6 @@
 /* eslint-disable no-global-assign, no-unused-vars, prefer-const */
 /* global out, err, wasmMemory */
 
-function assert(c, m) {
-  if (!c) throw m
-}
-
-let asm = null
-
 ;(function () {
   if (typeof WebAssembly === 'undefined') return
   if (typeof globalThis !== 'undefined' && globalThis.name === 'em-pthread') return

@@ -1,13 +1,21 @@
 /// <reference types="@webgpu/types" />
 
 import type { RenderImage } from './types'
-import { planTextureArrayResize, roundTextureDim, textureArrayLayerCap } from './gpu-budget'
+import {
+  isSoftwareWebGPUAdapter,
+  planTextureArrayResize,
+  roundTextureDim,
+  textureArrayLayerCap,
+  writeColorMatrix3Wgsl
+} from './gpu-budget'
 import {
   IDENTITY_COLOR_MATRIX,
   webgpuCanvasConfiguration,
   type CanvasColorSpace,
   type ColorMatrix3
 } from './color-space'
+
+export { isSoftwareWebGPUAdapter }
 
 const MAX_IMAGES_PER_BATCH = 256
 
@@ -113,33 +121,9 @@ fn fragmentMain(input: FragmentInput) -> @location(0) vec4f {
 }
 `
 
-const SOFTWARE_WEBGPU_ADAPTER_RE = /swiftshader|llvmpipe|lavapipe|basic render/i
-
 /** True when `navigator.gpu` is present. */
 export function isWebGPUSupported(): boolean {
   return typeof navigator !== 'undefined' && !!navigator.gpu
-}
-
-/** True when a WebGPU adapter is a CPU/software fallback rather than a hardware GPU. */
-export function isSoftwareWebGPUAdapter(adapter: GPUAdapter): boolean {
-  const adapterWithFallback = adapter as GPUAdapter & {
-    isFallbackAdapter?: boolean
-    info?: GPUAdapterInfo & { isFallbackAdapter?: boolean }
-  }
-  const info = adapterWithFallback.info
-  if (adapterWithFallback.isFallbackAdapter === true || info?.isFallbackAdapter === true) {
-    return true
-  }
-  const summary = `${info?.architecture ?? ''} ${info?.description ?? ''} ${info?.device ?? ''}`
-  return SOFTWARE_WEBGPU_ADAPTER_RE.test(summary)
-}
-
-function toUint8View(data: ArrayBuffer | Uint8Array | Uint8ClampedArray): Uint8Array {
-  if (data instanceof ArrayBuffer) {
-    return new Uint8Array(data)
-  }
-
-  return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
 }
 
 /** Premultiplied-alpha WebGPU compositor for subtitle bitmaps. */
@@ -160,7 +144,6 @@ export class WebGPURenderer {
   private textureArrayWidth = 0
   private textureArrayHeight = 0
 
-  private pendingDestroyTextures: GPUTexture[] = []
   private externalUploadCanvas: OffscreenCanvas | HTMLCanvasElement | null = null
   private externalUploadContext: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null = null
   private warnedExternalUploadFallback = false
@@ -303,7 +286,6 @@ export class WebGPURenderer {
 
       this._initialized = true
     } catch (error) {
-      this.cleanupPendingTextures()
       this.textureArray?.destroy()
       this.textureArray = null
       this.textureArrayView = null
@@ -330,9 +312,8 @@ export class WebGPURenderer {
 
   /** @internal */
   private createTextureArray(width: number, height: number, layers: number): void {
-    if (this.textureArray) {
-      this.pendingDestroyTextures.push(this.textureArray)
-    }
+    this.textureArray?.destroy()
+    this.textureArray = null
 
     const w = roundTextureDim(width)
     const h = roundTextureDim(height)
@@ -408,7 +389,7 @@ export class WebGPURenderer {
   }
 
   /** @internal */
-  private canvasConfig(): GPUCanvasConfiguration {
+  private configureContext(context: GPUCanvasContext): void {
     if (!this.device) throw new Error('WebGPU device not initialized')
     const extras = webgpuCanvasConfiguration({
       colorSpace: this._canvasColorSpace,
@@ -424,12 +405,7 @@ export class WebGPURenderer {
       const colorConfig: { colorSpace?: string } = config
       colorConfig.colorSpace = extras.colorSpace
     }
-    return config
-  }
-
-  /** @internal */
-  private configureContext(context: GPUCanvasContext): void {
-    context.configure(this.canvasConfig())
+    context.configure(config)
   }
 
   /** @internal */
@@ -440,20 +416,7 @@ export class WebGPURenderer {
     u[1] = this.resolutionArray[1]
     u[2] = 0
     u[3] = 0
-    // WGSL mat3x3 is column-major with 16-byte column stride.
-    const m = this._colorMatrix
-    u[4] = m[0]
-    u[5] = m[3]
-    u[6] = m[6]
-    u[7] = 0
-    u[8] = m[1]
-    u[9] = m[4]
-    u[10] = m[7]
-    u[11] = 0
-    u[12] = m[2]
-    u[13] = m[5]
-    u[14] = m[8]
-    u[15] = 0
+    writeColorMatrix3Wgsl(u, 4, this._colorMatrix)
     this.device.queue.writeBuffer(this.uniformBuffer, 0, u)
   }
 
@@ -568,7 +531,24 @@ export class WebGPURenderer {
     canvasWidth: number,
     canvasHeight: number
   ): boolean {
-    if (!this.device || !this.pipeline || canvasWidth <= 0 || canvasHeight <= 0) return false
+    return this.renderToContext(images, context, canvasWidth, canvasHeight, false)
+  }
+
+  /** Composite {@linkcode RenderImage} planes onto the primary canvas. */
+  render(images: RenderImage[], canvasWidth: number, canvasHeight: number): boolean {
+    if (!this.context) return false
+    return this.renderToContext(images, this.context, canvasWidth, canvasHeight, true)
+  }
+
+  /** @internal */
+  private renderToContext(
+    images: readonly ({ image: ImageBitmap; x: number; y: number } | RenderImage)[],
+    context: GPUCanvasContext,
+    canvasWidth: number,
+    canvasHeight: number,
+    useExplicitDims: boolean
+  ): boolean {
+    if (!this.device || !this.pipeline || !(canvasWidth > 0) || !(canvasHeight > 0)) return false
 
     this.resolutionArray[0] = canvasWidth
     this.resolutionArray[1] = canvasHeight
@@ -586,9 +566,9 @@ export class WebGPURenderer {
       maxH = 0,
       validCount = 0
     for (let i = 0; i < len; i++) {
-      const { image } = images[i]
-      const w = image.width,
-        h = image.height
+      const img = images[i]
+      const w = useExplicitDims ? (img as RenderImage).w : (img.image as ImageBitmap).width
+      const h = useExplicitDims ? (img as RenderImage).h : (img.image as ImageBitmap).height
       if (w > 0 && h > 0) {
         if (w > maxW) maxW = w
         if (h > maxH) maxH = h
@@ -607,7 +587,6 @@ export class WebGPURenderer {
 
     const device = this.device
     const queue = device.queue
-    const textureArray = this.textureArray!
     const imageDataArray = this.imageDataArray
     const textureView = currentTexture.createView()
 
@@ -620,124 +599,25 @@ export class WebGPURenderer {
 
       while (imageIndex < len && texIndex < layerCap) {
         const img = images[imageIndex++]
-        const bitmap = img.image
-        const w = bitmap.width,
-          h = bitmap.height
+        const w = useExplicitDims ? (img as RenderImage).w : (img.image as ImageBitmap).width
+        const h = useExplicitDims ? (img as RenderImage).h : (img.image as ImageBitmap).height
         if (w <= 0 || h <= 0) continue
 
-        if (!this.uploadImageBitmap(texIndex, bitmap, w, h)) continue
-
-        const offset = texIndex << 3
-        imageDataArray[offset] = img.x
-        imageDataArray[offset + 1] = img.y
-        imageDataArray[offset + 2] = w
-        imageDataArray[offset + 3] = h
-        imageDataArray[offset + 4] = w
-        imageDataArray[offset + 5] = h
-        imageDataArray[offset + 6] = texIndex
-        imageDataArray[offset + 7] = 0
-
-        texIndex++
-      }
-
-      if (texIndex === 0) continue
-
-      queue.writeBuffer(this.imageDataBuffer!, 0, imageDataArray.buffer, 0, texIndex << 5)
-
-      const commandEncoder = device.createCommandEncoder()
-      const renderPass = commandEncoder.beginRenderPass({
-        colorAttachments: [
-          {
-            view: textureView,
-            clearValue: { r: 0, g: 0, b: 0, a: 0 },
-            loadOp: isFirstBatch ? 'clear' : 'load',
-            storeOp: 'store'
-          }
-        ]
-      })
-
-      renderPass.setPipeline(this.pipeline)
-      renderPass.setBindGroup(0, this.bindGroup!)
-      renderPass.draw(6, texIndex)
-      renderPass.end()
-
-      queue.submit([commandEncoder.finish()])
-      isFirstBatch = false
-      renderedAnyBatch = true
-    }
-
-    if (!renderedAnyBatch) this.clearContext(context)
-    this.cleanupPendingTextures()
-    return renderedAnyBatch
-  }
-
-  /** Composite {@linkcode RenderImage} planes onto the primary canvas. */
-  render(images: RenderImage[], canvasWidth: number, canvasHeight: number): boolean {
-    if (!this.device || !this.context || !this.pipeline || !(canvasWidth > 0) || !(canvasHeight > 0)) return false
-
-    this.resolutionArray[0] = canvasWidth
-    this.resolutionArray[1] = canvasHeight
-    this.writeUniforms()
-
-    const len = images.length
-    if (len === 0) {
-      return this.clear()
-    }
-
-    const currentTexture = this.context.getCurrentTexture()
-    if (currentTexture.width === 0 || currentTexture.height === 0) return false
-
-    let maxW = 0,
-      maxH = 0,
-      validCount = 0
-    for (let i = 0; i < len; i++) {
-      const { w, h } = images[i]
-      if (w > 0 && h > 0) {
-        if (w > maxW) maxW = w
-        if (h > maxH) maxH = h
-        validCount++
-      }
-    }
-
-    if (validCount === 0) {
-      return this.clear()
-    }
-
-    const batchSize = Math.min(validCount, MAX_TEXTURE_ARRAY_LAYERS)
-    const layerCap = this.ensureTextureArray(maxW, maxH, batchSize)
-    if (layerCap === 0) return false
-    this.updateBindGroup()
-
-    const device = this.device
-    const queue = device.queue
-    const textureArray = this.textureArray!
-    const imageDataArray = this.imageDataArray
-    const textureView = currentTexture.createView()
-
-    let imageIndex = 0
-    let isFirstBatch = true
-    let renderedAnyBatch = false
-
-    while (imageIndex < len) {
-      let texIndex = 0
-
-      while (imageIndex < len && texIndex < layerCap) {
-        const img = images[imageIndex++]
-        const w = img.w,
-          h = img.h
-        if (w <= 0 || h <= 0) continue
-
-        const imgData = img.image
-        if (imgData instanceof ImageBitmap) {
-          if (!this.uploadImageBitmap(texIndex, imgData, w, h)) continue
-        } else if (
-          imgData instanceof ArrayBuffer ||
-          imgData instanceof Uint8Array ||
-          imgData instanceof Uint8ClampedArray
-        ) {
-          this.uploadTextureData(texIndex, imgData, w, h)
+        if (!useExplicitDims) {
+          if (!this.uploadImageBitmap(texIndex, img.image as ImageBitmap, w, h)) continue
         } else {
-          continue
+          const imgData = (img as RenderImage).image
+          if (typeof ImageBitmap !== 'undefined' && imgData instanceof ImageBitmap) {
+            if (!this.uploadImageBitmap(texIndex, imgData, w, h)) continue
+          } else if (
+            imgData instanceof ArrayBuffer ||
+            imgData instanceof Uint8Array ||
+            imgData instanceof Uint8ClampedArray
+          ) {
+            this.uploadTextureData(texIndex, imgData, w, h)
+          } else {
+            continue
+          }
         }
 
         const offset = texIndex << 3
@@ -779,8 +659,7 @@ export class WebGPURenderer {
       renderedAnyBatch = true
     }
 
-    if (!renderedAnyBatch) this.clear()
-    this.cleanupPendingTextures()
+    if (!renderedAnyBatch) this.clearContext(context)
     return renderedAnyBatch
   }
 
@@ -841,22 +720,10 @@ export class WebGPURenderer {
   ): void {
     this.device!.queue.writeTexture(
       { texture: this.textureArray!, origin: [0, 0, layerIndex] },
-      toUint8View(rgbaBuffer),
+      rgbaBuffer,
       { bytesPerRow: width * 4 },
       { width, height }
     )
-  }
-
-  /** @internal */
-  private cleanupPendingTextures(): void {
-    const pending = this.pendingDestroyTextures
-    const len = pending.length
-    if (len === 0) return
-
-    for (let i = 0; i < len; i++) {
-      pending[i].destroy()
-    }
-    pending.length = 0
   }
 
   /** Clear the primary canvas to transparent black. */
@@ -901,7 +768,6 @@ export class WebGPURenderer {
   /** Release GPU resources and unconfigure all canvases. */
   destroy(): void {
     this._initGeneration++
-    this.cleanupPendingTextures()
 
     if (this.context) {
       try {

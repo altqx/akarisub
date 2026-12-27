@@ -1,14 +1,7 @@
 export const MAX_SUBTITLE_BYTES = 32 * 1024 * 1024
 export const SUBTITLE_FETCH_TIMEOUT_MS = 30_000
-export const RANGE_CHUNK_BYTES = 256 * 1024
-export const RANGE_CONCURRENCY = 4
 export const LARGE_SUBTITLE_BYTES = 500_000
 export const DEFAULT_MAX_RESUME_ATTEMPTS = 2
-
-export type ByteRange = {
-  start: number
-  end: number
-}
 
 export type AssetChunkInfo = {
   offset: number
@@ -19,10 +12,6 @@ export type FetchBoundedAssetOptions = {
   maxBytes: number
   timeoutMs: number
   signal?: AbortSignal
-  rangeChunkBytes?: number
-  rangeConcurrency?: number
-  /** Opt-in to Range-chunked probing instead of default single streaming GET. */
-  preferRange?: boolean
   /** Maximum mid-stream Range resume attempts after a dropped connection (default: 2). */
   maxResumeAttempts?: number
   label?: string
@@ -270,16 +259,6 @@ const acceptsByteRanges = (response: Response): boolean => {
   return raw.split(',').some((part) => part.trim().toLowerCase() === 'bytes')
 }
 
-export const splitByteRanges = (start: number, lastInclusive: number, chunkBytes: number): ByteRange[] => {
-  if (chunkBytes <= 0 || start < 0 || start > lastInclusive) return []
-
-  const ranges: ByteRange[] = []
-  for (let offset = start; offset <= lastInclusive; offset += chunkBytes) {
-    ranges.push({ start: offset, end: Math.min(offset + chunkBytes - 1, lastInclusive) })
-  }
-  return ranges
-}
-
 export const concatBytes = (parts: readonly Uint8Array[]): Uint8Array => {
   const total = parts.reduce((sum, part) => sum + part.byteLength, 0)
   const result = new Uint8Array(total)
@@ -297,54 +276,6 @@ const isIdentityEncoding = (value: string | null): boolean => {
     const encoding = part.trim().toLowerCase()
     return encoding === '' || encoding === 'identity'
   })
-}
-
-const readResponseBytes = async (
-  response: Response,
-  options: {
-    maxBytes: number
-    limitBytes?: number
-    label: string
-    collectBytes?: boolean
-    onChunk?: (chunk: Uint8Array) => void | Promise<void>
-  }
-): Promise<Uint8Array> => {
-  const collectBytes = options.collectBytes !== false
-  const limitBytes = options.limitBytes ?? options.maxBytes
-  const declaredLength = parseContentLength(response)
-  if (declaredLength !== null && declaredLength > options.maxBytes) {
-    await response.body?.cancel().catch(() => {})
-    throw new AssetLimitError(options.label, limitBytes)
-  }
-
-  if (!response.body) {
-    const bytes = new Uint8Array(await response.arrayBuffer())
-    if (bytes.byteLength > options.maxBytes) throw new AssetLimitError(options.label, limitBytes)
-    if (bytes.byteLength > 0) await options.onChunk?.(bytes)
-    return collectBytes ? bytes : new Uint8Array(0)
-  }
-
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      total += value.byteLength
-      if (total > options.maxBytes) {
-        throw new AssetLimitError(options.label, limitBytes)
-      }
-      if (collectBytes) chunks.push(value)
-      await options.onChunk?.(value)
-    }
-  } catch (error) {
-    await reader.cancel().catch(() => {})
-    throw error
-  } finally {
-    reader.releaseLock()
-  }
-  return collectBytes ? concatBytes(chunks) : new Uint8Array(0)
 }
 
 /**
@@ -436,27 +367,6 @@ const streamResponseInto = async (
   return readBytes
 }
 
-const mapPool = async <T, R>(
-  items: readonly T[],
-  concurrency: number,
-  fn: (item: T, index: number) => Promise<R>
-): Promise<R[]> => {
-  const results = new Array<R>(items.length)
-  let next = 0
-
-  const worker = async (): Promise<void> => {
-    while (true) {
-      const index = next++
-      if (index >= items.length) return
-      results[index] = await fn(items[index], index)
-    }
-  }
-
-  const count = Math.min(Math.max(1, concurrency), items.length)
-  await Promise.all(Array.from({ length: count }, () => worker()))
-  return results
-}
-
 const STYLES_PREFIX_RE = /\[v4\+?\s*styles\]/i
 const EVENTS_PREFIX_RE = /\[events\]/i
 const DIALOGUE_PREFIX_RE = /^(?:dialogue|comment)\s*:/im
@@ -469,16 +379,8 @@ export class AssStreamDecoder {
   private _seenEvents = false
   private _seenDialogue = false
 
-  get seenStyles(): boolean {
-    return this._seenStyles
-  }
-
   get seenEvents(): boolean {
     return this._seenEvents
-  }
-
-  get seenDialogue(): boolean {
-    return this._seenDialogue
   }
 
   get hasRenderablePrefix(): boolean {
@@ -508,23 +410,15 @@ export class AssStreamDecoder {
   push(chunk: Uint8Array): { completeText: string; newComplete: string; hasRenderablePrefix: boolean } {
     const combined = this.leftover + this.decoder.decode(chunk, { stream: true })
     const lastNewline = Math.max(combined.lastIndexOf('\n'), combined.lastIndexOf('\r'))
+    let newComplete = ''
     if (lastNewline === -1) {
       this.leftover = combined
-      const endCount = this.chunks.length
-      const self = this
-      return {
-        newComplete: '',
-        hasRenderablePrefix: this.hasRenderablePrefix,
-        get completeText(): string {
-          return self.getCompleteText(endCount)
-        }
-      }
+    } else {
+      newComplete = combined.slice(0, lastNewline + 1)
+      this.leftover = combined.slice(lastNewline + 1)
+      this.chunks.push(newComplete)
+      this.scanPrefixState(newComplete)
     }
-
-    const newComplete = combined.slice(0, lastNewline + 1)
-    this.leftover = combined.slice(lastNewline + 1)
-    this.chunks.push(newComplete)
-    this.scanPrefixState(newComplete)
     const endCount = this.chunks.length
     const self = this
     return {
@@ -547,30 +441,10 @@ export class AssStreamDecoder {
     this.chunks = []
     return { content, tail }
   }
-
-  finish(): string {
-    return this.finishWithTail().content
-  }
 }
 
 export const hasRenderableAssPrefix = (text: string): boolean => {
   return STYLES_PREFIX_RE.test(text) && EVENTS_PREFIX_RE.test(text) && DIALOGUE_PREFIX_RE.test(text)
-}
-
-export const collectAssFontNames = (fragment: string): string[] => {
-  const names: string[] = []
-  const styleMatches = fragment.matchAll(/^Style:[^,]*,([^,]+)/gm)
-  for (const match of styleMatches) {
-    const name = match[1].trim()
-    if (name) names.push(name)
-  }
-
-  const fnMatches = fragment.matchAll(/\\fn([^\\}]*?)[\\}]/g)
-  for (const match of fnMatches) {
-    const name = match[1].trim()
-    if (name) names.push(name)
-  }
-  return names
 }
 
 export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetOptions): Promise<Uint8Array> => {
@@ -579,8 +453,6 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
   }
 
   const label = options.label || 'Asset'
-  const rangeChunkBytes = options.rangeChunkBytes ?? RANGE_CHUNK_BYTES
-  const rangeConcurrency = options.rangeConcurrency ?? RANGE_CONCURRENCY
   const maxResumeAttempts = Math.max(0, options.maxResumeAttempts ?? DEFAULT_MAX_RESUME_ATTEMPTS)
   const fetchImpl = options.fetchImpl ?? fetch
   const collectBytes = options.collectBytes !== false
@@ -611,209 +483,6 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
     emittedOffset = endOffset
     emittedHasher!.update(slice)
     await options.onChunk(slice, { offset: emitOffset, total })
-  }
-
-  const fetchViaRangeProbe = async (): Promise<Uint8Array> => {
-    let offset = 0
-    const emit = async (chunk: Uint8Array, total: number | null): Promise<void> => {
-      if (chunk.byteLength === 0) return
-      const chunkOffset = offset
-      offset += chunk.byteLength
-      if (offset > options.maxBytes) throw new AssetLimitError(label, options.maxBytes)
-      await options.onChunk?.(chunk, { offset: chunkOffset, total })
-    }
-
-    const readFull = async (response: Response): Promise<Uint8Array> => {
-      if (!response.ok) {
-        await response.body?.cancel().catch(() => {})
-        throw new AssetHttpError(label, response.status)
-      }
-      const total = parseContentLength(response)
-      return readResponseBytes(response, {
-        maxBytes: options.maxBytes,
-        label,
-        collectBytes,
-        onChunk: (chunk) => emit(chunk, total)
-      })
-    }
-
-    let probe: Response
-    try {
-      probe = await get({ Range: `bytes=0-${Math.max(0, rangeChunkBytes - 1)}` })
-    } catch (error) {
-      if (isAborted() || isAbortError(error)) throw error
-      return readFull(await get())
-    }
-    const rangeIsUsable = probe.status === 206 && isIdentityEncoding(probe.headers.get('content-encoding'))
-
-    if (!probe.ok && probe.status !== 206) {
-      await probe.body?.cancel().catch(() => {})
-      if (probe.status === 400 || probe.status === 405 || probe.status === 416 || probe.status === 501) {
-        return readFull(await get())
-      }
-      throw new AssetHttpError(label, probe.status)
-    }
-
-    if (probe.status === 206 && !rangeIsUsable) {
-      await probe.body?.cancel().catch(() => {})
-      return readFull(await get())
-    }
-
-    if (probe.status !== 206) {
-      return readFull(probe)
-    }
-
-    const contentRange = parseContentRange(probe.headers.get('content-range') || '')
-    if (contentRange?.total != null && contentRange.total > options.maxBytes) {
-      await probe.body?.cancel().catch(() => {})
-      throw new AssetLimitError(label, options.maxBytes)
-    }
-    if (!contentRange || contentRange.start !== 0) {
-      await probe.body?.cancel().catch(() => {})
-      return readFull(await get())
-    }
-    const firstExpectedLength = contentRange.end - contentRange.start + 1
-    if (firstExpectedLength > options.maxBytes) {
-      await probe.body?.cancel().catch(() => {})
-      throw new AssetLimitError(label, options.maxBytes)
-    }
-
-    const probeRawEtag = probe.headers.get('etag')?.trim() || null
-    const probeStrongEtag = probeRawEtag && !/^W\//i.test(probeRawEtag) ? probeRawEtag : null
-    const probeLastModified = probe.headers.get('last-modified')?.trim() || null
-    const checkRangeValidator = (response: Response): boolean => {
-      if (probeStrongEtag !== null) {
-        const chunkEtag = response.headers.get('etag')?.trim() || null
-        if (!chunkEtag || /^W\//i.test(chunkEtag) || chunkEtag !== probeStrongEtag) return false
-      }
-      if (probeLastModified !== null) {
-        const chunkLastMod = response.headers.get('last-modified')?.trim() || null
-        if (chunkLastMod !== probeLastModified) return false
-      }
-      return true
-    }
-
-    const first = await readResponseBytes(probe, {
-      maxBytes: firstExpectedLength,
-      limitBytes: options.maxBytes,
-      label,
-      collectBytes,
-      onChunk: (chunk) => emit(chunk, contentRange.total ?? null)
-    })
-    if (offset !== firstExpectedLength) {
-      throw new Error(`${label} range response truncated (${offset}/${firstExpectedLength} bytes)`)
-    }
-    const pieces: Uint8Array[] = collectBytes ? [first] : []
-    const knownTotal = contentRange.total ?? null
-
-    if (knownTotal != null && offset >= knownTotal) return collectBytes ? first : new Uint8Array(0)
-
-    if (knownTotal != null) {
-      const remaining = splitByteRanges(offset, knownTotal - 1, rangeChunkBytes)
-      if (remaining.length === 0) return collectBytes ? first : new Uint8Array(0)
-
-      // Deliver ranges progressively in order as soon as each contiguous prefix arrives
-      // instead of blocking on the slowest tail range.
-      const ready = new Map<number, Uint8Array>()
-      let nextToEmit = 0
-      let emitChain: Promise<void> = Promise.resolve()
-
-      const flushReady = (): Promise<void> => {
-        emitChain = emitChain.then(async () => {
-          while (ready.has(nextToEmit)) {
-            const bytes = ready.get(nextToEmit)!
-            ready.delete(nextToEmit)
-            nextToEmit++
-            if (collectBytes) pieces.push(bytes)
-            await emit(bytes, knownTotal)
-          }
-        })
-        return emitChain
-      }
-
-      await mapPool(remaining, rangeConcurrency, async (range, index) => {
-        const expectedLength = range.end - range.start + 1
-        const response = await get({ Range: `bytes=${range.start}-${range.end}` })
-        if (response.status !== 206) {
-          await response.body?.cancel().catch(() => {})
-          throw new AssetHttpError(label, response.status)
-        }
-        if (!isIdentityEncoding(response.headers.get('content-encoding'))) {
-          await response.body?.cancel().catch(() => {})
-          throw new Error(`${label} range response used non-identity Content-Encoding`)
-        }
-        const chunkRange = parseContentRange(response.headers.get('content-range') || '')
-        if (
-          !chunkRange ||
-          chunkRange.start !== range.start ||
-          chunkRange.end !== range.end ||
-          (chunkRange.total !== null && chunkRange.total !== knownTotal) ||
-          !checkRangeValidator(response)
-        ) {
-          await response.body?.cancel().catch(() => {})
-          throw new Error(`${label} range response Content-Range or validator mismatch`)
-        }
-        const bytes = await readResponseBytes(response, {
-          maxBytes: expectedLength,
-          label
-        })
-        if (bytes.byteLength !== expectedLength) {
-          throw new Error(`${label} range response truncated (${bytes.byteLength}/${expectedLength} bytes)`)
-        }
-        ready.set(index, bytes)
-        await flushReady()
-      })
-      await emitChain
-      return collectBytes ? concatBytes(pieces) : new Uint8Array(0)
-    }
-
-    while (offset < options.maxBytes) {
-      const end = offset + rangeChunkBytes - 1
-      const response = await get({ Range: `bytes=${offset}-${end}` })
-      if (response.status === 416) {
-        await response.body?.cancel().catch(() => {})
-        break
-      }
-      if (response.status !== 206) {
-        await response.body?.cancel().catch(() => {})
-        throw new AssetHttpError(label, response.status)
-      }
-      if (!isIdentityEncoding(response.headers.get('content-encoding'))) {
-        await response.body?.cancel().catch(() => {})
-        throw new Error(`${label} range response used non-identity Content-Encoding`)
-      }
-
-      const nextRange = parseContentRange(response.headers.get('content-range') || '')
-      if (nextRange?.total != null && nextRange.total > options.maxBytes) {
-        await response.body?.cancel().catch(() => {})
-        throw new AssetLimitError(label, options.maxBytes)
-      }
-      if (!nextRange || nextRange.start !== offset || nextRange.end > end || !checkRangeValidator(response)) {
-        await response.body?.cancel().catch(() => {})
-        throw new Error(`${label} range response Content-Range or validator mismatch`)
-      }
-      const expectedLength = nextRange.end - nextRange.start + 1
-      if (offset + expectedLength > options.maxBytes) {
-        await response.body?.cancel().catch(() => {})
-        throw new AssetLimitError(label, options.maxBytes)
-      }
-
-      const beforeOffset = offset
-      const chunk = await readResponseBytes(response, {
-        maxBytes: expectedLength,
-        limitBytes: options.maxBytes,
-        label,
-        collectBytes,
-        onChunk: (part) => emit(part, nextRange.total ?? null)
-      })
-      if (offset - beforeOffset !== expectedLength) {
-        throw new Error(`${label} range response truncated (${offset - beforeOffset}/${expectedLength} bytes)`)
-      }
-      if (collectBytes) pieces.push(chunk)
-      if (nextRange.total != null && offset >= nextRange.total) break
-    }
-
-    return collectBytes ? concatBytes(pieces) : new Uint8Array(0)
   }
 
   const fetchStreamingWithResume = async (): Promise<Uint8Array> => {
@@ -937,7 +606,6 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
           error instanceof AssetLimitError ||
           error instanceof AssetCallbackError ||
           error instanceof AssetVersionMismatchError ||
-          error instanceof AssetHttpError ||
           isAborted() ||
           isAbortError(error)
         ) {
@@ -1089,7 +757,7 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
   }
 
   try {
-    return options.preferRange ? await fetchViaRangeProbe() : await fetchStreamingWithResume()
+    return await fetchStreamingWithResume()
   } catch (error) {
     run.abort()
     if (error instanceof AssetCallbackError) throw error.original

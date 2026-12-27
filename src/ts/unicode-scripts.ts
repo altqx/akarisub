@@ -467,15 +467,6 @@ export const expandScriptAlias = (value: string): UnicodeScript[] => {
   return mapped ? [...mapped] : []
 }
 
-export const expandScriptList = (values: readonly string[] | undefined): Set<UnicodeScript> => {
-  const scripts = new Set<UnicodeScript>()
-  if (!values) return scripts
-  for (const value of values) {
-    for (const script of expandScriptAlias(value)) scripts.add(script)
-  }
-  return scripts
-}
-
 /** Zero-allocation check whether any script alias in `offeredAliases` overlaps `needed`. */
 export const scriptAliasesOverlap = (
   needed: ReadonlySet<string>,
@@ -495,26 +486,6 @@ export const scriptAliasesOverlap = (
 /** Drop ASS override blocks so `{\an8}` does not count as Latin text. */
 export const stripAssOverrides = (text: string): string => {
   return text.replace(/\{[^}]*\}/g, '')
-}
-
-export const forEachCodepoint = (text: string, visit: (codepoint: number) => void | boolean): void => {
-  const len = text.length
-  for (let i = 0; i < len; ) {
-    const c = text.charCodeAt(i)
-    let cp = c
-    if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
-      const next = text.charCodeAt(i + 1)
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        cp = ((c - 0xd800) << 10) + (next - 0xdc00) + 0x10000
-        i += 2
-      } else {
-        i++
-      }
-    } else {
-      i++
-    }
-    if (visit(cp) === false) return
-  }
 }
 
 const scanUnicodeScripts = (
@@ -586,71 +557,10 @@ export const collectUnicodeScripts = (text: string): Set<UnicodeScript> => {
 }
 
 /** Collect OpenType script tags present in ASS `text`, skipping `{...}` override blocks inline. */
-export const collectUnicodeScriptsFromAss = (text: string, into?: Set<string>): Set<UnicodeScript> => {
-  const scripts = (into ?? new Set<UnicodeScript>()) as Set<UnicodeScript>
+export function collectUnicodeScriptsFromAss(text: string, into?: Set<UnicodeScript>): Set<UnicodeScript>
+export function collectUnicodeScriptsFromAss(text: string, into?: Set<string>): Set<string>
+export function collectUnicodeScriptsFromAss(text: string, into?: Set<string>): Set<string> {
+  const scripts = into ?? new Set<UnicodeScript>()
   scanUnicodeScripts(text, true, scripts)
   return scripts
-}
-
-export const codepointsOverlapRanges = (
-  text: string,
-  ranges: readonly UnicodeRange[],
-  skipAssOverrides: boolean = false
-): boolean => {
-  const rangeCount = ranges.length
-  if (rangeCount === 0 || text.length === 0) return false
-  const len = text.length
-  let noMoreCloseBrace = false
-
-  for (let i = 0; i < len; ) {
-    const c = text.charCodeAt(i)
-    if (skipAssOverrides && c === 0x7b && !noMoreCloseBrace) {
-      const close = text.indexOf('}', i + 1)
-      if (close !== -1) {
-        i = close + 1
-        continue
-      }
-      noMoreCloseBrace = true
-    }
-
-    let cp = c
-    if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
-      const next = text.charCodeAt(i + 1)
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        cp = ((c - 0xd800) << 10) + (next - 0xdc00) + 0x10000
-        i += 2
-      } else {
-        i++
-      }
-    } else {
-      i++
-    }
-
-    for (let r = 0; r < rangeCount; r++) {
-      const range = ranges[r]
-      if (cp >= range[0] && cp <= range[1]) return true
-    }
-  }
-  return false
-}
-
-export const scriptsOverlap = (
-  needed: ReadonlySet<string>,
-  offered: ReadonlySet<string> | readonly string[] | undefined
-): boolean => {
-  if (!offered) return false
-  if (offered instanceof Set) {
-    for (const script of offered) {
-      if (needed.has(script)) return true
-    }
-    return false
-  }
-  for (const script of offered) {
-    if (needed.has(script)) return true
-  }
-  return false
-}
-
-export const mergeScriptSets = (into: Set<string>, from: Iterable<string>): void => {
-  for (const script of from) into.add(script)
 }

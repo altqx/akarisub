@@ -9,11 +9,10 @@ const EXACT_ALLOC_THRESHOLD_BYTES = 24 * 1024 * 1024
 const SHRINK_MIN_BYTES = 1024 * 1024
 
 function alignBufferSize(minBytes: number, maxCap: number): number {
-  if (minBytes <= 0) return 0
   if (minBytes >= EXACT_ALLOC_THRESHOLD_BYTES) return minBytes
   const headroom = Math.min(Math.ceil(minBytes * 0.25), MAX_GROWTH_HEADROOM_BYTES)
   const target = Math.ceil((minBytes + headroom) / PAGE_ALIGN_BYTES) * PAGE_ALIGN_BYTES
-  return Math.min(maxCap > 0 ? Math.max(minBytes, maxCap) : target, target)
+  return Math.min(Math.max(minBytes, maxCap), target)
 }
 
 export interface TransferBufferPoolOptions {
@@ -209,17 +208,12 @@ export class ScratchBuffer {
     if (current && current.buffer.byteLength > 0 && current.byteLength >= minBytes) {
       if (current.byteLength > SHRINK_MIN_BYTES && current.byteLength > minBytes * 4) {
         this._shrinkStreak++
-        if (this._shrinkStreak >= this._shrinkStreakLimit) {
-          this._shrinkStreak = 0
-          const allocBytes = alignBufferSize(minBytes, this._maxRetainedBytes)
-          const next = new Uint8ClampedArray(new ArrayBuffer(allocBytes))
-          this._buffer = allocBytes <= this._maxRetainedBytes ? next : null
-          return next.byteLength === minBytes ? next : next.subarray(0, minBytes)
-        }
       } else {
         this._shrinkStreak = 0
       }
-      return current.byteLength === minBytes ? current : current.subarray(0, minBytes)
+      if (!(this._shrinkStreak >= this._shrinkStreakLimit)) {
+        return current.byteLength === minBytes ? current : current.subarray(0, minBytes)
+      }
     }
 
     this._shrinkStreak = 0

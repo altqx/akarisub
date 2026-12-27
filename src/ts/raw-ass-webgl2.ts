@@ -5,21 +5,20 @@ import {
   type CanvasColorSpace,
   type ColorMatrix3
 } from './color-space'
-import { MAX_GPU_TEXTURE_ARRAY_BYTES, textureArrayLayerCap } from './gpu-budget'
+import { roundTextureDim, textureArrayLayerCap } from './gpu-budget'
 import {
+  AtlasTexturePool,
   RAW_ASS_ATLAS_INSTANCE_BYTES,
   RAW_ASS_ATLAS_INSTANCE_INTS,
   assertAtlasInHeap,
   atlasInstancePixels,
   atlasLayerLimit,
   atlasPackLimits,
-  growAtlasTexture,
   growInstanceCapacity,
   rawAssByteUnitTable,
   type RawASSAtlasFrame,
   type RawASSAtlasStats
 } from './raw-ass-atlas'
-import type { RawASSImage } from './types'
 
 const RAW_RRC_IMG_STRIDE = 8
 const RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS = 128
@@ -244,16 +243,9 @@ export class RawASSImageWebGL2Renderer {
   private _atlasProgram: WebGLProgram | null = null
   private _atlasVao: WebGLVertexArrayObject | null = null
   private _atlasInstanceBuffer: WebGLBuffer | null = null
-  private _atlasTexture: WebGLTexture | null = null
+  private readonly _atlasPool = new AtlasTexturePool<WebGLTexture>()
   private _atlasResolutionLoc: WebGLUniformLocation | null = null
   private _atlasColorMatrixLoc: WebGLUniformLocation | null = null
-  private _atlasTexWidth = 0
-  private _atlasTexHeight = 0
-  private _atlasTexLayers = 0
-  private _altAtlasTexture: WebGLTexture | null = null
-  private _altAtlasTexWidth = 0
-  private _altAtlasTexHeight = 0
-  private _altAtlasTexLayers = 0
   private _atlasInstanceCapacity = 0
   // The GPU copy no longer matches the last pack libass reported (texture
   // reallocated, context restored, or a pack result that was not uploaded).
@@ -297,7 +289,7 @@ export class RawASSImageWebGL2Renderer {
       event.preventDefault()
       this._contextLost = true
       this.atlasStats.contextLosses++
-      this._markAtlasDirty()
+      this.invalidateAtlas()
       this.onContextLost?.()
     }
     this._onContextRestored = () => {
@@ -306,7 +298,7 @@ export class RawASSImageWebGL2Renderer {
         this._setupGL(this._lastWidth, this._lastHeight)
       } catch (error) {
         this._contextLost = true
-        this._markAtlasDirty()
+        this.invalidateAtlas()
         console.error('[AkariSub] Raw ASS WebGL2 context restore failed:', error)
         return
       }
@@ -414,22 +406,11 @@ export class RawASSImageWebGL2Renderer {
     this._atlasProgram = null
     this._atlasVao = null
     this._atlasInstanceBuffer = null
-    this._atlasTexture = null
-    this._altAtlasTexture = null
-    this._altAtlasTexWidth = 0
-    this._altAtlasTexHeight = 0
-    this._altAtlasTexLayers = 0
+    this._atlasPool.reset()
     this._atlasResolutionLoc = null
     this._atlasColorMatrixLoc = null
-    this._atlasTexWidth = 0
-    this._atlasTexHeight = 0
-    this._atlasTexLayers = 0
-    this._altAtlasTexture = null
-    this._altAtlasTexWidth = 0
-    this._altAtlasTexHeight = 0
-    this._altAtlasTexLayers = 0
     this._atlasInstanceCapacity = 0
-    this._markAtlasDirty()
+    this.invalidateAtlas()
     let program: WebGLProgram | null = null
     let vao: WebGLVertexArrayObject | null = null
     let buffer: WebGLBuffer | null = null
@@ -474,11 +455,6 @@ export class RawASSImageWebGL2Renderer {
     }
   }
 
-  private _markAtlasDirty(): void {
-    this._atlasPixelsDirty = true
-    this._atlasInstancesDirty = true
-  }
-
   get contextLost(): boolean {
     return this._contextLost
   }
@@ -513,7 +489,8 @@ export class RawASSImageWebGL2Renderer {
 
   /** Marks the GPU atlas copy stale, e.g. after a frame took the fallback path. */
   invalidateAtlas(): void {
-    this._markAtlasDirty()
+    this._atlasPixelsDirty = true
+    this._atlasInstancesDirty = true
   }
 
   /** Apply a 3x3 row-major YCbCr color-conversion matrix in the vertex shaders. */
@@ -536,81 +513,27 @@ export class RawASSImageWebGL2Renderer {
   /** Grow-only R8 array texture holding at least width x height x layers, with a budget-bounded secondary slot. */
   private _ensureAtlasTexture(width: number, height: number, layers: number): void {
     const gl = this._gl!
-    if (
-      this._atlasTexture &&
-      width <= this._atlasTexWidth &&
-      height <= this._atlasTexHeight &&
-      layers <= this._atlasTexLayers
-    ) {
-      return
-    }
-    if (
-      this._altAtlasTexture &&
-      width <= this._altAtlasTexWidth &&
-      height <= this._altAtlasTexHeight &&
-      layers <= this._altAtlasTexLayers
-    ) {
-      const prevTex = this._atlasTexture
-      const prevW = this._atlasTexWidth
-      const prevH = this._atlasTexHeight
-      const prevL = this._atlasTexLayers
-      this._atlasTexture = this._altAtlasTexture
-      this._atlasTexWidth = this._altAtlasTexWidth
-      this._atlasTexHeight = this._altAtlasTexHeight
-      this._atlasTexLayers = this._altAtlasTexLayers
-      this._altAtlasTexture = prevTex
-      this._altAtlasTexWidth = prevW
-      this._altAtlasTexHeight = prevH
-      this._altAtlasTexLayers = prevL
-      this._atlasPixelsDirty = true
-      return
-    }
-    const current = this._atlasTexture
-      ? { width: this._atlasTexWidth, height: this._atlasTexHeight, layers: this._atlasTexLayers }
-      : null
-    const next = growAtlasTexture(
-      current,
-      { width, height, layers },
+    const result = this._atlasPool.ensure(
+      width,
+      height,
+      layers,
       atlasLayerLimit(this._maxArrayLayers),
-      this._maxTextureSize || Number.POSITIVE_INFINITY
+      this._maxTextureSize || Number.POSITIVE_INFINITY,
+      ({ width: w, height: h, layers: l }) => {
+        const tex = gl.createTexture()
+        if (!tex) throw new Error('Failed to create WebGL2 atlas texture')
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex)
+        gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R8, w, h, l)
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+        return tex
+      },
+      (tex) => gl.deleteTexture(tex)
     )
-    if (!next) return
-    const { width: w, height: h, layers: l } = next
-    const nextBytes = w * h * l
-    const currentBytes = current ? current.width * current.height * current.layers : 0
-    const shrunk = current !== null && (w < current.width || h < current.height || l < current.layers)
-    if (shrunk && this._atlasTexture && currentBytes + nextBytes <= MAX_GPU_TEXTURE_ARRAY_BYTES) {
-      if (this._altAtlasTexture) gl.deleteTexture(this._altAtlasTexture)
-      this._altAtlasTexture = this._atlasTexture
-      this._altAtlasTexWidth = this._atlasTexWidth
-      this._altAtlasTexHeight = this._atlasTexHeight
-      this._altAtlasTexLayers = this._atlasTexLayers
-    } else {
-      if (this._atlasTexture) gl.deleteTexture(this._atlasTexture)
-      if (this._altAtlasTexture) {
-        const altBytes = this._altAtlasTexWidth * this._altAtlasTexHeight * this._altAtlasTexLayers
-        if (altBytes + nextBytes > MAX_GPU_TEXTURE_ARRAY_BYTES) {
-          gl.deleteTexture(this._altAtlasTexture)
-          this._altAtlasTexture = null
-          this._altAtlasTexWidth = 0
-          this._altAtlasTexHeight = 0
-          this._altAtlasTexLayers = 0
-        }
-      }
-    }
-    this._atlasTexture = gl.createTexture()
-    if (!this._atlasTexture) throw new Error('Failed to create WebGL2 atlas texture')
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._atlasTexture)
-    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R8, w, h, l)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    this._atlasTexWidth = w
-    this._atlasTexHeight = h
-    this._atlasTexLayers = l
-    this._atlasPixelsDirty = true
-    this.atlasStats.textureAllocations++
+    if (result !== 'reused') this._atlasPixelsDirty = true
+    if (result === 'allocated') this.atlasStats.textureAllocations++
   }
 
   /**
@@ -632,7 +555,7 @@ export class RawASSImageWebGL2Renderer {
     if (count > 0) {
       this._ensureAtlasTexture(frame.pageWidth, frame.pageHeight, frame.pages)
       gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._atlasTexture)
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._atlasPool.primary!.resource)
       if (frame.pixelsChanged || this._atlasPixelsDirty) {
         // Pages are one tightly packed width x height x n_pages R8 volume.
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
@@ -699,18 +622,14 @@ export class RawASSImageWebGL2Renderer {
     return this._gl?.getExtension('WEBGL_lose_context') ?? null
   }
 
-  private _roundDim(n: number): number {
-    return (Math.max(n, 64) + 63) & ~63
-  }
-
   private _roundLayers(n: number): number {
     return Math.min((Math.max(n, 8) + 7) & ~7, RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS)
   }
 
   private _allocateTextureArray(width: number, height: number, layers: number): void {
     const gl = this._gl!
-    const w = this._roundDim(width)
-    const h = this._roundDim(height)
+    const w = roundTextureDim(width)
+    const h = roundTextureDim(height)
     const l = Math.min(this._roundLayers(layers), textureArrayLayerCap(w, h, 1, RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS))
     if (this._maskArray) gl.deleteTexture(this._maskArray)
     this._maskArray = gl.createTexture()
@@ -761,73 +680,6 @@ export class RawASSImageWebGL2Renderer {
     const gl = this._gl!
     gl.pixelStorei(gl.UNPACK_ROW_LENGTH, stride > 0 ? stride : w)
     gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, w, h, 1, gl.RED, gl.UNSIGNED_BYTE, heap, ptr)
-  }
-
-  private _uploadMask(img: RawASSImage, layer: number, heap: Uint8Array): void {
-    this._uploadMaskRegion(img.w, img.h, img.stride, img.bitmap, layer, heap)
-  }
-
-  renderRawAssImages(images: RawASSImage[], heap: Uint8Array, width: number, height: number): void {
-    const gl = this._gl
-    if (!gl || this._contextLost) return
-    this.updateSize(width, height)
-    if (!images.length) {
-      gl.clearColor(0, 0, 0, 0)
-      gl.clear(gl.COLOR_BUFFER_BIT)
-      return
-    }
-    if (!this._ensurePerImageGL()) return
-
-    let maxW = 0
-    let maxH = 0
-    for (const img of images) {
-      if (img.w > maxW) maxW = img.w
-      if (img.h > maxH) maxH = img.h
-    }
-    const layerCap = this._ensureTextureArray(maxW, maxH, Math.min(images.length, RAW_ASS_MAX_TEXTURE_ARRAY_LAYERS))
-    if (layerCap === 0) throw new Error('Raw ASS masks exceed the GPU texture budget')
-
-    gl.clearColor(0, 0, 0, 0)
-    gl.clear(gl.COLOR_BUFFER_BIT)
-    gl.useProgram(this._program)
-    gl.uniform2f(this._resolutionLoc, width, height)
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._maskArray)
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
-
-    let imageIndex = 0
-    while (imageIndex < images.length) {
-      let count = 0
-      while (imageIndex < images.length && count < layerCap) {
-        const img = images[imageIndex++]
-        if (img.w <= 0 || img.h <= 0 || img.bitmap <= 0) continue
-        const color = img.color >>> 0
-        const opacity = (255 - (color & 0xff)) / 255
-        if (opacity <= 0) continue
-        this._uploadMask(img, count, heap)
-        const off = count * RAW_ASS_INSTANCE_FLOATS
-        this._instanceData[off] = img.dst_x
-        this._instanceData[off + 1] = img.dst_y
-        this._instanceData[off + 2] = img.w
-        this._instanceData[off + 3] = img.h
-        this._instanceData[off + 4] = img.w
-        this._instanceData[off + 5] = img.h
-        this._instanceData[off + 6] = count
-        this._instanceData[off + 7] = 0
-        this._instanceData[off + 8] = ((color >>> 24) & 0xff) / 255
-        this._instanceData[off + 9] = ((color >>> 16) & 0xff) / 255
-        this._instanceData[off + 10] = ((color >>> 8) & 0xff) / 255
-        this._instanceData[off + 11] = opacity
-        count++
-      }
-      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0)
-      if (count === 0) continue
-      gl.bindBuffer(gl.ARRAY_BUFFER, this._instanceBuffer)
-      gl.bufferData(gl.ARRAY_BUFFER, this._instanceData.subarray(0, count * RAW_ASS_INSTANCE_FLOATS), gl.DYNAMIC_DRAW)
-      gl.bindVertexArray(this._vao)
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count)
-      gl.bindVertexArray(null)
-    }
   }
 
   renderRawAssMetadata(meta: Int32Array, imageCount: number, heap: Uint8Array, width: number, height: number): number {
@@ -930,8 +782,9 @@ export class RawASSImageWebGL2Renderer {
       gl.deleteProgram(this._atlasProgram)
       gl.deleteVertexArray(this._atlasVao)
       gl.deleteBuffer(this._atlasInstanceBuffer)
-      gl.deleteTexture(this._atlasTexture)
-      gl.deleteTexture(this._altAtlasTexture)
+      this._atlasPool.destroy((tex) => gl.deleteTexture(tex))
+    } else {
+      this._atlasPool.reset()
     }
     if (this._canvas && this._onContextLost && this._onContextRestored) {
       this._canvas.removeEventListener('webglcontextlost', this._onContextLost)
@@ -952,11 +805,6 @@ export class RawASSImageWebGL2Renderer {
     this._atlasProgram = null
     this._atlasVao = null
     this._atlasInstanceBuffer = null
-    this._atlasTexture = null
-    this._altAtlasTexture = null
-    this._altAtlasTexWidth = 0
-    this._altAtlasTexHeight = 0
-    this._altAtlasTexLayers = 0
     this._atlasResolutionLoc = null
     this._atlasColorMatrixLoc = null
   }

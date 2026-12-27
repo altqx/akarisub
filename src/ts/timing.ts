@@ -1,3 +1,5 @@
+import type { FrameTimeline } from './types'
+
 const MAX_OBSERVED_LATENCY_SECONDS = 0.25
 const MAX_COMPENSATION_SECONDS = 0.1
 const COMPENSATION_RISE_ALPHA = 0.5
@@ -124,14 +126,9 @@ export const predictFrameDisplayTimeMs = (
   return displayGridAnchorMs! + refreshesFromAnchor * refreshIntervalMs
 }
 
-export const normalizeFrameTimeline = (
-  frameTimes: ArrayLike<number> & { mediaTimeOrigin?: number; subtitleTimeOffset?: number }
-): Float64Array & { mediaTimeOrigin?: number; subtitleTimeOffset?: number } => {
+export const normalizeFrameTimeline = (frameTimes: FrameTimeline): Float64Array & FrameTimeline => {
   // Fast path: already finite, non-negative and strictly increasing, so no sort or de-duplication is needed.
-  let normalized = new Float64Array(frameTimes.length) as Float64Array & {
-    mediaTimeOrigin?: number
-    subtitleTimeOffset?: number
-  }
+  let normalized = new Float64Array(frameTimes.length) as Float64Array & FrameTimeline
   let clean = true
   for (let i = 0; i < frameTimes.length; i++) {
     const time = Number(frameTimes[i])
@@ -201,38 +198,20 @@ export const presentedFrameIndex = (frameTimes: ArrayLike<number>, mediaTime: nu
   return frameTimes[next] - mediaTime <= FRAME_TIMESTAMP_MATCH_TOLERANCE_SECONDS ? next : next - 1
 }
 
-export const snapToFrameTimeline = (frameTimes: ArrayLike<number>, mediaTime: number): number => {
-  const index = presentedFrameIndex(frameTimes, mediaTime)
-  return index >= 0 ? frameTimes[index] : mediaTime
-}
-
 /** Map a browser frame timestamp to the PTS-normalized clock used by ASS cues. */
-export const snapToSubtitleTimeline = (
-  frameTimes: ArrayLike<number> & { subtitleTimeOffset?: number },
-  mediaTime: number
-): number => {
-  const frameTime = snapToFrameTimeline(frameTimes, mediaTime)
+export const snapToSubtitleTimeline = (frameTimes: FrameTimeline, mediaTime: number): number => {
+  const index = presentedFrameIndex(frameTimes, mediaTime)
+  const frameTime = index >= 0 ? frameTimes[index] : mediaTime
   const offset = Number.isFinite(frameTimes.subtitleTimeOffset) ? frameTimes.subtitleTimeOffset! : 0
   return Math.max(0, frameTime - offset)
 }
 
-export const subtitleTimeForFrame = (
-  frameTimes: ArrayLike<number> & { subtitleTimeOffset?: number },
-  frameIndex: number
-): number => {
+export const subtitleTimeForFrame = (frameTimes: FrameTimeline, frameIndex: number): number => {
   const frameTime = frameTimes[frameIndex]
   if (!Number.isFinite(frameTime)) return Number.NaN
   const offset = Number.isFinite(frameTimes.subtitleTimeOffset) ? frameTimes.subtitleTimeOffset! : 0
   return Math.max(0, frameTime - offset)
 }
-
-// Exact timelines identify the presented frame; do not latency-predict into a future frame.
-export const selectRenderMediaTime = (
-  frameTimes: (ArrayLike<number> & { subtitleTimeOffset?: number }) | null,
-  mediaTime: number,
-  predictedMediaTime: number,
-  _isPaused: boolean
-): number => (frameTimes && frameTimes.length > 0 ? snapToSubtitleTimeline(frameTimes, mediaTime) : predictedMediaTime)
 
 export const isStalePresentation = (presentationId: number | undefined, latestPresentationId: number): boolean =>
   presentationId != null && presentationId < latestPresentationId

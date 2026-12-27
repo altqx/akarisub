@@ -1,3 +1,5 @@
+import type { CanvasColorSpace, VideoPrimaries, VideoTransfer } from './color-space'
+
 /** A single Dialogue or Comment event from an ASS/SSA track. */
 export interface ASSEvent {
   /** Start time in milliseconds (raw libass `ASS_Event.Start`). */
@@ -128,11 +130,11 @@ export interface PerformanceStats {
   /** Whether the loaded WASM binary is using pthreads. */
   wasmThreads?: boolean
   /** Canvas color space used for compositing. */
-  canvasColorSpace?: 'srgb' | 'display-p3' | 'rec2020'
+  canvasColorSpace?: CanvasColorSpace
   /** Video transfer function used for HDR overlay. */
-  videoTransfer?: 'sdr' | 'pq' | 'hlg'
+  videoTransfer?: VideoTransfer
   /** Video primaries used to pick the canvas color space. */
-  videoPrimaries?: 'bt709' | 'bt2020' | 'smpte432' | 'unknown'
+  videoPrimaries?: VideoPrimaries
   /** Demand renders still in flight. */
   pendingRenders: number
   /** Dialogue events currently in the track. */
@@ -178,7 +180,7 @@ export interface RenderEvent {
   cached: boolean
 }
 
-/** Fired when the compositor backend changes after construction. */
+/** Reason automatic GPU renderer recovery was triggered. */
 export type RendererRecoveryReason = 'device-lost' | 'context-lost'
 
 /** Fired when the compositor backend changes or recovers after a GPU failure. */
@@ -378,7 +380,7 @@ export interface AkariSubOptions {
   /** Optional pthread SIMD WASM glue URL. Derived from `mtWasmUrl` when omitted. */
   mtGlueUrl?: string
   /** Overlay canvas color space. `auto` follows the video primaries. */
-  canvasColorSpace?: 'srgb' | 'display-p3' | 'rec2020' | 'auto'
+  canvasColorSpace?: CanvasColorSpace | 'auto'
   /** Request an HDR canvas when the video transfer is PQ or HLG. Default `auto`. */
   hdr?: boolean | 'auto'
   /** HTTP(S) URL of an ASS/SSA file to load after init. */
@@ -482,20 +484,6 @@ export interface RenderImage {
   image: ImageBitmap | ArrayBuffer | Uint8Array | Uint8ClampedArray | number
 }
 
-/** Raw libass ASS_Image plane exposed directly from WASM for GPU mask composition. */
-export interface RawASSImage {
-  dst_x: number
-  dst_y: number
-  w: number
-  h: number
-  /** Pointer to ASS_Image.bitmap in WASM memory */
-  bitmap: number
-  /** ASS_Image.color packed as RRGGBBAA */
-  color: number
-  stride: number
-  type: number
-}
-
 /** Timing breakdown for a single worker render, in milliseconds. */
 export interface RenderTimes {
   /** libass raster time. */
@@ -511,224 +499,6 @@ export interface RenderTimes {
   /** Number of bitmaps in this frame. */
   bitmaps?: number
 }
-
-export interface RenderMessage {
-  target: 'render'
-  asyncRender: boolean
-  /** True when every RGBA plane is already flattened and planes never overlap. */
-  preblended?: boolean
-  /** True when the worker already applied the active YCbCr color matrix to dirty-rect pixels. */
-  colorConverted?: boolean
-  images: RenderImage[]
-  times: RenderTimes
-  width: number
-  height: number
-  colorSpace: string | null
-  canvasColorSpace?: 'srgb' | 'display-p3' | 'rec2020'
-  hdr?: boolean
-  requestId?: number
-  renderEpoch?: number
-  presentationId?: number
-}
-
-export type WorkerOutboundMessage =
-  | { target: 'ready' }
-  | { target: 'partial_ready' }
-  | { target: 'trackReady'; requestId?: number }
-  | { target: 'unbusy'; requestId?: number; renderEpoch?: number; presentationId?: number; painted?: boolean }
-  | { target: 'rawAssGpuFailed' }
-  | { target: 'error'; error: string }
-  | { target: 'addFont'; requestId: number; success: boolean; error?: string }
-  | { target: 'getLocalFont'; font: string }
-  | {
-      target: 'verifyColorSpace'
-      subtitleColorSpace: string | null
-      canvasColorSpace?: 'srgb' | 'display-p3' | 'rec2020'
-      hdr?: boolean
-    }
-  | { target: 'getEvents'; events: ASSEvent[] }
-  | { target: 'getEvents'; packed: true; count: number; ints: Int32Array; strBytes: Uint8Array }
-  | { target: 'getStyles'; styles: ASSStyle[]; time: number }
-  | { target: 'getStats'; stats: Partial<PerformanceStats> }
-  | { target: 'resetStats'; success: boolean }
-  | { target: 'getEventCount'; count: number }
-  | { target: 'getStyleCount'; count: number }
-  | { target: 'preloadTrack'; requestId: number; success: boolean; id?: number; error?: string }
-  | { target: 'activatePreloadedTrack'; requestId: number; success: boolean; id?: number; error?: string }
-  | { target: 'cues'; time: number; entered: CueEvent[]; exited: CueEvent[] }
-  | {
-      target: 'renderInfo'
-      time: number
-      cached: boolean
-      renderTimeMs: number
-      imageCount: number
-      framesDropped: number
-      pendingRenders: number
-    }
-  | { target: 'workerRenderer'; renderer: RendererType }
-  | { target: 'preparedFrame'; prepareId: number; renderEpoch?: number; time: number; failed: true }
-  | {
-      target: 'preparedFrame'
-      prepareId: number
-      renderEpoch?: number
-      time: number
-      width: number
-      height: number
-      bitmap: ImageBitmap
-    }
-  | { target: 'presentedFrame'; presentationId: number; renderEpoch?: number; frameIndex?: number }
-  | { target: 'streamingAck' }
-  | { target: 'rawAssDebug'; requestId?: number; [key: string]: unknown }
-  | RenderMessage
-
-export interface WorkerInitMessage {
-  target: 'init'
-  wasmUrl: string
-  glueUrl?: string
-  fallbackWasmUrl?: string
-  fallbackGlueUrl?: string
-  canvasColorSpace?: 'srgb' | 'display-p3' | 'rec2020'
-  hdr?: boolean
-  videoColorSpace?: WebYCbCrColorSpace | null
-  applyColorMatrixInWorker?: boolean
-  wasmSimd?: boolean
-  wasmThreads?: boolean
-  asyncRender: boolean
-  fullTrackWarmup: boolean
-  blockingFullTrackWarmup: boolean
-  fullTrackWarmupStep: number
-  adaptiveBlendLayouts: boolean
-  rawAssImageGpu: boolean
-  rawAssImageAtlas: boolean
-  rawAssImageWebGPU: boolean
-  onDemandRender: boolean
-  initialTime: number
-  initialIsPaused: boolean
-  initialPlaybackRate: number
-  initialTimeSnapshotAtMs: number
-  width: number
-  height: number
-  blendMode: 'js' | 'wasm'
-  subUrl?: string
-  subContent?: string | Uint8Array | ArrayBuffer | null
-  encryptedSubContent?: EncryptedSubtitleContent | null
-  fonts: FontBytes[]
-  availableFonts: Record<string, FontFamilySource>
-  fallbackFonts: string[]
-  lazyFonts: boolean
-  debug: boolean
-  targetFps: number
-  renderAhead: number
-  adaptiveTiming: boolean
-  frameTimelineMode: boolean
-  cueTracking?: boolean
-  dropAllAnimations?: boolean
-  dropAllBlur?: boolean
-  clampPos?: boolean
-  libassMemoryLimit?: number
-  libassGlyphLimit?: number
-  useLocalFonts: boolean
-  maxSubtitleBytes?: number
-  useFontconfigProvider: boolean
-  hasBitmapBug: boolean
-}
-
-export type WorkerInboundMessage =
-  | WorkerInitMessage
-  | {
-      target: 'offscreenCanvas'
-      rawAssImageGpu?: boolean
-      rawAssImageWebGPU?: boolean
-      canvasColorSpace?: 'srgb' | 'display-p3' | 'rec2020'
-      hdr?: boolean
-      transferable: [OffscreenCanvas]
-    }
-  | { target: 'detachOffscreen' }
-  | { target: 'canvas'; width: number; height: number; videoWidth: number; videoHeight: number; force?: boolean }
-  | {
-      target: 'video'
-      currentTime?: number
-      isPaused?: boolean
-      rate?: number
-      renderAhead?: number
-      colorSpace?: string | null
-      canvasColorSpace?: 'srgb' | 'display-p3' | 'rec2020'
-      hdr?: boolean
-    }
-  | { target: 'setTrack'; content: string | Uint8Array | ArrayBuffer }
-  | { target: 'setEncryptedTrack'; content: EncryptedSubtitleContent }
-  | { target: 'setTrackByUrl'; url: string }
-  | { target: 'freeTrack' }
-  | { target: 'initStreamingTrack'; options: StreamingTrackOptions }
-  | { target: 'appendSubtitleData'; content: string | Uint8Array | ArrayBuffer }
-  | {
-      target: 'appendSubtitleChunk'
-      content: string | Uint8Array | ArrayBuffer
-      start: number
-      duration: number
-    }
-  | { target: 'appendEvents'; events: Partial<ASSEvent>[] }
-  | { target: 'flushEvents' }
-  | { target: 'pruneEvents'; before: number }
-  | { target: 'configurePrune'; delay: number }
-  | { target: 'preloadTrack'; requestId: number; source: PreloadTrackSource }
-  | { target: 'activatePreloadedTrack'; requestId: number; id?: number }
-  | {
-      target: 'demand'
-      time: number
-      force?: boolean
-      requestId?: number
-      renderEpoch?: number
-      presentationId?: number
-    }
-  | { target: 'prepare'; time: number; prepareId: number; renderEpoch: number; force?: boolean }
-  | { target: 'presentation'; presentationId: number; time?: number }
-  | {
-      target: 'presentFrame'
-      bitmap: ImageBitmap
-      presentationId: number
-      renderEpoch?: number
-      frameIndex?: number
-    }
-  | { target: 'frameTimelineMode'; enabled: boolean }
-  | { target: 'recycleBuffer'; buffer?: ArrayBuffer; buffers?: ArrayBuffer[] }
-  | { target: 'destroy' }
-  | { target: 'addFont'; font: string | Uint8Array; requestId: number }
-  | { target: 'localFontResult'; font: string; success: boolean }
-  | { target: 'defaultFont'; font: string }
-  | { target: 'createEvent'; event: Partial<ASSEvent> }
-  | { target: 'setEvent'; event: Partial<ASSEvent>; index: number }
-  | { target: 'removeEvent'; index: number }
-  | { target: 'getEvents' }
-  | { target: 'createStyle'; style: Partial<ASSStyle> }
-  | { target: 'setStyle'; style: Partial<ASSStyle>; index: number }
-  | { target: 'removeStyle'; index: number }
-  | { target: 'getStyles' }
-  | { target: 'styleOverride'; style: Partial<ASSStyle> }
-  | { target: 'disableStyleOverride' }
-  | { target: 'getStats' }
-  | { target: 'resetStats' }
-  | { target: 'getEventCount' }
-  | { target: 'getStyleCount' }
-  | {
-      target: 'getColorSpace'
-      videoColorSpace?: WebYCbCrColorSpace | null
-      applyColorMatrixInWorker?: boolean
-    }
-  | { target: 'colorMatrix'; matrix: readonly [number, number, number, number, number, number, number, number, number] | null }
-  | { target: 'setDebug'; debug: boolean }
-  | { target: 'setAsyncRender'; value: boolean }
-  | {
-      target: 'rawAssDebug'
-      action: 'configure' | 'capture' | 'render' | 'loseContext' | 'restoreContext' | 'stats'
-      requestId?: number
-      atlas?: boolean
-      atlasMaxSize?: number
-      forceStaging?: boolean
-      time?: number
-      force?: boolean
-      stalePresentation?: boolean
-    }
 
 /** Metadata passed to `HTMLVideoElement.requestVideoFrameCallback`. */
 export interface VideoFrameCallbackMetadata {
@@ -785,7 +555,7 @@ export interface AkariSubModule extends EmscriptenModule {
     videoHeight: number
   ) => void
   _akarisub_add_font: (handle: number, namePtr: number, dataPtr: number, size: number) => number
-  _akarisub_add_font_file?: (
+  _akarisub_add_font_file: (
     handle: number,
     namePtr: number,
     dirPathPtr: number,

@@ -3,7 +3,6 @@ import type { EncryptedSubtitleContent } from './types'
 
 /** Version byte of chunked payloads whose AAD binds key ID, chunk index and chunk count. */
 export const ENCRYPTED_VERSION = 3
-export const ENCRYPTED_CHUNK_VERSION = ENCRYPTED_VERSION
 export const ENCRYPTED_KEY_ID_SIZE = 8
 export const ENCRYPTED_NONCE_SIZE = 12
 export const ENCRYPTED_TAG_SIZE = 16

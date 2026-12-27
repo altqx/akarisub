@@ -14,9 +14,7 @@ import {
   presentedFrameIndex,
   isStalePresentation,
   resolvePresentationMediaTime,
-  selectRenderMediaTime,
   snapToSubtitleTimeline,
-  snapToFrameTimeline,
   subtitleTimeForFrame,
   updateTimingCompensation
 } from '../src/ts/timing'
@@ -85,11 +83,11 @@ describe('subtitle timing compensation', () => {
   test('snaps predicted presentation time to the encoded frame still being presented', () => {
     const timeline = new Float64Array([0, 0.041708, 0.083417])
     expect(frameIndexAtOrAfter(timeline, 0.02)).toBe(1)
-    expect(snapToFrameTimeline(timeline, 0.005)).toBe(0)
-    expect(snapToFrameTimeline(timeline, 0.02)).toBe(0)
-    expect(snapToFrameTimeline(timeline, 0.0416)).toBe(0)
-    expect(snapToFrameTimeline(timeline, 0.041708)).toBeCloseTo(0.041708)
-    expect(snapToFrameTimeline(timeline, 1)).toBeCloseTo(0.083417)
+    expect(snapToSubtitleTimeline(timeline, 0.005)).toBe(0)
+    expect(snapToSubtitleTimeline(timeline, 0.02)).toBe(0)
+    expect(snapToSubtitleTimeline(timeline, 0.0416)).toBe(0)
+    expect(snapToSubtitleTimeline(timeline, 0.041708)).toBeCloseTo(0.041708)
+    expect(snapToSubtitleTimeline(timeline, 1)).toBeCloseTo(0.083417)
     expect(nearestFrameIndex(timeline, 0.039)).toBe(1)
     expect(nearestFrameIndex(timeline, 0.06)).toBe(1)
     expect(presentedFrameIndex(timeline, 0.02)).toBe(0)
@@ -148,8 +146,10 @@ describe('subtitle timing compensation', () => {
 
   test('does not extrapolate an exact timeline callback into future frames', () => {
     const timeline = new Float64Array([0, 0.041708, 0.083417, 0.125125, 0.166833])
-    expect(selectRenderMediaTime(timeline, 0.041708, 0.166833, false)).toBeCloseTo(0.041708)
-    expect(selectRenderMediaTime(timeline, 0.041708, 0.166833, true)).toBeCloseTo(0.041708)
+    expect(presentedFrameIndex(timeline, 0.041708)).toBe(1)
+    expect(snapToSubtitleTimeline(timeline, 0.041708)).toBeCloseTo(0.041708)
+    expect(presentedFrameIndex(timeline, 0.083)).toBe(1)
+    expect(snapToSubtitleTimeline(timeline, 0.083)).toBeCloseTo(0.041708)
   })
 
   test('maps a DTS-normalized browser frame back to the PTS-normalized subtitle clock', () => {
@@ -161,7 +161,7 @@ describe('subtitle timing compensation', () => {
     expect(snapToSubtitleTimeline(timeline, 0.083422)).toBe(0)
     expect(snapToSubtitleTimeline(timeline, 0.125133)).toBeCloseTo(0.041711)
     expect(subtitleTimeForFrame(timeline, 2)).toBeCloseTo(0.083422)
-    expect(selectRenderMediaTime(timeline, 0.166844, 0.2, false)).toBeCloseTo(0.083422)
+    expect(snapToSubtitleTimeline(timeline, 0.166844)).toBeCloseTo(0.083422)
 
     const normalized = normalizeFrameTimeline(timeline)
     expect(normalized.mediaTimeOrigin).toBe(1.4)

@@ -176,10 +176,7 @@ export class TrackLifecycle {
 
   private waitForFonts(signal: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
-      const abort = () => {
-        signal.removeEventListener('abort', abort)
-        reject(canceled())
-      }
+      const abort = () => reject(canceled())
       if (signal.aborted) {
         abort()
         return

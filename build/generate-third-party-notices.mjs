@@ -9,7 +9,6 @@ import {
   writeFileSync
 } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -70,8 +69,7 @@ const runtimeComponents = [
     version: '',
     license: 'OFL-1.1',
     use: 'Bundled fallback font asset used by default renderer options.',
-    licenseFile: 'third_party/liberation-fonts/LICENSE',
-    displayLicenseFile: 'third_party/liberation-fonts/LICENSE'
+    licenseFile: 'third_party/liberation-fonts/LICENSE'
   },
   {
     name: 'Emscripten runtime',
@@ -80,7 +78,6 @@ const runtimeComponents = [
     use: 'Generated JavaScript runtime wrapper used by the WebAssembly worker.',
     version: readMiseToolVersion('emsdk'),
     licenseFile: 'third_party/emscripten/LICENSE',
-    displayLicenseFile: 'third_party/emscripten/LICENSE',
     normalizedLicenseSha256: '55009efbae65cad4741da6d66d859a4ad471db7b513d4e8451272b0b49e87e20'
   }
 ]
@@ -93,7 +90,6 @@ function main() {
     addNoticeSource(
       component.name,
       component.licenseFile,
-      component.displayLicenseFile,
       component.normalizedLicenseSha256
     )
 
@@ -113,7 +109,6 @@ function main() {
     addNoticeSource(
       `${pkg.name} npm package`,
       licenseFile,
-      metadata.displayLicenseFile,
       undefined,
       !metadata.inheritedLicense
     )
@@ -186,18 +181,17 @@ function renderNotice(runtimeRows, packageRows) {
   return lines.join('\n').replace(/\n+$/, '\n')
 }
 
-function addNoticeSource(title, licenseFile, displayLicenseFile, normalizedSha256, isPrimary = true) {
+function addNoticeSource(title, licenseFile, normalizedSha256, isPrimary = true) {
   if (!licenseFile) {
     noticeSources.set(`missing:${title}`, {
       titles: [title],
       primaryTitles: isPrimary ? [title] : [],
-      displayPath: displayLicenseFile,
       content: ''
     })
     return
   }
 
-  const absolute = isAbsolute(licenseFile) ? licenseFile : join(root, licenseFile)
+  const absolute = resolve(root, licenseFile)
   const key = absolute
   const existing = noticeSources.get(key)
   if (existing) {
@@ -206,13 +200,14 @@ function addNoticeSource(title, licenseFile, displayLicenseFile, normalizedSha25
     return
   }
 
+  const displayPath = relativeToRoot(absolute)
   const content = existsSync(absolute) ? normalize(readFileSync(absolute, 'utf8')) : ''
   if (normalizedSha256) {
-    if (!content) throw new Error(`Required license text is missing: ${relativeToRoot(absolute)}`)
+    if (!content) throw new Error(`Required license text is missing: ${displayPath}`)
     const digest = createHash('sha256').update(content).digest('hex')
     if (digest !== normalizedSha256) {
       throw new Error(
-        `License text digest mismatch for ${relativeToRoot(absolute)}: expected ${normalizedSha256}, got ${digest}`
+        `License text digest mismatch for ${displayPath}: expected ${normalizedSha256}, got ${digest}`
       )
     }
   }
@@ -220,7 +215,7 @@ function addNoticeSource(title, licenseFile, displayLicenseFile, normalizedSha25
   noticeSources.set(key, {
     titles: [title],
     primaryTitles: isPrimary ? [title] : [],
-    displayPath: displayLicenseFile ?? relativeToRoot(absolute),
+    displayPath,
     content
   })
 }
@@ -279,8 +274,7 @@ function readPackageMetadata(name) {
     return {
       packageJson,
       source: packageSource(packageJson),
-      licenseFile: findPackageLicenseFile(directory),
-      displayLicenseFile: relativeToRoot(findPackageLicenseFile(directory))
+      licenseFile: findPackageLicenseFile(directory)
     }
   }
 
@@ -297,7 +291,6 @@ function readPackageMetadata(name) {
       fallbackLicense: 'Apache-2.0',
       source: packageSource(packageJson),
       licenseFile: findPackageLicenseFile(parent),
-      displayLicenseFile: relativeToRoot(findPackageLicenseFile(parent)),
       inheritedLicense: true,
       note: 'Optional platform package declared by typescript in bun.lock.'
     }
@@ -331,14 +324,10 @@ function packageSource(packageJson) {
 }
 
 function gitDescribe(source) {
-  try {
-    return execFileSync('git', ['-C', join(root, source), 'describe', '--tags', '--always', '--dirty'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore']
-    }).trim()
-  } catch {
-    return ''
-  }
+  return execFileSync('git', ['-C', join(root, source), 'describe', '--tags', '--always', '--dirty'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  }).trim()
 }
 
 function readMiseToolVersion(tool) {
@@ -351,8 +340,6 @@ function readMiseToolVersion(tool) {
 }
 
 function relativeToRoot(path) {
-  if (!path) return ''
-  if (!isAbsolute(path)) return path.replaceAll('\\', '/')
   const rel = relative(root, path)
   if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
     return path

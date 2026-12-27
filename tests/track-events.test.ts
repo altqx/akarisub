@@ -3,7 +3,6 @@ import AkariSub from '../src/ts/akarisub'
 import {
   classifyPerformanceWarnings,
   diffActiveCues,
-  isCueActiveAt,
   parsePreloadTrackSource,
   resolveCueTracking,
   SLOW_FRAME_MS,
@@ -60,13 +59,6 @@ describe('libass cue timestamps', () => {
     expect(toLibassTimestampMs(1.001)).toBe(1001)
     expect(toLibassTimestampMs(1.0016)).toBe(1001)
     expect(toLibassTimestampMs(0)).toBe(0)
-  })
-
-  test('uses libass Start <= now < Start + Duration boundaries', () => {
-    expect(isCueActiveAt(1000, 500, 1000)).toBe(true)
-    expect(isCueActiveAt(1000, 500, 1499)).toBe(true)
-    expect(isCueActiveAt(1000, 500, 1500)).toBe(false)
-    expect(isCueActiveAt(1000, 500, 999)).toBe(false)
   })
 })
 
@@ -202,7 +194,6 @@ describe('AkariSub track swap and callbacks', () => {
       _preloadedTrackId: 4,
       _ctx: { filter: 'url("#f")' },
       _bumpRenderEpoch: () => calls.push('bump'),
-      _reAttachOffscreen: () => calls.push('reattach'),
       _syncVideoClock: () => calls.push('sync'),
       _fetchFromWorker: async (message: Record<string, unknown>) => {
         calls.push(`activate:${String(message.id)}`)
@@ -222,46 +213,10 @@ describe('AkariSub track swap and callbacks', () => {
 
     resolveResponse({ success: true, id: 4 })
     await expect(activation).resolves.toEqual({ id: 4 })
-    expect(calls).toEqual(['bump', 'activate:4', 'sync', 'reattach'])
+    expect(calls).toEqual(['bump', 'activate:4', 'sync'])
     expect(renderer._preloadedTrackId).toBe(null)
     expect(renderer._ctx?.filter).toBe('none')
     expect(events.count('trackReady')).toBe(0)
-    expect(renderer._pendingWorkerRejectors.size).toBe(0)
-    expect(renderer._pendingTrackReadyWaiters.size).toBe(0)
-  })
-
-  test('activatePreloadedTrack resynchronizes only when offscreen reattachment replaces the canvas', async () => {
-    const renderer = Object.create(AkariSub.prototype) as any
-    const calls: string[] = []
-    installEventTargetMock(renderer)
-
-    Object.assign(renderer, {
-      _destroyed: false,
-      _workerReady: true,
-      _loaded: Promise.resolve(),
-      _destroyedSignal: new Promise<void>(() => {}),
-      _pendingWorkerRejectors: new Set(),
-      _pendingTrackReadyWaiters: new Map(),
-      _nextTrackRequestId: 5,
-      _preloadedTrackId: 6,
-      _offscreenRender: true,
-      _ctx: { filter: 'url("#f")' },
-      _onDemandRender: false,
-      _bumpRenderEpoch: () => calls.push('bump'),
-      _reAttachOffscreen: () => {
-        calls.push('reattach')
-        renderer._ctx = false
-      },
-      _syncVideoClock: () => calls.push('sync'),
-      _fetchFromWorker: async (message: Record<string, unknown>) => {
-        calls.push(`activate:${String(message.id)}`)
-        renderer._trackReady({ requestId: message.requestId })
-        return { success: true, id: message.id }
-      }
-    })
-
-    await expect(renderer.activatePreloadedTrack()).resolves.toEqual({ id: 6 })
-    expect(calls).toEqual(['bump', 'activate:6', 'sync', 'reattach', 'sync'])
     expect(renderer._pendingWorkerRejectors.size).toBe(0)
     expect(renderer._pendingTrackReadyWaiters.size).toBe(0)
   })
@@ -289,11 +244,6 @@ describe('AkariSub track swap and callbacks', () => {
       _onDemandRender: false,
       _bumpRenderEpoch: () => calls.push('bump'),
       _applyGpuColorManagement: () => calls.push('color'),
-      _detachOffscreen: () => {
-        calls.push('detach')
-        renderer._ctx = { filter: 'none' }
-      },
-      _reAttachOffscreen: () => calls.push('reattach'),
       _syncVideoClock: () => calls.push('sync'),
       _fetchFromWorker: async (message: Record<string, unknown>) => {
         renderer._verifyColorSpace({ subtitleColorSpace: 'BT709', videoColorSpace: 'BT601' })
@@ -330,7 +280,6 @@ describe('AkariSub track swap and callbacks', () => {
       _video: { paused: true, currentTime: 0, playbackRate: 1 },
       busy: true,
       _bumpRenderEpoch: () => {},
-      _reAttachOffscreen: () => {},
       _syncVideoClock: () => {},
       _currentExactFrameMediaTime: () => 0,
       _primePreparedFrames: () => {},
@@ -381,7 +330,6 @@ describe('AkariSub track swap and callbacks', () => {
       _video: { paused: true, currentTime: 0, playbackRate: 1 },
       busy: true,
       _bumpRenderEpoch: () => {},
-      _reAttachOffscreen: () => {},
       _syncVideoClock: () => {},
       _currentExactFrameMediaTime: () => 0,
       _primePreparedFrames: () => {},
@@ -427,7 +375,6 @@ describe('AkariSub track swap and callbacks', () => {
       _preloadedTrackId: 12,
       _ctx: null,
       _bumpRenderEpoch: () => {},
-      _reAttachOffscreen: () => {},
       _syncVideoClock: () => {},
       _fetchFromWorker: async (message: Record<string, unknown>) => {
         requestId = Number(message.requestId)
@@ -492,7 +439,6 @@ describe('AkariSub track swap and callbacks', () => {
       _preloadedTrackId: 22,
       _ctx: null,
       _bumpRenderEpoch: () => {},
-      _reAttachOffscreen: () => {},
       _syncVideoClock: () => {},
       _fetchFromWorker: async (message: Record<string, unknown>) => ({ success: true, id: message.id })
     })
@@ -513,7 +459,6 @@ describe('AkariSub track swap and callbacks', () => {
     const posted: Array<{ target: string; options?: unknown }> = []
     const renderer = Object.create(AkariSub.prototype) as AkariSub & {
       _bumpRenderEpoch: () => void
-      _reAttachOffscreen: () => void
       _ctx: { filter: string } | null
       sendMessage: (target: string, data?: Record<string, unknown>) => Promise<void>
     }
@@ -521,7 +466,6 @@ describe('AkariSub track swap and callbacks', () => {
     Object.assign(renderer, {
       _ctx: { filter: 'url("#f")' },
       _bumpRenderEpoch: () => {},
-      _reAttachOffscreen: () => {},
       sendMessage: async (target: string, data?: Record<string, unknown>) => {
         posted.push({ target, options: data?.options })
       }

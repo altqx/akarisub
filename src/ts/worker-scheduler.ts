@@ -10,7 +10,7 @@ export interface WorkerRenderSchedulerOptions {
   isOnDemand: () => boolean
   hasForcedRender: () => boolean
   canRenderPaused: () => boolean
-  onRender: (force: boolean | number) => void
+  onRender: () => void
   scheduleTimer?: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>
   clearTimer?: (id: ReturnType<typeof setTimeout>) => void
 }
@@ -18,8 +18,7 @@ export interface WorkerRenderSchedulerOptions {
 export interface WorkerRenderScheduler {
   readonly hasActiveRaf: boolean
   readonly hasPendingPausedRender: boolean
-  onAnimationFrame: (timestamp?: number) => void
-  renderLoop: (force?: boolean | number) => void
+  renderLoop: () => void
   scheduleRaf: () => void
   cancelRaf: () => void
   schedulePausedRender: () => void
@@ -66,35 +65,32 @@ export const createWorkerRenderScheduler = (options: WorkerRenderSchedulerOption
     }
   }
 
-  // Wrapper around renderLoop so requestAnimationFrame's DOMHighResTimeStamp
-  // argument is never forwarded as a truthy `force` flag.
   const onAnimationFrame = (_timestamp?: number): void => {
     rafId = null
     if (options.isPaused() || options.isOnDemand()) return
 
     if (options.usingNativeRaf && !options.hasForcedRender()) {
       const rawFps = options.getTargetFps()
-      if (Number.isFinite(rawFps) && rawFps > 0) {
-        const fps = Math.min(1000, rawFps)
-        const step = 1000 / fps
-        const margin = Math.min(2, step * 0.25)
-        const now = options.nowMs()
-        if (nextNativeRafRenderAt > 0 && nextNativeRafRenderAt - now <= step * 2 && now + margin < nextNativeRafRenderAt) {
-          rafId = options.requestAnimationFrame(onAnimationFrame)
-          return
-        }
+      if (
+        Number.isFinite(rawFps) &&
+        rawFps > 0 &&
+        nextNativeRafRenderAt > 0 &&
+        advanceRafSchedule(nextNativeRafRenderAt, options.nowMs(), rawFps) === nextNativeRafRenderAt
+      ) {
+        rafId = options.requestAnimationFrame(onAnimationFrame)
+        return
       }
     }
 
-    renderLoop(false)
+    renderLoop()
   }
 
-  const renderLoop = (force?: boolean | number): void => {
+  const renderLoop = (): void => {
     rafId = null
     if (options.usingNativeRaf && !options.isPaused()) {
       nextNativeRafRenderAt = advanceRafSchedule(nextNativeRafRenderAt, options.nowMs(), options.getTargetFps())
     }
-    options.onRender(force ?? false)
+    options.onRender()
     if (!options.isPaused() && !options.isOnDemand()) {
       rafId = options.requestAnimationFrame(onAnimationFrame)
     }
@@ -110,7 +106,7 @@ export const createWorkerRenderScheduler = (options: WorkerRenderSchedulerOption
     clearTimer(pausedRenderTimer)
     pausedRenderTimer = null
     if (!options.isPaused() || options.isOnDemand() || !options.canRenderPaused()) return false
-    renderLoop(false)
+    renderLoop()
     return true
   }
 
@@ -119,7 +115,7 @@ export const createWorkerRenderScheduler = (options: WorkerRenderSchedulerOption
     pausedRenderTimer = scheduleTimer(() => {
       pausedRenderTimer = null
       if (!options.isPaused() || options.isOnDemand() || !options.canRenderPaused()) return
-      renderLoop(false)
+      renderLoop()
     }, 0)
   }
 
@@ -130,7 +126,6 @@ export const createWorkerRenderScheduler = (options: WorkerRenderSchedulerOption
     get hasPendingPausedRender() {
       return pausedRenderTimer !== null
     },
-    onAnimationFrame,
     renderLoop,
     scheduleRaf,
     cancelRaf,

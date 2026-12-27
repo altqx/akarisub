@@ -49,10 +49,6 @@ export class PreparedPresentation {
     private readonly compositorSwaps: boolean = true
   ) {}
 
-  private get _canvas(): HTMLCanvasElement {
-    return this.host.canvas()!
-  }
-
   hasActiveStages(): boolean {
     return (
       this._stagedCanvases.size > 0 ||
@@ -62,8 +58,7 @@ export class PreparedPresentation {
     )
   }
 
-  private _trackAnimation(element: HTMLCanvasElement, animation: Animation | null | undefined): void {
-    if (!animation) return
+  private _trackAnimation(element: HTMLCanvasElement, animation: Animation): void {
     let animations = this._elementAnimations.get(element)
     if (!animations) {
       animations = new Set()
@@ -101,7 +96,7 @@ export class PreparedPresentation {
   }
 
   private _setBaseOpacity(opacity: '0' | '1'): void {
-    const canvas = this._canvas
+    const canvas = this.host.canvas()
     if (!canvas) return
     if (this._baseOpacity === opacity && canvas.style.opacity === opacity) return
     canvas.style.opacity = opacity
@@ -174,13 +169,6 @@ export class PreparedPresentation {
     }
     this._stageFrames.set(stage, frame)
     if (!frame.committed || this._committedStage !== stage) {
-      for (const animation of frame.animations ?? []) {
-        try {
-          animation.finish()
-        } catch {
-          this._cancelTrackedAnimation(animation)
-        }
-      }
       this.commit(frame)
     }
     if (!this._destroyed && this._stagedCanvases.has(stage)) {
@@ -233,7 +221,8 @@ export class PreparedPresentation {
   }
 
   activateBase(presentedIndex?: number): void {
-    if (!this._canvas) return
+    const canvas = this.host.canvas()
+    if (!canvas) return
 
     if (
       this._stagedCanvases.size === 0 &&
@@ -242,7 +231,7 @@ export class PreparedPresentation {
       this._scheduledPreparedFrame === null &&
       this._elementAnimations.size === 0 &&
       this._baseOpacity === '1' &&
-      this._canvas.style.opacity === '1'
+      canvas.style.opacity === '1'
     ) {
       return
     }
@@ -262,7 +251,7 @@ export class PreparedPresentation {
       if (visibleIndex != null && visibleIndex > presentedIndex) return
     }
 
-    this._cancelElementAnimations(this._canvas)
+    this._cancelElementAnimations(canvas)
     this._setBaseOpacity('1')
     this._scheduledPreparedFrame = null
 
@@ -355,7 +344,7 @@ export class PreparedPresentation {
     frame.scheduled = false
     frame.committed = true
 
-    this._cancelElementAnimations(this._canvas)
+    this._cancelElementAnimations(this.host.canvas())
     this._setBaseOpacity('0')
     this._setStageOpacity(stage, '1')
     this._committedStage = stage
@@ -416,7 +405,8 @@ export class PreparedPresentation {
       fill: 'forwards'
     }
 
-    const hiddenLayers = [this._canvas, ...previousStages]
+    const baseCanvas = this.host.canvas()
+    const hiddenLayers = baseCanvas ? [baseCanvas, ...previousStages] : previousStages
     let showAnimation: Animation | null = null
     const hideAnimations: Animation[] = []
     try {
@@ -514,7 +504,7 @@ export class PreparedPresentation {
     this._stageFrameIndices.clear()
     this._stageDisplayTimes.clear()
     this._stageFrames.clear()
-    this._cancelElementAnimations(this._canvas)
+    this._cancelElementAnimations(this.host.canvas())
     if (preservedStage) {
       this._cancelElementAnimations(preservedStage)
       this._setStageOpacity(preservedStage, '1')

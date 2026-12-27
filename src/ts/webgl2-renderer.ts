@@ -134,7 +134,6 @@ export class WebGL2Renderer {
   private _lastCanvasWidth = 0
   private _lastCanvasHeight = 0
   private _initialized = false
-  private _initPromise: Promise<void> | null = null
 
   /** Invoked after the browser reports that the WebGL context was lost. */
   onContextLost?: () => void
@@ -167,15 +166,8 @@ export class WebGL2Renderer {
     this._instanceData = new Float32Array(MAX_IMAGES_PER_BATCH * 8)
   }
 
-  /** Compile shaders after {@linkcode setCanvas} is first called. */
+  /** Verify that a DOM WebGL2 context is available. Shaders are compiled when {@linkcode setCanvas} initializes the context. */
   async init(): Promise<void> {
-    if (this._initPromise) return this._initPromise
-    this._initPromise = this._checkSupport()
-    return this._initPromise
-  }
-
-  /** @internal */
-  private async _checkSupport(): Promise<void> {
     if (typeof document === 'undefined') throw new Error('WebGL2 requires a DOM environment')
     if (!isWebGL2Supported()) throw new Error('WebGL2 not supported')
   }
@@ -472,78 +464,21 @@ export class WebGL2Renderer {
     canvasWidth: number,
     canvasHeight: number
   ): boolean {
-    if (!this._gl || !this._initialized || this._gl.isContextLost()) return false
-    if (!(canvasWidth > 0) || !(canvasHeight > 0)) return false
-
-    if (this._canvas) {
-      this.updateSize(canvasWidth, canvasHeight)
-    } else if (canvasWidth !== this._lastCanvasWidth || canvasHeight !== this._lastCanvasHeight) {
-      this._gl.viewport(0, 0, canvasWidth, canvasHeight)
-      this._lastCanvasWidth = canvasWidth
-      this._lastCanvasHeight = canvasHeight
-    }
-
-    const len = images.length
-    if (len === 0) {
-      return this.clear()
-    }
-    if (!this._tryFinalizeProgram(true)) return false
-
-    let maxW = 0,
-      maxH = 0
-    for (let i = 0; i < len; i++) {
-      const { image } = images[i]
-      if (image.width > maxW) maxW = image.width
-      if (image.height > maxH) maxH = image.height
-    }
-
-    const layerCap = this._ensureTextureArray(maxW, maxH, Math.min(len, MAX_TEXTURE_ARRAY_LAYERS))
-    if (layerCap === 0) return false
-
-    const gl = this._gl
-    gl.clearColor(0, 0, 0, 0)
-    gl.clear(gl.COLOR_BUFFER_BIT)
-    gl.useProgram(this._program)
-    gl.uniform2f(this._resolutionLoc, canvasWidth, canvasHeight)
-    gl.uniform2i(this._texArraySizeLoc, this._texWidth, this._texHeight)
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this._texArray)
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
-
-    const instanceData = this._instanceData
-    let imageIndex = 0
-
-    while (imageIndex < len) {
-      let count = 0
-      while (imageIndex < len && count < layerCap) {
-        const img = images[imageIndex++]
-        const w = img.image.width,
-          h = img.image.height
-        if (w <= 0 || h <= 0) continue
-        gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, count, w, h, 1, gl.RGBA, gl.UNSIGNED_BYTE, img.image)
-        const off = count << 3
-        instanceData[off] = img.x
-        instanceData[off + 1] = img.y
-        instanceData[off + 2] = w
-        instanceData[off + 3] = h
-        instanceData[off + 4] = w
-        instanceData[off + 5] = h
-        instanceData[off + 6] = count
-        instanceData[off + 7] = 0
-        count++
-      }
-      if (count === 0) continue
-      gl.bindBuffer(gl.ARRAY_BUFFER, this._instanceBuffer)
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, instanceData, 0, count << 3)
-      gl.bindVertexArray(this._vao)
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count)
-      gl.bindVertexArray(null)
-    }
-    return !gl.isContextLost()
+    return this._render(images, canvasWidth, canvasHeight, false)
   }
 
   /** Composite {@linkcode RenderImage} planes onto the bound canvas. */
   render(images: RenderImage[], canvasWidth: number, canvasHeight: number): boolean {
+    return this._render(images, canvasWidth, canvasHeight, true)
+  }
+
+  /** @internal */
+  private _render(
+    images: readonly ({ image: ImageBitmap; x: number; y: number } | RenderImage)[],
+    canvasWidth: number,
+    canvasHeight: number,
+    useExplicitDims: boolean
+  ): boolean {
     if (!this._gl || !this._initialized || this._gl.isContextLost()) return false
     if (!(canvasWidth > 0) || !(canvasHeight > 0)) return false
 
@@ -564,7 +499,9 @@ export class WebGL2Renderer {
     let maxW = 0,
       maxH = 0
     for (let i = 0; i < len; i++) {
-      const { w, h } = images[i]
+      const img = images[i]
+      const w = useExplicitDims ? (img as RenderImage).w : (img.image as ImageBitmap).width
+      const h = useExplicitDims ? (img as RenderImage).h : (img.image as ImageBitmap).height
       if (w > maxW) maxW = w
       if (h > maxH) maxH = h
     }
@@ -589,18 +526,36 @@ export class WebGL2Renderer {
       let count = 0
       while (imageIndex < len && count < layerCap) {
         const img = images[imageIndex++]
-        const w = img.w,
-          h = img.h
+        const w = useExplicitDims ? (img as RenderImage).w : (img.image as ImageBitmap).width
+        const h = useExplicitDims ? (img as RenderImage).h : (img.image as ImageBitmap).height
         if (w <= 0 || h <= 0) continue
-        const imgData = img.image
-        if (typeof ImageBitmap !== 'undefined' && imgData instanceof ImageBitmap) {
-          gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, count, w, h, 1, gl.RGBA, gl.UNSIGNED_BYTE, imgData)
-        } else if (imgData instanceof ArrayBuffer || isArrayBufferView(imgData)) {
-          const uploadData = imgData instanceof ArrayBuffer ? new Uint8Array(imgData) : imgData
-          gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, count, w, h, 1, gl.RGBA, gl.UNSIGNED_BYTE, uploadData)
+
+        if (!useExplicitDims) {
+          gl.texSubImage3D(
+            gl.TEXTURE_2D_ARRAY,
+            0,
+            0,
+            0,
+            count,
+            w,
+            h,
+            1,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            img.image as ImageBitmap
+          )
         } else {
-          continue
+          const imgData = (img as RenderImage).image
+          if (typeof ImageBitmap !== 'undefined' && imgData instanceof ImageBitmap) {
+            gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, count, w, h, 1, gl.RGBA, gl.UNSIGNED_BYTE, imgData)
+          } else if (imgData instanceof ArrayBuffer || isArrayBufferView(imgData)) {
+            const uploadData = imgData instanceof ArrayBuffer ? new Uint8Array(imgData) : imgData
+            gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, count, w, h, 1, gl.RGBA, gl.UNSIGNED_BYTE, uploadData)
+          } else {
+            continue
+          }
         }
+
         const off = count << 3
         instanceData[off] = img.x
         instanceData[off + 1] = img.y
@@ -630,7 +585,7 @@ export class WebGL2Renderer {
     return !this._gl.isContextLost()
   }
 
-  /** True after {@linkcode init} has completed successfully. */
+  /** True while a WebGL2 context has been initialized via {@linkcode setCanvas} and has not been lost or failed to link. */
   get initialized(): boolean {
     return this._initialized
   }
@@ -643,6 +598,5 @@ export class WebGL2Renderer {
     this._lastCanvasWidth = 0
     this._lastCanvasHeight = 0
     this._canvas = null
-    this._initPromise = null
   }
 }

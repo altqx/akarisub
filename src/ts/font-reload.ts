@@ -20,10 +20,8 @@ export interface FontReloadScheduler {
 
 export const createFontReloadScheduler = (
   reload: () => void,
-  delayOrOptions: number | FontReloadSchedulerOptions = 16
+  options: FontReloadSchedulerOptions = {}
 ): FontReloadScheduler => {
-  const options: FontReloadSchedulerOptions =
-    typeof delayOrOptions === 'number' ? { delayMs: delayOrOptions } : delayOrOptions
   const delayMs = options.delayMs ?? 16
   const batchDelayMs = options.batchDelayMs ?? 250
   const isBatchActive = options.isBatchActive ?? (() => false)

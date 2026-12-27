@@ -6,14 +6,14 @@ import type {
   WebYCbCrColorSpace
 } from './types'
 import { normalizeFrameTimeline } from './timing'
-import { webYCbCrMap } from './utils'
+import { mapVideoMatrix } from './color-space'
 
 /** WebCodecs `VideoFrame.timestamp` is in microseconds. */
 export const VIDEO_FRAME_TIMESTAMP_SECONDS = 1e-6
 
 /** True when the WebCodecs `VideoFrame` constructor exists. */
 export function isWebCodecsVideoFrameSupported(): boolean {
-  return typeof globalThis !== 'undefined' && typeof (globalThis as { VideoFrame?: unknown }).VideoFrame === 'function'
+  return typeof (globalThis as { VideoFrame?: unknown }).VideoFrame === 'function'
 }
 
 /** True when `value` has the WebCodecs fields used as a subtitle clock. */
@@ -31,11 +31,8 @@ export const videoFrameMediaTime = (timestampUs: number): number => {
 }
 
 /** Map a VideoFrame color matrix onto the subtitle conversion tables, or `null`. */
-export const videoFrameColorSpace = (frame: Pick<VideoFrameLike, 'colorSpace'>): WebYCbCrColorSpace | null => {
-  const matrix = frame.colorSpace?.matrix
-  if (typeof matrix !== 'string') return null
-  return webYCbCrMap[matrix] ?? null
-}
+export const videoFrameColorSpace = (frame: Pick<VideoFrameLike, 'colorSpace'>): WebYCbCrColorSpace | null =>
+  mapVideoMatrix(frame.colorSpace?.matrix)
 
 /**
  * Build RVFC-shaped metadata from a decoded `VideoFrame`.
