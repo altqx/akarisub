@@ -874,7 +874,7 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
 
       if (needPrefixVerification) {
         const strongEtagChanged =
-          emittedStrongEtag !== null && (hasWeakEtag || (initialEtag !== null && initialEtag !== emittedStrongEtag))
+          emittedStrongEtag !== null && initialEtag !== null && !hasWeakEtag && initialEtag !== emittedStrongEtag
         const lastModChanged =
           emittedLastModified !== null && initialLastModified !== null && initialLastModified !== emittedLastModified
         const totalChanged =
@@ -1009,9 +1009,18 @@ export const fetchBoundedAsset = async (url: string, options: FetchBoundedAssetO
               resumeTotal === null || parsedRange?.total == null || parsedRange.total === resumeTotal
             const rangeMatches = parsedRange !== null && parsedRange.start === bytesRead
 
+            const etagConflicted =
+              initialEtag !== null && resumedEtag !== null && !resumedHasWeakEtag && resumedEtag !== initialEtag
+            const lastModConflicted =
+              initialLastModified !== null &&
+              resumedLastModified !== null &&
+              resumedLastModified !== initialLastModified
+            const totalConflicted =
+              resumeTotal !== null && parsedRange?.total != null && parsedRange.total !== resumeTotal
+
             if (!resumedIdentity || !rangeMatches || !etagMatches || !lastModMatches || !totalMatches) {
               await resumed.body?.cancel().catch(() => {})
-              if (options.onChunk && emittedOffset > 0 && (!etagMatches || !lastModMatches || !totalMatches)) {
+              if (options.onChunk && emittedOffset > 0 && (etagConflicted || lastModConflicted || totalConflicted)) {
                 throw new AssetVersionMismatchError(
                   `${label} changed during stream resume after emitting ${emittedOffset} bytes`
                 )

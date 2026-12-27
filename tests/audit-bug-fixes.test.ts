@@ -138,6 +138,73 @@ describe('Audit bug fixes regressions', () => {
     expect(emitted.every((chunk) => chunk.every((b) => b === 1))).toBe(true)
   })
 
+  test('fetchBoundedAsset resumes unchanged onChunk download via clean GET + prefix check when 206 omits validators', async () => {
+    const file = new Uint8Array(800)
+    for (let i = 0; i < file.length; i++) file[i] = (i * 31 + 7) & 0xff
+    const emitted: Uint8Array[] = []
+    let getCount = 0
+
+    await fetchBoundedAsset('https://cdn.example/omit-validator.ass', {
+      maxBytes: 4096,
+      timeoutMs: 1000,
+      collectBytes: false,
+      onChunk: (chunk) => {
+        emitted.push(chunk.slice())
+      },
+      fetchImpl: (async (_input, init) => {
+        const range = new Headers(init?.headers).get('range')
+        if (!range) {
+          getCount++
+          if (getCount === 1) {
+            return new Response(streamFromChunks([file.subarray(0, 400)], new TypeError('drop')), {
+              status: 200,
+              headers: {
+                'content-length': '800',
+                'accept-ranges': 'bytes',
+                etag: '"v1"',
+                'last-modified': 'Mon, 01 Jan 2024 00:00:00 GMT'
+              }
+            })
+          }
+          return new Response(streamFromChunks([file]), {
+            status: 200,
+            headers: { 'content-length': '800' }
+          })
+        }
+        // CDN 206 omits ETag and Last-Modified — unverifiable, not an explicit conflict
+        return new Response(streamFromChunks([file.subarray(400)]), {
+          status: 206,
+          headers: {
+            'content-length': '400',
+            'content-range': 'bytes 400-799/800'
+          }
+        })
+      }) as typeof fetch
+    })
+
+    const combined = new Uint8Array(emitted.reduce((n, c) => n + c.byteLength, 0))
+    let off = 0
+    for (const c of emitted) {
+      combined.set(c, off)
+      off += c.byteLength
+    }
+    expect(getCount).toBe(2)
+    expect(combined).toEqual(file)
+  })
+
+  test('fixPlayRes scales leading-dot decimal coordinates in vector clips (e.g. m .5 6)', () => {
+    const ass = [
+      '[Script Info]',
+      'PlayResX: 640',
+      'PlayResY: 360',
+      '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      'Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(1920,1080)\\clip(m .5 6 l -.5 12)}Hi'
+    ].join('\n')
+    const fixed = fixPlayRes(ass)
+    expect(fixed).toContain('\\clip(m 0.17 2 l -0.17 4)')
+  })
+
   test('B-003: _getSubtitleTransfers never transfers a sliced Uint8Array backing ArrayBuffer', () => {
     const shared = new ArrayBuffer(64)
     const slice = new Uint8Array(shared, 8, 16)

@@ -550,7 +550,8 @@ function formatValue(value: number, original?: string): string | number {
 const DIALOGUE_LINE_RE = /^[\t ]*Dialogue:/i
 const FORMAT_LINE_RE = /^[\t ]*Format:(.*)$/i
 const DRAWING_MODE_TAG_RE = /\\p(\d*)(?=[\\}\s]|$)/g
-const DRAWING_COORD_PAIR_RE = /(-?\d{1,16}(?:\.\d{1,16})?)\s{1,16}(-?\d{1,16}(?:\.\d{1,16})?)/g
+const DRAWING_COORD_PAIR_RE =
+  /(?<![\d.])(-?(?:\d{1,16}(?:\.\d{1,16})?|\.\d{1,16}))\s{1,16}(-?(?:\d{1,16}(?:\.\d{1,16})?|\.\d{1,16}))/g
 const VECTOR_CLIP_SCALE_PREFIX_RE = /^(\s{0,16}\d{1,16}\s{0,16},\s{0,16})([\s\S]*)$/
 
 function resolveDialogueTextStart(line: string, commasBeforeText: number): number {
