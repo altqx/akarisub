@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { withGlobals } from './helpers/media-mocks'
 import {
   WASM_PATHS,
@@ -272,6 +273,15 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
       }
     }
   )
+
+  test('the worker has room for every image that the native limit admits', () => {
+    const native = readFileSync(join(WASM_PATHS.rootDir, 'src/AkariSub.cpp'), 'utf8').match(/MAX_RENDER_IMAGES = (\d+);/)
+    const worker = readFileSync(join(WASM_PATHS.rootDir, 'src/ts/worker.ts'), 'utf8').match(
+      /RENDER_COLLECT_MAX_IMAGES = (\d+)/
+    )
+    expect(Number(native?.[1])).toBeGreaterThan(0)
+    expect(Number(worker?.[1])).toBeGreaterThanOrEqual(Number(native?.[1]))
+  })
 
   test.skipIf(!hasStWasm)('draws frames whose overlapping masks exceed the canvas many times', async () => {
     const loaded = await loadStWasmIsolated()
