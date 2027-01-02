@@ -434,7 +434,7 @@ interface AkariSubApi {
 let akariSubApi: AkariSubApi | null = null
 
 const MAX_POOLED_IMAGES = 128
-const RENDER_COLLECT_MAX_IMAGES = Math.max(MAX_POOLED_IMAGES, 4096)
+const RENDER_COLLECT_MAX_IMAGES = Math.max(MAX_POOLED_IMAGES, 8192)
 const PREWARM_MAX_IMAGES = RENDER_COLLECT_MAX_IMAGES
 const FULL_WARMUP_CAP_SECONDS = 30
 const FULL_WARMUP_STEP_SECONDS = 1
@@ -3146,7 +3146,9 @@ self.init = async (data: Record<string, any>): Promise<void> => {
     })
     requireApi().setLogLevel?.(akariSubHandle, debug ? 3 : 1)
     if (wasmThreads) {
-      requireApi().setBlendThreads?.(akariSubHandle, 4)
+      // Matches PTHREAD_POOL_SIZE in the Makefile: leave a core to the page
+      const cores = navigator.hardwareConcurrency || 4
+      requireApi().setBlendThreads?.(akariSubHandle, Math.max(2, Math.min(8, cores - 1)))
     }
 
     // Configure fallback list before any fonts are admitted (while Fontconfig is

@@ -39,8 +39,20 @@ AkariSub is a JS wrapper for <a href="https://github.com/libass/libass">libass</
 - **Cue Callbacks** - `onCueEnter`, `onCueExit`, `onRender`, `onRendererChange`, and `onPerformanceWarning` for overlays and analytics without polling `getEvents()`
 - **TypeScript Support** - Full TypeScript definitions and type safety
 - **HDR / Wide Color Gamut** - Matches Display P3 / Rec.2020 canvases and PQ/HLG video, with GPU shader and worker dirty-rect YCbCr conversion
-- **WASM SIMD + persistent pthreads** - ~2.7 MB `akarisub.wasm` with SIMD128 kernels; optional ~2.8 MB `akarisub-mt.wasm` runs a persistent pthread pool wired to `ass_set_frame_dispatch` (parallelizing libass composites, rasterization, `\clip`/`\iclip`, and region blending on `crossOriginIsolated` pages)
+- **WASM SIMD + persistent pthreads** - ~2.8 MB `akarisub.wasm` with SIMD128 kernels; optional ~3.0 MB `akarisub-mt.wasm` renders whole libass events in parallel, and blends in row bands, on up to 8 threads (one less than the CPU has) on `crossOriginIsolated` pages
 - **Updated Dependencies** - All dependencies updated, including our [`altqx/libass`](https://github.com/altqx/libass) fork rebased onto upstream `92538c3`
+
+## Performance Highlights (v2.0.3)
+
+Time libass and the compositor in the worker need per frame, mean at 1080p on a 20-thread Xeon E5-2695 v4, output identical to v2.0.2:
+
+| Track | v2.0.2 | v2.0.3 |
+| --- | --- | --- |
+| Karaoke typesetting, 670 masks per frame (`-mt`) | `64.4 ms` | **`9.4 ms`** |
+| Animated signs, 750 masks per frame (`-mt`) | `22.1 ms` | **`2.9 ms`** |
+| Frame by frame tracked signs with blur and clips, blended (`-mt`) | `56.3 ms` | **`10.8 ms`** |
+
+Frames with more than 32 million mask pixels, like heavy typesetting at 4K, are no longer left blank.
 
 ## Performance Highlights (v2.0.0)
 

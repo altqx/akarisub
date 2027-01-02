@@ -11,7 +11,8 @@ import {
   type LoadedWasm
 } from './helpers/wasm-harness'
 
-const CHROMIUM_BIN = '/usr/bin/chromium'
+const CHROMIUM_BIN =
+  ['/usr/bin/chromium', '/usr/bin/google-chrome'].find((path) => existsSync(path)) ?? '/usr/bin/chromium'
 
 const hasStWasm = hasBuiltWasm('st')
 const hasMtChromium = hasBuiltWasm('mt') && existsSync(CHROMIUM_BIN)
@@ -208,7 +209,19 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Tiny,,0,0,0,,{\\an7\\pos(20,20)}D0
 Dialogue: 0,0:00:01.00,0:00:02.00,Tiny,,0,0,0,,{\\an7\\pos(300,170)}D1
 Dialogue: 0,0:00:01.00,0:00:02.00,Tiny,,0,0,0,,{\\an7\\pos(590,330)}D2
 Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\an5\\pos(320,180)\\blur10\\1a&HFE&}FAINT
-Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\an5\\pos(320,180)\\blur10\\1a&HFE&}AFTER`
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\an5\\pos(320,180)\\blur10\\1a&HFE&}AFTER
+${Array.from(
+  { length: 60 },
+  (_, i) =>
+    `Dialogue: ${i % 3},0:00:04.00,0:00:05.00,Default,,0,0,0,,{\\an5\\pos(${40 + ((i * 97) % 560)},${30 + ((i * 53) % 300)})\\fs${20 + (i % 7) * 6}\\frz${i * 13}\\blur${i % 4}${i % 5 ? '' : '\\clip(m 0 0 l 640 0 320 360)'}}Event ${i}`
+).join('\n')}`
+
+// 24 full-screen layers are 50 MiPx of masks, as much as real 4K typesetting
+const HEAVY_OVERLAP_ASS = `${MIXED_AND_REUSE_ASS.slice(0, MIXED_AND_REUSE_ASS.indexOf('Dialogue:'))}${Array.from(
+  { length: 24 },
+  (_, i) =>
+    `Dialogue: ${i},0:00:00.00,0:00:01.00,Tiny,,0,0,0,,{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H0000FF&\\p1}m 0 0 l 640 0 640 360 0 360`
+).join('\n')}`
 
 describe('WASM renderBlendPart parity and MT dispatch safety', () => {
   test.skipIf(!hasStWasm)(
@@ -260,11 +273,28 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
     }
   )
 
+  test.skipIf(!hasStWasm)('draws frames whose overlapping masks exceed the canvas many times', async () => {
+    const loaded = await loadStWasmIsolated()
+    const handle = createWasmInstance(loaded, 1920, 1080)
+    const maxItems = 3 + 256 * 8
+    const outPtr = loaded.Module._malloc(maxItems * 4)
+    try {
+      loadTrackMem(loaded, handle, HEAVY_OVERLAP_ASS)
+      expect(loaded.Module._akarisub_render_raw_collect(handle, 0.5, 1, outPtr, maxItems)).toBe(24)
+      const { canvas } = renderBlendCanvas(loaded, handle, 0.5, 1920, 1080)
+      const center = (540 * 1920 + 960) * 4
+      expect(Array.from(canvas.subarray(center, center + 4))).toEqual([255, 0, 0, 255])
+    } finally {
+      loaded.Module._free(outPtr)
+      loaded.Module._akarisub_destroy(handle)
+    }
+  })
+
   test.skipIf(!hasMtChromium)(
     'safely toggles MT pool threads across raw, atlas, and blend renders with bit-exact parity',
     async () => {
       // If ST WASM is also built, compute reference blend hashes for cross-build parity.
-      let stExpectedHashes: { h05: number; h15: number } | null = null
+      let stExpectedHashes: { h05: number; h15: number; h45: number } | null = null
       if (hasStWasm) {
         const stLoaded = await loadStWasmIsolated()
         const stHandle = createWasmInstance(stLoaded, 640, 360)
@@ -273,7 +303,8 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
           stLoaded.Module._akarisub_set_adaptive_blend_layouts(stHandle, 1)
           stExpectedHashes = {
             h05: fnv1aHash(renderBlendCanvas(stLoaded, stHandle, 0.5, 640, 360).canvas),
-            h15: fnv1aHash(renderBlendCanvas(stLoaded, stHandle, 1.5, 640, 360).canvas)
+            h15: fnv1aHash(renderBlendCanvas(stLoaded, stHandle, 1.5, 640, 360).canvas),
+            h45: fnv1aHash(renderBlendCanvas(stLoaded, stHandle, 4.5, 640, 360).canvas)
           }
         } finally {
           stLoaded.Module._akarisub_destroy(stHandle)
@@ -349,13 +380,14 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
             const blendMax = 3 + 16 * 5;
             const blendOut = Module._malloc(blendMax * 4);
 
-            const seq = [4, 1, 2, 3, 4, 1, 4];
+            const seq = [4, 1, 2, 3, 8, 1, 4];
             const observed = [];
             const rawCounts = [];
             const atlasStatuses = [];
             const atlasInstances = [];
             const frames05 = [];
             const frames15 = [];
+            const frames45 = [];
             for (const tc of seq) {
               Module._akarisub_set_blend_threads(h, tc);
               observed.push(Module._akarisub_get_blend_threads(h));
@@ -366,6 +398,8 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
               atlasInstances.push(av[1]);
               frames05.push(hashBlend(Module, h, 0.5, 640, 360, blendOut, blendMax));
               frames15.push(hashBlend(Module, h, 1.5, 640, 360, blendOut, blendMax));
+              // enough events for libass to render them on all threads
+              frames45.push(hashBlend(Module, h, 4.5, 640, 360, blendOut, blendMax));
             }
             Module._akarisub_destroy(h);
             Module._free(rawOut);
@@ -382,7 +416,8 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
               atlasStatuses,
               atlasInstances,
               frames05,
-              frames15
+              frames15,
+              frames45
             });
           } catch (err) {
             self.postMessage({ ok: false, error: String(err && err.stack ? err.stack : err) });
@@ -485,10 +520,14 @@ describe('WASM renderBlendPart parity and MT dispatch safety', () => {
         expect(f05[0].hash).not.toBe(f15[0].hash)
         expect(f05.every((f) => f.hash === f05[0].hash && f.planes === f05[0].planes)).toBe(true)
         expect(f15.every((f) => f.hash === f15[0].hash && f.planes === f15[0].planes)).toBe(true)
+        const f45 = result.frames45 as Array<{ hash: number; planes: number; nonZeroAlpha: number }>
+        expect(f45[0].nonZeroAlpha).toBeGreaterThan(0)
+        expect(f45.every((f) => f.hash === f45[0].hash && f.planes === f45[0].planes)).toBe(true)
 
         if (stExpectedHashes) {
           expect(f05[0].hash).toBe(stExpectedHashes.h05)
           expect(f15[0].hash).toBe(stExpectedHashes.h15)
+          expect(f45[0].hash).toBe(stExpectedHashes.h45)
         }
       } finally {
         clearTimeout(timeoutId)

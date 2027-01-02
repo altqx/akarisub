@@ -16,7 +16,7 @@ Regenerate it with `bun run license:third-party` after dependency, submodule, fo
 | FriBidi | v1.0.18 (lib/fribidi) | LGPL-2.1-or-later | Compiled into the WebAssembly worker for bidirectional text support. |
 | fontconfig | 2.18.3 (lib/fontconfig) | HPND-style license with additional notices | Compiled into the WebAssembly worker for font fallback and matching. |
 | HarfBuzz | 14.5.1 (lib/harfbuzz) | Old MIT | Compiled into the WebAssembly worker for text shaping. |
-| libass | 0.17.5-163-ge575286 (lib/libass) | ISC | Compiled into the WebAssembly worker for ASS/SSA subtitle rendering. |
+| libass | 05ca341 (lib/libass) | ISC | Compiled into the WebAssembly worker for ASS/SSA subtitle rendering. |
 | Liberation Sans | assets/default.woff2 | OFL-1.1 | Bundled fallback font asset used by default renderer options. |
 | Emscripten runtime | 6.0.6 (pkg/akarisub.js) | MIT OR NCSA | Generated JavaScript runtime wrapper used by the WebAssembly worker. |
 

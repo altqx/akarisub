@@ -123,6 +123,29 @@ $(DIST_DIR)/lib/libharfbuzz.a: build/lib/freetype/build_hb/dist_hb/lib/libfreety
 	&& \
 	emmake make -j "$(AKARISUB_BUILD_JOBS)" install
 
+# libass shapes events on several threads in the pthread build, so HarfBuzz
+# needs its atomics and locks there.
+$(DIST_DIR)/lib/libharfbuzz-mt.a: build/lib/freetype/build_hb/dist_hb/lib/libfreetype.a build/lib/harfbuzz/configured
+	cd build/lib/harfbuzz && \
+	mkdir -p build_cmake_mt && \
+	cd build_cmake_mt && \
+	EM_PKG_CONFIG_PATH=$(PKG_CONFIG_PATH):$(BASE_DIR)build/lib/freetype/build_hb/dist_hb/lib/pkgconfig \
+	CFLAGS="-pthread $(CFLAGS)" \
+	CXXFLAGS="-pthread $(CFLAGS)" \
+	emcmake cmake -S ".." \
+		-DCMAKE_INSTALL_PREFIX="$(BASE_DIR)build/lib/harfbuzz/dist_mt" \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DFREETYPE_INCLUDE_DIRS="$(BASE_DIR)build/lib/freetype/build_hb/dist_hb/include/freetype2" \
+		-DFREETYPE_LIBRARY="$(BASE_DIR)build/lib/freetype/build_hb/dist_hb/lib/libfreetype.a" \
+		-DHB_HAVE_FREETYPE=ON \
+		-DHB_BUILD_TESTS=OFF \
+		-DHB_BUILD_UTILS=OFF \
+		-DHB_BUILD_SUBSET=OFF \
+	&& \
+	emmake make -j "$(AKARISUB_BUILD_JOBS)" install && \
+	mkdir -p "$(DIST_DIR)/lib" && \
+	cp "$(BASE_DIR)build/lib/harfbuzz/dist_mt/lib/libharfbuzz.a" "$@"
+
 $(DIST_DIR)/lib/libfreetype.a: $(DIST_DIR)/lib/libharfbuzz.a $(DIST_DIR)/lib/libbrotlidec.a
 	cd build/lib/freetype && \
 	EM_PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) \
@@ -253,16 +276,17 @@ LIBASS_COMMON_DEPS = \
 	$(DIST_DIR)/lib/libbrotlicommon.a \
 	$(DIST_DIR)/lib/libbrotlidec.a \
 	$(DIST_DIR)/lib/libfreetype.a \
-	$(DIST_DIR)/lib/libharfbuzz.a \
 	$(DIST_DIR)/lib/libexpat.a \
 	$(DIST_DIR)/lib/libfontconfig.a
 
 LIBASS_DEPS = \
 	$(LIBASS_COMMON_DEPS) \
+	$(DIST_DIR)/lib/libharfbuzz.a \
 	$(DIST_DIR)/lib/libass.a
 
 LIBASS_MT_DEPS = \
 	$(LIBASS_COMMON_DEPS) \
+	$(DIST_DIR)/lib/libharfbuzz-mt.a \
 	$(DIST_DIR)/lib/libass-mt.a
 
 dist: $(LIBASS_DEPS) $(LIBASS_MT_DEPS) pkg/$(WORKER_NAME).js pkg/$(WORKER_NAME)-mt.js
@@ -361,8 +385,9 @@ pkg/$(WORKER_NAME)-mt.js: src/AkariSub.cpp src/pre-worker.js src/post-worker.js 
 		--post-js src/post-worker.js \
 		-s ENVIRONMENT=worker \
 		-s EXIT_RUNTIME=0 \
+		-s MALLOC=mimalloc \
 		-s WASM_BIGINT=1 \
-		-s PTHREAD_POOL_SIZE=4 \
+		-s PTHREAD_POOL_SIZE="Math.max(1,Math.min(8,navigator.hardwareConcurrency-1)-1)" \
 		-s PTHREAD_POOL_SIZE_STRICT=0 \
 		-s ALLOW_MEMORY_GROWTH=1 \
 		-s MEMORY_GROWTH_GEOMETRIC_STEP=0.20 \
