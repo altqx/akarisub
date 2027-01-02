@@ -11,15 +11,15 @@ Regenerate it with `bun run license:third-party` after dependency, submodule, fo
 | Component | Version/source | License | Use |
 | --- | --- | --- | --- |
 | Brotli | go/brotli/v1.2.1 (lib/brotli) | MIT | Compiled into the WebAssembly worker for Brotli-compressed font data. |
-| Expat | R_2_9_0 (lib/expat) | MIT | Compiled into the WebAssembly worker as an XML parser dependency. |
-| FreeType | VER-2-14-2 (lib/freetype) | FreeType License | Compiled into the WebAssembly worker for font loading and rasterization. |
+| Expat | R_2_11_0 (lib/expat) | MIT | Compiled into the WebAssembly worker as an XML parser dependency. |
+| FreeType | VER-2-15-0 (lib/freetype) | FreeType License | Compiled into the WebAssembly worker for font loading and rasterization. |
 | FriBidi | v1.0.18 (lib/fribidi) | LGPL-2.1-or-later | Compiled into the WebAssembly worker for bidirectional text support. |
-| fontconfig | 2.18.3 (lib/fontconfig) | HPND-style license with additional notices | Compiled into the WebAssembly worker for font fallback and matching. |
-| HarfBuzz | 14.5.1 (lib/harfbuzz) | Old MIT | Compiled into the WebAssembly worker for text shaping. |
-| libass | 0.17.5-169-g020d874 (lib/libass) | ISC | Compiled into the WebAssembly worker for ASS/SSA subtitle rendering. |
+| fontconfig | 2.19.0 (lib/fontconfig) | HPND-style license with additional notices | Compiled into the WebAssembly worker for font fallback and matching. |
+| HarfBuzz | 15.2.0 (lib/harfbuzz) | Old MIT | Compiled into the WebAssembly worker for text shaping. |
+| libass | 0.17.5-176-g4c95a11 (lib/libass) | ISC | Compiled into the WebAssembly worker for ASS/SSA subtitle rendering. |
 | Liberation Sans | assets/default.woff2 | OFL-1.1 | Bundled fallback font asset used by default renderer options. |
-| Emscripten runtime | 6.0.6 (pkg/akarisub.js) | MIT OR NCSA | Generated JavaScript runtime wrapper used by the WebAssembly worker. |
-| mimalloc | Emscripten 6.0.6 (emscripten/system/lib/mimalloc) | MIT | Memory allocator of the pthread WebAssembly worker, linked from the Emscripten system libraries. |
+| Emscripten runtime | 7.0.5 (pkg/akarisub.js) | MIT OR NCSA | Generated JavaScript runtime wrapper used by the WebAssembly worker. |
+| mimalloc | Emscripten 7.0.5 (emscripten/system/lib/mimalloc) | MIT | Memory allocator of the pthread WebAssembly worker, linked from the Emscripten system libraries. |
 
 ## Bun/npm Packages
 

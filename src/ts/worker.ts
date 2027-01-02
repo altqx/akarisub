@@ -186,6 +186,7 @@ interface QueuedRender {
   renderEpoch?: number
   prepareId?: number
   presentationId?: number
+  speculative?: boolean
 }
 
 const MAX_QUEUED_RENDERS = 3
@@ -368,7 +369,8 @@ interface AkariSubApi {
   setLogLevel?: (handle: number, level: number) => void
   setDropAnimations: (handle: number, value: number) => void
   setAdaptiveBlendLayouts: (handle: number, value: number) => void
-  createTrackMem: (handle: number, contentPtr: number) => void
+  createTrackMem: (handle: number, contentPtr: number, size: number) => void
+  getStaticUntil?: (handle: number) => number
   removeTrack: (handle: number) => void
   newTrack: (handle: number) => void
   processData: (handle: number, dataPtr: number, size: number) => void
@@ -636,6 +638,8 @@ const invalidateEmptyWindow = (): void => {
 }
 
 const markNextRenderForced = (): void => {
+  // The page does not ask again for frames it believes to know
+  if (!forceNextRender) postMessage({ target: 'framesInvalid' })
   forceNextRender = true
   invalidateEmptyWindow()
 }
@@ -644,6 +648,15 @@ const consumeNextRenderForce = (): 0 | 1 => {
   if (!forceNextRender) return 0
   forceNextRender = false
   return 1
+}
+
+/** Time in ms until which the frame rendered for nowMs stays the same. */
+const frameValidUntil = (nowMs: number): number => {
+  const until =
+    lastFrameWasEmpty && emptyWindowValid && nowMs >= emptyWindowFromMs && nowMs < emptyWindowUntilMs
+      ? emptyWindowUntilMs
+      : 0
+  return Math.max(until, akariSubHandle ? (requireApi().getStaticUntil?.(akariSubHandle) ?? 0) : 0)
 }
 
 const computeEmptyWindow = (time: number, nowMs: number): boolean => {
@@ -793,59 +806,59 @@ const STYLE_STR_FIELDS: Record<string, number> = {
   FontName: 1
 }
 
-const allocString = (input: string): number => {
-  if (!_Module) return 0
+/** UTF-16 units per step of a string copy, and a buffer that holds any of them as UTF-8. */
+const STRING_CHUNK_UNITS = 64 * 1024
+let stringScratch: Uint8Array | null = null
+
+/**
+ * Copies a string into a new NUL-terminated WASM allocation.
+ * TextEncoder.encodeInto() rejects views of a shared heap (pthread builds), and
+ * encode() is several times slower than going through a private buffer.
+ */
+const allocString = (input: string): { ptr: number; size: number } => {
+  const none = { ptr: 0, size: 0 }
+  if (!_Module) return none
   const len = input.length
-  if (len === 0) {
-    const ptr = _Module._malloc(1)
-    if (!ptr) return 0
-    currentHeapU8()[ptr] = 0
-    return ptr
-  }
+  const scratch = (stringScratch ??= new Uint8Array(STRING_CHUNK_UNITS * 3))
 
-  // TextEncoder.encodeInto rejects SharedArrayBuffer-backed views (pthread builds).
-  const isSharedHeap = typeof SharedArrayBuffer !== 'undefined' && currentHeapBuffer() instanceof SharedArrayBuffer
-  if (isSharedHeap) {
-    const bytes = TEXT_ENCODER.encode(input)
-    const ptr = _Module._malloc(bytes.length + 1)
-    if (!ptr) return 0
+  if (len <= STRING_CHUNK_UNITS) {
+    const size = len === 0 ? 0 : TEXT_ENCODER.encodeInto(input, scratch).written
+    const ptr = _Module._malloc(size + 1)
+    if (!ptr) return none
     const heap = currentHeapU8()
-    heap.set(bytes, ptr)
-    heap[ptr + bytes.length] = 0
-    return ptr
+    if (size > 0) heap.set(scratch.subarray(0, size), ptr)
+    heap[ptr + size] = 0
+    return { ptr, size }
   }
 
-  // For small strings, 3x UTF-16 length always fits in one pass; for large
-  // strings (e.g. multi-MiB ASS files), size tightly to avoid permanently
-  // growing WASM linear memory by 3x and grow only if non-ASCII overflows.
-  const initialCap = len <= 65536 ? len * 3 : len + Math.min(len >>> 3, 2 * 1024 * 1024) + 16
-  const ptr = _Module._malloc(initialCap + 1)
-  if (!ptr) return 0
-
-  let heap = currentHeapU8()
-  const first = TEXT_ENCODER.encodeInto(input, heap.subarray(ptr, ptr + initialCap))
-  if (first.read === len) {
-    heap[ptr + first.written] = 0
-    return ptr
+  // Size large strings (e.g. multi-MiB ASS files) tightly, so that they do not
+  // grow WASM memory by 3x for good, and grow only if non-ASCII text overflows.
+  let capacity = len + Math.min(len >>> 3, 2 * 1024 * 1024) + 16
+  let ptr = _Module._malloc(capacity + 1)
+  if (!ptr) return none
+  let size = 0
+  for (let pos = 0; pos < len; ) {
+    let end = Math.min(len, pos + STRING_CHUNK_UNITS)
+    // keep surrogate pairs together
+    if (end < len && (input.charCodeAt(end - 1) & 0xfc00) === 0xd800) end--
+    const { written } = TEXT_ENCODER.encodeInto(input.slice(pos, end), scratch)
+    pos = end
+    if (size + written > capacity) {
+      capacity = size + written + (len - pos) * 3
+      const grown = _Module._malloc(capacity + 1)
+      if (!grown) {
+        _Module._free(ptr)
+        return none
+      }
+      currentHeapU8().copyWithin(grown, ptr, ptr + size)
+      _Module._free(ptr)
+      ptr = grown
+    }
+    currentHeapU8().set(written === scratch.length ? scratch : scratch.subarray(0, written), ptr + size)
+    size += written
   }
-
-  const remainingMax = (len - first.read) * 3
-  const finalCap = first.written + remainingMax
-  const grownPtr = _Module._malloc(finalCap + 1)
-  if (!grownPtr) {
-    _Module._free(ptr)
-    return 0
-  }
-
-  heap = currentHeapU8()
-  heap.copyWithin(grownPtr, ptr, ptr + first.written)
-  _Module._free(ptr)
-  const rest = TEXT_ENCODER.encodeInto(
-    input.slice(first.read),
-    heap.subarray(grownPtr + first.written, grownPtr + finalCap)
-  )
-  heap[grownPtr + first.written + rest.written] = 0
-  return grownPtr
+  currentHeapU8()[ptr + size] = 0
+  return { ptr, size }
 }
 
 const readCString = (ptr: number): string => {
@@ -864,10 +877,10 @@ const readCString = (ptr: number): string => {
   return TEXT_DECODER.decode(decodable)
 }
 
-const withCString = <T>(input: string, callback: (ptr: number) => T): T => {
-  const ptr = allocString(input)
+const withCString = <T>(input: string, callback: (ptr: number, size: number) => T): T => {
+  const { ptr, size } = allocString(input)
   try {
-    return callback(ptr)
+    return callback(ptr, size)
   } finally {
     if (ptr && _Module) _Module._free(ptr)
   }
@@ -919,7 +932,7 @@ const createTrackFromBytes = (content: Uint8Array, sensitive: boolean = false): 
   withCBytes(
     content,
     (contentPtr) => {
-      api.createTrackMem(handle, contentPtr)
+      api.createTrackMem(handle, contentPtr, content.length)
     },
     sensitive
   )
@@ -929,8 +942,8 @@ const createTrackFromString = (content: string): void => {
   const api = requireApi()
   const handle = requireHandle()
   overrideStyleIndex = -1
-  withCString(content, (contentPtr) => {
-    api.createTrackMem(handle, contentPtr)
+  withCString(content, (contentPtr, size) => {
+    api.createTrackMem(handle, contentPtr, size)
   })
 }
 
@@ -1984,7 +1997,15 @@ const flushQueuedRender = (): void => {
 
   const next = queuedRenders.shift()
   if (!next) return
-  render(next.time, next.force, next.requestId, next.renderEpoch, next.prepareId, next.presentationId)
+  render(
+    next.time,
+    next.force,
+    next.requestId,
+    next.renderEpoch,
+    next.prepareId,
+    next.presentationId,
+    next.speculative
+  )
 }
 
 const postRenderInfo = (time: number, cached: boolean): void => {
@@ -2027,10 +2048,11 @@ const render = (
   requestId?: number,
   renderEpoch?: number,
   prepareId?: number,
-  presentationId?: number
+  presentationId?: number,
+  speculative?: boolean
 ): void => {
   if (renderInFlight) {
-    const queuedItem: QueuedRender = { time, force: force ? 1 : 0, requestId, renderEpoch, prepareId, presentationId }
+    const queuedItem: QueuedRender = { time, force: force ? 1 : 0, requestId, renderEpoch, prepareId, presentationId, speculative }
 
     if (queuedItem.force) {
       clearQueuedRenders()
@@ -2080,7 +2102,8 @@ const render = (
     force = 1
   }
 
-  if (prepareId == null) {
+  // Render events and cues of a frame rendered ahead follow when it is shown
+  if (prepareId == null && !speculative) {
     demandRenderTime = time
   }
 
@@ -2104,9 +2127,9 @@ const render = (
   ) {
     metrics.cacheHits++
     if (prepareId == null) {
-      postRenderInfo(time, true)
+      if (!speculative) postRenderInfo(time, true)
       demandRenderTime = undefined
-      postMessage({ target: 'unbusy', requestId, renderEpoch })
+      postMessage({ target: 'unbusy', requestId, renderEpoch, untilMs: frameValidUntil(nowMs) })
     } else {
       postPreparedSnapshot(prepareId, renderEpoch, time)
     }
@@ -2322,7 +2345,7 @@ const render = (
           console.warn('[AkariSub] createImageBitmap options not supported, disabling')
           metrics.pendingRenders--
           completeRenderCycle()
-          render(time, force, requestId, renderEpoch, prepareId, presentationId)
+          render(time, force, requestId, renderEpoch, prepareId, presentationId, speculative)
         } else {
           metrics.pendingRenders--
           postMessage({ target: 'unbusy', requestId, renderEpoch })
@@ -2389,7 +2412,7 @@ const render = (
     if (atlas?.status === 1) rawAssGpuRenderer!.noteUndrawnAtlas(atlas.frame)
     metrics.pendingRenders--
     if (prepareId == null) {
-      postMessage({ target: 'unbusy', requestId, renderEpoch })
+      postMessage({ target: 'unbusy', requestId, renderEpoch, untilMs: frameValidUntil(nowMs) })
     } else {
       postPreparedSnapshot(prepareId, renderEpoch, time)
     }
@@ -2402,21 +2425,31 @@ self.demand = ({
   force: demandForce,
   requestId,
   renderEpoch,
-  presentationId
+  presentationId,
+  speculative
 }: {
   time: number
   force?: boolean
   requestId?: number
   renderEpoch?: number
   presentationId?: number
+  speculative?: boolean
 }): void => {
+  if (speculative) {
+    const force = consumeNextRenderForce() || demandForce ? 1 : 0
+    render(time, force, requestId, renderEpoch, undefined, undefined, true)
+    return
+  }
   renderScheduler.cancelPausedRender()
   lastCurrentTime = time
   lastCurrentTimeReceivedAt = nowMs()
   if (presentationId != null) latestPresentationId = Math.max(latestPresentationId, presentationId)
-  const force = demandForce ? 1 : consumeNextRenderForce()
+  const force = consumeNextRenderForce() || demandForce ? 1 : 0
   render(time, force, requestId, renderEpoch, undefined, presentationId)
 }
+
+/** The page shows a frame it had rendered ahead, for which no cues were sent yet. */
+self.cueTime = ({ time }: { time: number }): void => emitCueChanges(time)
 
 self.prepare = ({
   time,
@@ -2750,7 +2783,9 @@ const paintImages = ({
         colorSpace: subtitleColorSpace,
         requestId,
         renderEpoch,
-        presentationId
+        presentationId,
+        untilMs: time == null ? 0 : frameValidUntil(toLibassTimestampMs(time)),
+        renderTimeMs: metrics.lastRenderTime
       },
       buffers as Transferable[]
     )
@@ -2935,6 +2970,7 @@ self.init = async (data: Record<string, any>): Promise<void> => {
       setDropAnimations: Module._akarisub_set_drop_animations,
       setAdaptiveBlendLayouts: Module._akarisub_set_adaptive_blend_layouts,
       createTrackMem: Module._akarisub_create_track_mem,
+      getStaticUntil: Module._akarisub_get_static_until,
       removeTrack: Module._akarisub_remove_track,
       newTrack: Module._akarisub_new_track,
       processData: Module._akarisub_process_data,
@@ -3922,10 +3958,18 @@ const readStyle = (index: number): ASSStyle => {
   }
 }
 
-self.createEvent = ({ event }: { event: Partial<ASSEvent> }): void => {
-  if (event.Text) ingestEventTexts([event.Text])
-  const index = requireApi().allocEvent(requireHandle())
-  if (index >= 0) applyEventFields(index, event)
+self.createEvent = ({ event }: { event: Partial<ASSEvent> }): void => self.createEvents({ events: [event] })
+
+self.createEvents = ({ events }: { events: Partial<ASSEvent>[] }): void => {
+  const texts: string[] = []
+  for (const event of events) if (event.Text) texts.push(event.Text)
+  ingestEventTexts(texts)
+  const api = requireApi()
+  const handle = requireHandle()
+  for (const event of events) {
+    const index = api.allocEvent(handle)
+    if (index >= 0) applyEventFields(index, event)
+  }
   syncTotalEventsMetric()
   extendCueTimes()
   markNextRenderForced()
@@ -4146,6 +4190,7 @@ const STREAMING_APPEND_TARGETS = new Set(['appendSubtitleData', 'appendSubtitleC
 
 const RENDER_SAFE_TARGETS = new Set([
   'demand',
+  'cueTime',
   'prepare',
   'presentation',
   'presentFrame',

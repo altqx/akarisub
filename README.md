@@ -39,20 +39,55 @@ AkariSub is a JS wrapper for <a href="https://github.com/libass/libass">libass</
 - **Cue Callbacks** - `onCueEnter`, `onCueExit`, `onRender`, `onRendererChange`, and `onPerformanceWarning` for overlays and analytics without polling `getEvents()`
 - **TypeScript Support** - Full TypeScript definitions and type safety
 - **HDR / Wide Color Gamut** - Matches Display P3 / Rec.2020 canvases and PQ/HLG video, with GPU shader and worker dirty-rect YCbCr conversion
-- **WASM SIMD + persistent pthreads** - ~2.8 MB `akarisub.wasm` with SIMD128 kernels; optional ~3.0 MB `akarisub-mt.wasm` renders whole libass events in parallel, and blends in row bands, on up to 8 threads (one less than the CPU has) on `crossOriginIsolated` pages
+- **WASM SIMD + persistent pthreads** - ~2.0 MB `akarisub.wasm` with SIMD128 kernels; optional ~2.2 MB `akarisub-mt.wasm` renders whole libass events in parallel, and blends in row bands, on up to 8 threads (one less than the CPU has) on `crossOriginIsolated` pages
 - **Updated Dependencies** - All dependencies updated, including our [`altqx/libass`](https://github.com/altqx/libass) fork rebased onto upstream `92538c3`
 
-## Performance Highlights (v2.0.3)
+## Compared with JASSUB
 
-Time libass and the compositor in the worker need per frame, mean at 1080p on a 20-thread Xeon E5-2695 v4, output identical to v2.0.2:
+AkariSub v2.1.0 and JASSUB 2.5.43, both with default settings on a `crossOriginIsolated` page. Chrome on a 20-thread Xeon E5-2695 v4 with an RTX 2070 SUPER, 60 fps video, median of 3 to 5 runs. WebGPU was off, as headless Chrome does not present it, so AkariSub used its WebGL2 fallback.
 
-| Track | v2.0.2 | v2.0.3 |
-| --- | --- | --- |
-| Karaoke typesetting, 670 masks per frame (`-mt`) | `64.4 ms` | **`9.4 ms`** |
-| Animated signs, 750 masks per frame (`-mt`) | `22.1 ms` | **`2.9 ms`** |
-| Frame by frame tracked signs with blur and clips, blended (`-mt`) | `56.3 ms` | **`10.8 ms`** |
+**Delay** is the time from the callback of a video frame until its subtitles are drawn. AkariSub renders ahead and draws in the same callback.
 
-Frames with more than 32 million mask pixels, like heavy typesetting at 4K, are no longer left blank.
+| Playback at 1080p | Delay: JASSUB | Delay: AkariSub | CPU: JASSUB | CPU: AkariSub | Memory: JASSUB | Memory: AkariSub |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dialogue | `0.3 ms` | **`0 ms`** | `48%` | `48%` | `342 MB` | **`320 MB`** |
+| Karaoke | `0.8 ms` | **`0 ms`** | **`52%`** | `62%` | `344 MB` | **`318 MB`** |
+| New line every 10 ms | `1.6 ms` | **`0 ms`** | **`67%`** | `94%` | **`375 MB`** | `391 MB` |
+| Large animated blur | `3.2 ms` | **`0 ms`** | **`68%`** | `111%` | `489 MB` | `494 MB` |
+| Animated signs | `6.1 ms` | **`0 ms`** | **`166%`** | `188%` | **`469 MB`** | `528 MB` |
+| Tracked signs with blur and clips | `7.4 ms` | **`0 ms`** | **`181%`** | `278%` | **`502 MB`** | `593 MB` |
+| Karaoke typesetting, 670 masks per frame | `11.0 ms` | **`0 ms`** | **`355%`** | `404%` | **`467 MB`** | `517 MB` |
+
+CPU is that of the page with its workers, where 100% is one thread. Both libraries showed 99 to 100% of the frames in time for the next one.
+
+| Other | JASSUB | AkariSub |
+| --- | ---: | ---: |
+| `getEvents()`, 50,000 events | `425 ms` | **`18 ms`** |
+| `getEvents()`, 400 events | `3.5 ms` | **`0.5 ms`** |
+| `setTrack()`, 50,000 events | `133 ms` | **`41 ms`** |
+| `setTrack()`, 5.9 MB of typesetting | `85 ms` | **`30 ms`** |
+| `createEvent()` × 200 | `9.4 ms` | **`3.8 ms`** |
+| Redraw an unchanged frame of 400 signs in the engine | `2.4 ms` | **`0 ms`** |
+| Raw engine on animated signs, mean per frame | `2.3 ms` | **`2.0 ms`** |
+| Raw engine on tracked signs, mean per frame | **`2.3 ms`** | `2.6 ms` |
+| First subtitle on screen after loading | **`350 ms`** | `404 ms` |
+| Scripts, WASM and default font, uncompressed | **`1.7 MB`** | `2.6 MB` |
+
+**Where JASSUB is better:** it uses less CPU on animated scripts, as it blends on the GPU, and is smaller and starts sooner. With 4K typesetting that fills the screen and changes every frame, it showed 88% of the frames and AkariSub 36%: uploading such frames keeps the page busy. `maxRenderHeight: 1080` avoids that.
+
+## Performance Highlights (v2.1.0)
+
+Same machine and setup:
+
+| | v2.0.3 | v2.1.0 |
+| --- | ---: | ---: |
+| Delay, tracked signs / karaoke typesetting | `11.0 ms` / `11.9 ms` | **`0 ms`** / **`0 ms`** |
+| Memory, tracked signs at 1080p / 4K | `845 MB` / `1,077 MB` | **`593 MB`** / **`780 MB`** |
+| First frame of 400 signs, rendered and blended (`-mt`) | `107 ms` | **`34 ms`** |
+| First frame of 500 events in 6 fonts (`-mt`) | `52 ms` | **`28 ms`** |
+| Animated signs, rendered and blended (`-mt`) | `4.5 ms` | **`3.2 ms`** |
+| `setTrack()`, 5.9 MB of typesetting | `101 ms` | **`30 ms`** |
+| WASM binary size (`akarisub.wasm` / `akarisub-mt.wasm`) | `2.84 MB` / `2.99 MB` | **`2.02 MB`** / **`2.15 MB`** |
 
 ## Performance Highlights (v2.0.0)
 
@@ -401,6 +436,7 @@ The default options are best, and automatically fallback to the next fastest opt
 | `dropAllBlur`          | boolean                                               | `false`                             | Drop all blur effects (~10x performance gain)                                                                                                              |
 | `clampPos`             | boolean                                               | `false`                             | Clamp `\pos` values to script resolution                                                                                                                   |
 | `renderAhead`          | number                                                | `0`                                 | Optional extra seconds to render ahead, in addition to adaptive timing; also applies when `onDemandRender` is disabled                                     |
+| `frameLookahead`       | boolean                                               | `true`                              | During playback, render the next video frames while the worker is idle, and paint each together with its video frame. Uses memory for up to two frames     |
 | `workerUrl`            | string                                                | package worker URL                  | Optional worker script URL. Defaults to the package worker module URL                                                                                      |
 | `wasmUrl`              | string                                                | package WASM URL                    | Optional WASM binary URL. Defaults to the URL resolved from `import.meta.url`                                                                              |
 | `glueUrl`              | string                                                | package glue URL                    | Optional WASM glue script URL. Defaults to the URL resolved from `import.meta.url`                                                                         |
@@ -416,7 +452,7 @@ The default options are best, and automatically fallback to the next fastest opt
 | `fallbackFonts`        | string[]                                              | `['liberation sans']`               | Fallback font families in order, used for the fontconfig cascade                                                                                           |
 | `useLocalFonts`        | boolean                                               | `true`                              | Use Local Font Access API if available                                                                                                                     |
 | `maxSubtitleBytes`     | number                                                | `33554432`                          | Largest subtitle accepted from any source, in bytes. Raising it increases worker/WASM memory use                                                           |
-| `libassMemoryLimit`    | number                                                | `128`                               | libass bitmap cache memory limit in MiB                                                                                                                    |
+| `libassMemoryLimit`    | number                                                | `64`                                | libass bitmap cache memory limit in MiB                                                                                                                    |
 | `libassGlyphLimit`     | number                                                | `2048`                              | libass glyph cache limit                                                                                                                                   |
 | `fullTrackWarmup`      | boolean                                               | `false`                             | Pre-render early track windows after load to warm libass caches                                                                                            |
 | `cueTracking`          | boolean                                               | `true`                              | Maintain `CueIntervalIndex` for O(1) active-cue callbacks (`onCueEnter`/`onCueExit`) and O(log N) empty-window skipping                                    |
@@ -612,6 +648,7 @@ renderer.addEventListener('rendererChange', (event) => {
 - patch
 - libtool
 - autotools (autoconf, automake, autopoint)
+- meson 1.11 or newer and ninja - Required by Fontconfig
 - gettext
 - ragel - Required by Harfbuzz
 - itstool - Required by Fontconfig

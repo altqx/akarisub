@@ -22,7 +22,7 @@ export interface WasmModule {
   _akarisub_destroy(handle: number): void
   _akarisub_add_font(handle: number, namePtr: number, dataPtr: number, dataSize: number): number
   _akarisub_reload_fonts(handle: number): void
-  _akarisub_create_track_mem(handle: number, dataPtr: number): void
+  _akarisub_create_track_mem(handle: number, dataPtr: number, size?: number): void
   FS_createPath?: (...args: unknown[]) => unknown
   FS_createDataFile?: (...args: unknown[]) => unknown
   [key: string]: any

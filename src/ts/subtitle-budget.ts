@@ -62,6 +62,8 @@ export const assertSubtitleBudget = (
   content: string | Uint8Array | ArrayBuffer,
   limit: number = MAX_SUBTITLE_BYTES
 ): void => {
+  // A UTF-16 code unit never takes more than 3 bytes, so most text needs no scan.
+  if (typeof content === 'string' && content.length * 3 <= limit) return
   if (encodedLength(content, limit) > limit) throw tooLarge(limit)
 }
 

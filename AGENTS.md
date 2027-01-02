@@ -9,7 +9,7 @@ canonical build commands and `.github/workflows/build.yml` for the CI order.
 
 ### Toolchain (already installed in the environment)
 
-- `bun` (1.3.14) and Emscripten (`emcc`/`em++`, 6.0.6) are preinstalled. `~/.bashrc` adds
+- `bun` (1.5.0) and Emscripten (`emcc`/`em++`, 7.0.5) are preinstalled. `~/.bashrc` adds
   `~/.bun/bin` to `PATH` and sources `~/emsdk/emsdk_env.sh`, so interactive agent shells
   get both automatically. A non-interactive shell that skips `~/.bashrc` will NOT have them
   — in that case run `source "$HOME/emsdk/emsdk_env.sh"` and use `~/.bun/bin/bun`.

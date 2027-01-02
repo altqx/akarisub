@@ -36,7 +36,8 @@ import {
   streamingPayloadBytes
 } from './subtitle-budget'
 import { MAX_SUBTITLE_BYTES } from './asset-loader'
-import { classifyPerformanceWarnings, parsePreloadTrackSource, resolveCueTracking } from './cue-events'
+import { classifyPerformanceWarnings, parsePreloadTrackSource, resolveCueTracking, toLibassTimestampMs } from './cue-events'
+import { FrameLookahead } from './frame-lookahead'
 import { parseStreamingTrackOptions } from './streaming'
 import { normalizeFontFamilySource } from './font-subsets'
 import {
@@ -136,6 +137,8 @@ interface PendingGPURender {
   requestId?: number
   renderEpoch?: number
   presentationId?: number
+  untilMs?: number
+  renderTimeMs?: number
 }
 
 const DEFAULT_RENDER_AHEAD = 0
@@ -402,6 +405,20 @@ export default class AkariSub extends EventTarget {
   private _nextTrackRequestId = 1
   private _maxSubtitleBytes = MAX_SUBTITLE_BYTES
   private _localFontIndex: Promise<Map<string, any>> | null = null
+  private _lookahead: FrameLookahead<PendingGPURender> | null = null
+  /** @internal */
+  private _lookaheadRequestId = -1
+  /** Frame that came up before the worker was done with it. @internal */
+  private _lookaheadWanted: DemandMetadata | null = null
+  /** @internal */
+  private _demandMediaTime: { requestId: number; mediaTime: number; sentAt: number } | null = null
+  /** @internal */
+  private _cueTracking = true
+  /** @internal */
+  private _pendingCreatedEvents: Partial<ASSEvent>[] = []
+  /** @internal */
+  private _editSyncPending = false
+  /** @internal */
   private _pendingStreamingSizes: number[] = []
   private _pendingStreamingBytes = 0
 
@@ -586,6 +603,20 @@ export default class AkariSub extends EventTarget {
       this._pendingDemandTimes.length = 0
     }
 
+    this._cueTracking = resolveCueTracking(options.cueTracking)
+    if (
+      (options.frameLookahead ?? true) &&
+      this._onDemandRender &&
+      this._video &&
+      !this._frameTimeline &&
+      !this._offscreenRender
+    ) {
+      this._lookahead = new FrameLookahead(
+        (mediaTime) => toLibassTimestampMs(mediaTime + this.timeOffset),
+        (frame) => this._discardRender(frame)
+      )
+    }
+
     this._worker = options.workerUrl
       ? new Worker(options.workerUrl, { type: 'module' })
       : new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })
@@ -667,7 +698,7 @@ export default class AkariSub extends EventTarget {
           dropAllAnimations: options.dropAllAnimations,
           dropAllBlur: options.dropAllBlur,
           clampPos: options.clampPos,
-          libassMemoryLimit: options.libassMemoryLimit ?? 128,
+          libassMemoryLimit: options.libassMemoryLimit ?? 64,
           libassGlyphLimit: options.libassGlyphLimit ?? 2048,
           useLocalFonts: typeof (globalThis as any).queryLocalFonts !== 'undefined' && (options.useLocalFonts ?? true),
           maxSubtitleBytes: this._maxSubtitleBytes,
@@ -2021,7 +2052,14 @@ export default class AkariSub extends EventTarget {
 
   /** Append a Dialogue event to the loaded track. */
   createEvent(event: Partial<ASSEvent>): void {
-    this._sendMutatingMessage('createEvent', { event })
+    if (!this._workerReady || this._destroyed) {
+      this._sendMutatingMessage('createEvent', { event })
+      return
+    }
+    this._bumpRenderEpoch()
+    // Events created in one go travel in one message.
+    if (this._pendingCreatedEvents.push({ ...event }) === 1) queueMicrotask(() => this._flushCreatedEvents())
+    this._syncClockAfterEdits()
   }
 
   /** Overwrite the event at `index`. */
@@ -2296,15 +2334,130 @@ export default class AkariSub extends EventTarget {
 
   /** @internal */
   private _unbusy(
-    data: { requestId?: number; renderEpoch?: number; painted?: boolean; images?: RenderImage[] } = {},
+    data: {
+      requestId?: number
+      renderEpoch?: number
+      painted?: boolean
+      images?: RenderImage[]
+      untilMs?: number
+    } = {},
     observeDemandCompletion: boolean = true
   ): void {
+    if (data.requestId != null && data.requestId === this._lookaheadRequestId) {
+      this._finishLookahead(data)
+      return
+    }
     if (observeDemandCompletion) {
       this._observeDemandCompletion(data.requestId, data.renderEpoch, data.painted ?? data.images != null)
     }
     this._prepareForce = true
 
+    const demand = this._demandMediaTime
+    if (demand && demand.requestId === data.requestId) {
+      this._demandMediaTime = null
+      this._lookahead?.noteCost(performance.now() - demand.sentAt)
+      if (data.untilMs != null && data.renderEpoch === this._renderEpoch) {
+        this._lookahead?.noteShown(demand.mediaTime, data.untilMs)
+      }
+    }
+
     this._finishWorkerSlot()
+  }
+
+  /** @internal */
+  private _discardRender(data: PendingGPURender): void {
+    this._closeRenderImages(data.images)
+    if (data.recyclableBuffer) this._recycleRenderBuffers(data.images)
+  }
+
+  /** @internal */
+  private _lookaheadActive(): boolean {
+    return this._lookahead != null && this._workerReady && this.renderAhead === 0 && !this._isVideoPausedForWorker()
+  }
+
+  /** Use a frame rendered ahead for a video frame. False if it has to be requested. @internal */
+  private _showLookahead(metadata: DemandMetadata): boolean {
+    if (!this._lookahead || !this._lookaheadActive()) return false
+    this._lookahead.clock.observe(metadata.mediaTime, performance.now())
+    if (metadata.width !== this._videoWidth || metadata.height !== this._videoHeight) return false
+    return this._paintLookahead(metadata)
+  }
+
+  /** @internal */
+  private _paintLookahead(metadata: DemandMetadata): boolean {
+    const match = this._lookahead!.match(metadata.mediaTime)
+    this._lookaheadWanted = match.kind === 'wait' ? metadata : null
+    if (match.kind === 'miss') return false
+    if (match.kind === 'wait') return true
+
+    // Answers to older requests come too late now
+    this._latestPresentationId = Math.max(this._latestPresentationId, metadata.presentationId ?? -1)
+    this._pendingDemandTimes.length = 0
+    const time = metadata.mediaTime + this.timeOffset
+    const frame = match.kind === 'paint' ? match.payload : null
+    // Large frames take a while to paint. The worker goes on in the meantime.
+    if (match.kind !== 'paint' || match.exact) this._pumpLookahead()
+    if (frame) {
+      frame.requestId = undefined
+      frame.presentationId = metadata.presentationId
+      this._render(frame, false, true)
+    }
+    if (this._cueTracking && (match.kind === 'paint' || match.boundary)) {
+      this._postWorkerMessage('cueTime', { time })
+    }
+    // Newer than what was shown, but not up to date: see what else there is
+    if (match.kind === 'paint' && !match.exact) return this._paintLookahead(metadata)
+
+    this._lookaheadShown(metadata.mediaTime)
+    this._renderInfo({
+      time,
+      cached: !frame,
+      renderTimeMs: frame?.renderTimeMs ?? 0,
+      imageCount: frame?.images.length ?? 0,
+      framesDropped: 0,
+      pendingRenders: 0
+    })
+    return true
+  }
+
+  /** The canvas shows the subtitles of the video frame at mediaTime. @internal */
+  private _lookaheadShown(_mediaTime: number): void {}
+
+  /** Have the worker render the next frame that will be needed. True if it does. @internal */
+  private _pumpLookahead(): boolean {
+    const lookahead = this._lookahead
+    if (!lookahead || this.busy || this._destroyed || !this._lookaheadActive()) return false
+    const mediaTime = lookahead.next(performance.now(), this._videoPlaybackRateForWorker())
+    if (mediaTime === null) return false
+    this._lookaheadRequestId = this._nextDemandId++
+    this._postWorkerMessage('demand', {
+      time: mediaTime + this.timeOffset,
+      force: lookahead.takeForce(),
+      requestId: this._lookaheadRequestId,
+      renderEpoch: this._renderEpoch,
+      speculative: true
+    })
+    return true
+  }
+
+  /** @internal */
+  private _finishLookahead(data: { images?: RenderImage[]; untilMs?: number }): void {
+    this._lookaheadRequestId = -1
+    const lookahead = this._lookahead!
+    if (data.untilMs == null) lookahead.fail()
+    else lookahead.resolve(data.images ? (data as PendingGPURender) : null, data.untilMs, performance.now())
+    this._pumpLookahead()
+
+    const wanted = this._lookaheadWanted
+    if (wanted && !this.busy && this._lookaheadActive() && !this._paintLookahead(wanted)) {
+      this._requestDemandRender(wanted)
+    }
+    this._pumpLookahead()
+  }
+
+  /** The worker has to draw again, as fonts or settings changed there. @internal */
+  private _framesInvalid(): void {
+    this._lookahead?.clear()
   }
 
   /** @internal */
@@ -2328,6 +2481,13 @@ export default class AkariSub extends EventTarget {
       if (nextDemand) nextDemand.force = true
     }
 
+    if (nextDemand && !nextDemand.force) {
+      // It waited for the worker, so its frame is over. Catching up would make
+      // the next one wait as well; a frame that is still to come can be in time.
+      this.busy = false
+      if (this._pumpLookahead()) return
+    }
+
     if (nextDemand) {
       if (!this._tryPresentPreparedDemand(nextDemand)) {
         this.busy = true
@@ -2337,6 +2497,7 @@ export default class AkariSub extends EventTarget {
     }
 
     this.busy = false
+    this._pumpLookahead()
     this._primePreparedFrames(this._currentExactFrameMediaTime())
     this._dispatchNextPreparation()
     this._dispatchReadyWhenFrameBufferFilled()
@@ -3258,6 +3419,8 @@ export default class AkariSub extends EventTarget {
   /** @internal */
   private _bumpRenderEpoch(): void {
     this._renderEpoch++
+    this._lookahead?.clear()
+    this._lookaheadWanted = null
     this._prepareFailureEpoch = -1
     this._consecutiveObsoleteFallbacks = 0
     this._lastPaintedEpoch = -1
@@ -3295,9 +3458,28 @@ export default class AkariSub extends EventTarget {
   /** @internal */
   private _sendMutatingMessage(target: string, data: Record<string, any> = {}, transferable?: Transferable[]): void {
     this._bumpRenderEpoch()
-    void this.sendMessage(target, data, transferable).then(() => {
+    void this.sendMessage(target, data, transferable).then(() => this._syncClockAfterEdits())
+  }
+
+  /** Sync, and repaint while paused, once for all edits made in the same task. @internal */
+  private _syncClockAfterEdits(): void {
+    if (this._editSyncPending) return
+    this._editSyncPending = true
+    queueMicrotask(() => {
+      this._editSyncPending = false
       this._syncVideoClock()
     })
+  }
+
+  /** @internal */
+  private _flushCreatedEvents(): void {
+    const events = this._pendingCreatedEvents
+    if (!events?.length) return
+    this._pendingCreatedEvents = []
+    if (this._destroyed) return
+    this._worker.postMessage(
+      events.length === 1 ? { target: 'createEvent', event: events[0] } : { target: 'createEvents', events }
+    )
   }
 
   /** @internal */
@@ -3617,7 +3799,8 @@ export default class AkariSub extends EventTarget {
       this._recordPresentationClock(frameIndex, mediaTime, expectedDisplayTime)
     }
 
-    if (!presented) this._requestDemandRender(demandData)
+    if (!presented && !this._showLookahead(demandData)) this._requestDemandRender(demandData)
+    this._pumpLookahead()
     this._dispatchNextPreparation()
     this._scheduleRVFC(this._video)
   }
@@ -3680,7 +3863,7 @@ export default class AkariSub extends EventTarget {
 
     const dispatchedAt = performance.now()
     const adaptiveLead =
-      this._adaptiveTiming && !isPaused
+      this._adaptiveTiming && !isPaused && !this._lookaheadActive()
         ? presentationLeadSeconds(dispatchedAt, metadata.expectedDisplayTime, this._timingCompensationSeconds)
         : 0
     const predictedRenderTime = compensatedMediaTime(
@@ -3709,7 +3892,12 @@ export default class AkariSub extends EventTarget {
       })
     }
 
-    const force = Boolean(metadata.force || this._prepareDirtiedBaseline)
+    // The worker may have gone on to later frames, which this one replaces
+    this._lookahead?.clear()
+    this._lookaheadWanted = null
+    this._demandMediaTime = { requestId, mediaTime: metadata.mediaTime, sentAt: performance.now() }
+    const baselineLost = this._lookahead?.takeForce() ?? false
+    const force = Boolean(metadata.force || this._prepareDirtiedBaseline || baselineLost)
     this._prepareDirtiedBaseline = false
     this.sendMessage('demand', {
       time: renderTime + this.timeOffset,
@@ -3847,7 +4035,12 @@ export default class AkariSub extends EventTarget {
   }
 
   /** @internal */
-  private _render(data: PendingGPURender, replayingPending: boolean = false): void {
+  private _render(data: PendingGPURender, replayingPending: boolean = false, held: boolean = false): void {
+    if (data.requestId != null && data.requestId === this._lookaheadRequestId) {
+      this._finishLookahead(data)
+      return
+    }
+    const paintStart = performance.now()
     let gpuCompletion: boolean | Promise<boolean> | undefined
     let heldForGpuInit = false
     let painted = false
@@ -3856,8 +4049,8 @@ export default class AkariSub extends EventTarget {
         (data.renderEpoch != null && data.renderEpoch !== this._renderEpoch) ||
         isStalePresentation(data.presentationId, this._latestPresentationId)
       ) {
-        this._closeRenderImages(data.images)
-        if (data.recyclableBuffer) this._recycleRenderBuffers(data.images)
+        this._discardRender(data)
+        this._lookahead?.loseBaseline()
         return
       }
 
@@ -3983,6 +4176,9 @@ export default class AkariSub extends EventTarget {
         this._logRenderTimes(data.times, imageCount)
       }
     } finally {
+      if (data.images.length > 0 && (painted || gpuCompletion !== undefined)) {
+        this._lookahead?.notePaint(performance.now() - paintStart)
+      }
       if (gpuCompletion !== undefined) {
         if (typeof gpuCompletion === 'boolean') {
           this._observeDemandCompletion(data.requestId, data.renderEpoch, gpuCompletion)
@@ -3993,7 +4189,9 @@ export default class AkariSub extends EventTarget {
           )
         }
       }
-      if (replayingPending) {
+      if (held) {
+        // No request waits for this frame
+      } else if (replayingPending) {
         if (gpuCompletion === undefined) {
           this._observeDemandCompletion(data.requestId, data.renderEpoch, painted)
         }
@@ -4228,6 +4426,7 @@ export default class AkariSub extends EventTarget {
 
   /** @internal */
   private _postWorkerMessage(target: string, data: Record<string, any> = {}, transferable?: Transferable[]): void {
+    this._flushCreatedEvents()
     if (transferable) {
       this._worker.postMessage({ target, transferable, ...data }, [...transferable])
     } else {
@@ -4247,6 +4446,7 @@ export default class AkariSub extends EventTarget {
       let cleanup = (): void => {}
       try {
         if (this._destroyed) throw new Error('Renderer was destroyed before the worker request started')
+        this._flushCreatedEvents()
         const { timeoutMs = 5000, transferable, ...workerMessage } = workerOptions
         const target = workerMessage.target
 

@@ -24,6 +24,7 @@ BASE_CFLAGS = -O3 -flto -fno-exceptions -fno-unwind-tables -fno-asynchronous-unw
 	-fdebug-prefix-map=$(BASE_DIR)=/src/akarisub/
 
 export CFLAGS = $(BASE_CFLAGS) $(WASM_FEATURES)
+SIZE_CFLAGS := $(patsubst -O3,-Os,$(CFLAGS))
 export CXXFLAGS = $(CFLAGS)
 export PKG_CONFIG_PATH = $(DIST_DIR)/lib/pkgconfig
 export EM_PKG_CONFIG_PATH = $(PKG_CONFIG_PATH)
@@ -54,6 +55,7 @@ build/lib/expat/configured: lib/expat
 	$(call PREPARE_SRC_VPATH,expat)
 	touch build/lib/expat/configured
 
+$(DIST_DIR)/lib/libexpat.a $(DIST_DIR)/lib/libbrotlicommon.a $(DIST_DIR)/lib/libfreetype.a $(DIST_DIR)/lib/libfribidi.a: private CFLAGS = $(SIZE_CFLAGS)
 $(DIST_DIR)/lib/libexpat.a: build/lib/expat/configured
 	cd build/lib/expat && \
 	$(call CONFIGURE_CMAKE,$(BASE_DIR)lib/expat/expat) \
@@ -87,124 +89,129 @@ build/lib/freetype/configure: lib/freetype $(wildcard $(BASE_DIR)build/patches/f
 	$(call PREPARE_SRC_PATCHED,freetype)
 	cd build/lib/freetype && $(RECONF_AUTO)
 
-build/lib/freetype/build_hb/dist_hb/lib/libfreetype.a: $(DIST_DIR)/lib/libbrotlidec.a build/lib/freetype/configure
-	cd build/lib/freetype && \
-		mkdir -p build_hb && \
-		cd build_hb && \
-		$(call CONFIGURE_AUTO,..) \
-			--prefix="$$(pwd)/dist_hb" \
-			--with-brotli=yes \
-			--without-harfbuzz \
-			--without-zlib \
-			--without-png \
-		&& \
-		$(JSO_MAKE) install
+# libass brings its own glyph callbacks and only shapes, so leave out the parts
+# of HarfBuzz that draw, serialize, or describe fonts.
+HB_DEFINES = $(addprefix -DHB_NO_,ATEXIT BITMAP BUFFER_MESSAGE BUFFER_SERIALIZE BUFFER_VERIFY \
+	COLOR DRAW ERRNO FACE_COLLECT_UNICODES GETENV LAYOUT_COLLECT_GLYPHS \
+	LAYOUT_FEATURE_PARAMS LAYOUT_RARELY_USED LAYOUT_UNUSED MATH META METRICS MMAP \
+	NAME OPEN OT_FETCH OT_FONT_GLYPH_NAMES PAINT SETLOCALE STYLE SVG VAR_COMPOSITES)
+
+# @arg1: build directory; @arg2: install prefix; @arg3: extra flags
+define BUILD_HARFBUZZ
+	cd build/lib/harfbuzz && \
+	mkdir -p $(1) && \
+	cd $(1) && \
+	CFLAGS="$(3) $(HB_DEFINES) $(SIZE_CFLAGS)" \
+	CXXFLAGS="$(3) $(HB_DEFINES) $(SIZE_CFLAGS)" \
+	emcmake cmake -S ".." \
+		-DCMAKE_INSTALL_PREFIX="$(2)" \
+		-DCMAKE_BUILD_TYPE=None \
+		-DHB_HAVE_FREETYPE=OFF \
+		-DHB_BUILD_TESTS=OFF \
+		-DHB_BUILD_UTILS=OFF \
+		-DHB_BUILD_SUBSET=OFF \
+		-DHB_BUILD_RASTER=OFF \
+		-DHB_BUILD_VECTOR=OFF \
+		-DHB_BUILD_GPU=OFF \
+	&& \
+	emmake make -j "$(AKARISUB_BUILD_JOBS)" install
+endef
 
 build/lib/harfbuzz/configured: lib/harfbuzz $(wildcard $(BASE_DIR)build/patches/harfbuzz/*.patch)
 	$(call PREPARE_SRC_PATCHED,harfbuzz)
 	touch build/lib/harfbuzz/configured
 
-$(DIST_DIR)/lib/libharfbuzz.a: build/lib/freetype/build_hb/dist_hb/lib/libfreetype.a build/lib/harfbuzz/configured
-	cd build/lib/harfbuzz && \
-	mkdir -p build_cmake && \
-	cd build_cmake && \
-	EM_PKG_CONFIG_PATH=$(PKG_CONFIG_PATH):$(BASE_DIR)build/lib/freetype/build_hb/dist_hb/lib/pkgconfig \
-	CFLAGS="-DHB_NO_MT $(CFLAGS)" \
-	CXXFLAGS="-DHB_NO_MT $(CFLAGS)" \
-	emcmake cmake -S ".." \
-		-DCMAKE_INSTALL_PREFIX="$(DIST_DIR)" \
-		-DCMAKE_BUILD_TYPE=Release \
-		-DFREETYPE_INCLUDE_DIRS="$(BASE_DIR)build/lib/freetype/build_hb/dist_hb/include/freetype2" \
-		-DFREETYPE_LIBRARY="$(BASE_DIR)build/lib/freetype/build_hb/dist_hb/lib/libfreetype.a" \
-		-DHB_HAVE_FREETYPE=ON \
-		-DHB_BUILD_TESTS=OFF \
-		-DHB_BUILD_UTILS=OFF \
-		-DHB_BUILD_SUBSET=OFF \
-	&& \
-	emmake make -j "$(AKARISUB_BUILD_JOBS)" install
+$(DIST_DIR)/lib/libharfbuzz.a: build/lib/harfbuzz/configured
+	$(call BUILD_HARFBUZZ,build_cmake,$(DIST_DIR),-DHB_NO_MT)
 
 # libass shapes events on several threads in the pthread build, so HarfBuzz
 # needs its atomics and locks there.
-$(DIST_DIR)/lib/libharfbuzz-mt.a: build/lib/freetype/build_hb/dist_hb/lib/libfreetype.a build/lib/harfbuzz/configured
-	cd build/lib/harfbuzz && \
-	mkdir -p build_cmake_mt && \
-	cd build_cmake_mt && \
-	EM_PKG_CONFIG_PATH=$(PKG_CONFIG_PATH):$(BASE_DIR)build/lib/freetype/build_hb/dist_hb/lib/pkgconfig \
-	CFLAGS="-pthread $(CFLAGS)" \
-	CXXFLAGS="-pthread $(CFLAGS)" \
-	emcmake cmake -S ".." \
-		-DCMAKE_INSTALL_PREFIX="$(BASE_DIR)build/lib/harfbuzz/dist_mt" \
-		-DCMAKE_BUILD_TYPE=Release \
-		-DFREETYPE_INCLUDE_DIRS="$(BASE_DIR)build/lib/freetype/build_hb/dist_hb/include/freetype2" \
-		-DFREETYPE_LIBRARY="$(BASE_DIR)build/lib/freetype/build_hb/dist_hb/lib/libfreetype.a" \
-		-DHB_HAVE_FREETYPE=ON \
-		-DHB_BUILD_TESTS=OFF \
-		-DHB_BUILD_UTILS=OFF \
-		-DHB_BUILD_SUBSET=OFF \
-	&& \
-	emmake make -j "$(AKARISUB_BUILD_JOBS)" install && \
-	mkdir -p "$(DIST_DIR)/lib" && \
+$(DIST_DIR)/lib/libharfbuzz-mt.a: build/lib/harfbuzz/configured
+	$(call BUILD_HARFBUZZ,build_cmake_mt,$(BASE_DIR)build/lib/harfbuzz/dist_mt,-pthread)
+	mkdir -p "$(DIST_DIR)/lib"
 	cp "$(BASE_DIR)build/lib/harfbuzz/dist_mt/lib/libharfbuzz.a" "$@"
 
-$(DIST_DIR)/lib/libfreetype.a: $(DIST_DIR)/lib/libharfbuzz.a $(DIST_DIR)/lib/libbrotlidec.a
+# libass never asks FreeType to hint or rasterize, see build/patches/freetype.
+# HarfBuzz would only serve its autohinter.
+$(DIST_DIR)/lib/libfreetype.a: $(DIST_DIR)/lib/libbrotlidec.a build/lib/freetype/configure
 	cd build/lib/freetype && \
 	EM_PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) \
-	CFLAGS="$(CFLAGS) -I$(DIST_DIR)/include/harfbuzz" \
-	CXXFLAGS="$(CXXFLAGS) -I$(DIST_DIR)/include/harfbuzz" \
-	LDFLAGS="-L$(DIST_DIR)/lib" \
-	HARFBUZZ_CFLAGS="-I$(DIST_DIR)/include/harfbuzz" \
-	HARFBUZZ_LIBS="-L$(DIST_DIR)/lib -lharfbuzz -L$(BASE_DIR)build/lib/freetype/build_hb/dist_hb/lib -lfreetype" \
 	$(call CONFIGURE_AUTO) \
 		--with-brotli=yes \
-		--with-harfbuzz=yes \
+		--without-harfbuzz \
 		--without-zlib \
+		--without-bzip2 \
 		--without-png \
 	&& \
 	$(JSO_MAKE) install
 
-build/lib/fontconfig/configure: lib/fontconfig $(wildcard $(BASE_DIR)build/patches/fontconfig/*.patch)
+build/lib/fontconfig/configured: lib/fontconfig $(wildcard $(BASE_DIR)build/patches/fontconfig/*.patch)
 	$(call PREPARE_SRC_PATCHED,fontconfig)
-	cd build/lib/fontconfig && $(RECONF_AUTO)
+	touch build/lib/fontconfig/configured
 
-$(DIST_DIR)/lib/libfontconfig.a: $(DIST_DIR)/lib/libfreetype.a $(DIST_DIR)/lib/libexpat.a build/lib/fontconfig/configure
+# Functions that Emscripten only has as stubs, or that Fontconfig would use on
+# files that cannot exist in MEMFS
+FONTCONFIG_MISSING = fstatfs fstatvfs link lstat mkostemp mmap posix_fadvise random_r readlink symlink
+
+comma := ,
+empty :=
+space := $(empty) $(empty)
+# @arg1: words; result: 'a', 'b'
+MESON_LIST = $(subst $(space),$(comma) ,$(foreach word,$(1),'$(word)'))
+
+define FONTCONFIG_CROSS
+[binaries]
+c = 'emcc'
+ar = 'emar'
+ranlib = 'emranlib'
+pkg-config = 'pkg-config'
+
+[properties]
+pkg_config_libdir = '$(DIST_DIR)/lib/pkgconfig'
+$(foreach function,$(FONTCONFIG_MISSING),has_function_$(function) = false
+)
+[built-in options]
+c_args = [$(call MESON_LIST,$(SIZE_CFLAGS))]
+c_link_args = [$(call MESON_LIST,$(SIZE_CFLAGS))]
+
+[host_machine]
+system = 'emscripten'
+cpu_family = 'wasm32'
+cpu = 'wasm32'
+endian = 'little'
+endef
+export FONTCONFIG_CROSS
+
+$(DIST_DIR)/lib/libfontconfig.a: $(DIST_DIR)/lib/libfreetype.a $(DIST_DIR)/lib/libexpat.a build/lib/fontconfig/configured
 	cd build/lib/fontconfig && \
-	FREETYPE_CFLAGS="-I$(DIST_DIR)/include/freetype2" \
-	FREETYPE_LIBS="-L$(DIST_DIR)/lib -lfreetype" \
-	EXPAT_CFLAGS="-I$(DIST_DIR)/include" \
-	EXPAT_LIBS="-L$(DIST_DIR)/lib -lexpat" \
-	ac_cv_func_fstatfs=no \
-	ac_cv_func_fstatvfs=no \
-	ac_cv_func_getopt_long=yes \
-	ac_cv_func_link=no \
-	ac_cv_func_lrand48=yes \
-	ac_cv_func_lstat=no \
-	ac_cv_func_mkostemp=no \
-	ac_cv_func_mkstemp=yes \
-	ac_cv_func_mmap=no \
-	ac_cv_func_rand=yes \
-	ac_cv_func_random=yes \
-	ac_cv_func_random_r=no \
-	ac_cv_func_readlink=no \
-	ac_cv_func_vprintf=yes \
-	ac_cv_func_posix_fadvise=no \
-	ac_cv_func_scandir=no \
-	ac_cv_func_scandir_void_p=no \
-	ac_cv_va_copy=yes \
-	$(call CONFIGURE_AUTO) \
-		--disable-docs \
-		--disable-cache-build \
-		--with-default-fonts=/fonts \
-		--with-baseconfigdir=/etc/fonts \
-		--with-cache-dir=/var/cache/fontconfig \
-		--with-templatedir=/etc/fonts/conf.avail \
-		--with-configdir=/etc/fonts/conf.d \
+	rm -rf build && \
+	printf '%s\n' "$$FONTCONFIG_CROSS" > cross.ini && \
+	env -u CFLAGS -u CXXFLAGS -u LDFLAGS meson setup build \
+		--cross-file cross.ini \
+		--prefix="$(DIST_DIR)" \
+		--libdir=lib \
+		--buildtype=plain \
+		--default-library=static \
+		--prefer-static \
+		--wrap-mode=nofallback \
+		-Ddoc=disabled \
+		-Dnls=disabled \
+		-Dtests=disabled \
+		-Dtools=disabled \
+		-Dcache-build=disabled \
+		-Dxml-backend=expat \
+		-Ddefault-fonts-dirs=/fonts \
+		-Dadditional-fonts-dirs= \
+		-Dbaseconfig-dir=/etc/fonts \
+		-Dconfig-dir=/etc/fonts/conf.d \
+		-Dtemplate-dir=/etc/fonts/conf.avail \
+		-Dcache-dir=/var/cache/fontconfig \
 	&& \
-	$(JSO_MAKE) -C fc-const/ && \
-	$(JSO_MAKE) -C fc-genericfamily/ && \
-	$(JSO_MAKE) -C src/ && \
-	$(JSO_MAKE) -C src/ install && \
-	$(JSO_MAKE) -C fontconfig/ install && \
-	$(JSO_MAKE) install-pkgconfigDATA
+	meson compile -C build -j "$(AKARISUB_BUILD_JOBS)" fontconfig && \
+	mkdir -p "$(DIST_DIR)/lib/pkgconfig" "$(DIST_DIR)/include/fontconfig" && \
+	cp build/meson-private/fontconfig.pc "$(DIST_DIR)/lib/pkgconfig/" && \
+	cp fontconfig/fcfreetype.h fontconfig/fcprivate.h build/fontconfig/fontconfig.h "$(DIST_DIR)/include/fontconfig/" && \
+	cp build/libfontconfig.a "$@"
 
 build/lib/libass/configured: lib/libass
 	cd lib/libass && $(RECONF_AUTO)
@@ -317,7 +324,7 @@ SIZE_ARGS = \
 
 # Modern browser targets: Chrome 114+, Safari 16.4+ (for all WASM features)
 COMPAT_ARGS = \
-		-s EXPORTED_FUNCTIONS="['_malloc','_free','_akarisub_create','_akarisub_destroy','_akarisub_set_log_level','_akarisub_set_drop_animations','_akarisub_set_adaptive_blend_layouts','_akarisub_set_blend_threads','_akarisub_get_blend_threads','_akarisub_create_track_mem','_akarisub_remove_track','_akarisub_new_track','_akarisub_process_data','_akarisub_process_codec_private','_akarisub_process_chunk','_akarisub_flush_events','_akarisub_prune_events','_akarisub_configure_prune','_akarisub_set_check_readorder','_akarisub_resize_canvas','_akarisub_add_font','_akarisub_add_font_file','_akarisub_reload_fonts','_akarisub_set_default_font','_akarisub_set_fallback_fonts','_akarisub_set_use_fontconfig_provider','_akarisub_set_memory_limits','_akarisub_get_event_count','_akarisub_alloc_event','_akarisub_remove_event','_akarisub_get_style_count','_akarisub_alloc_style','_akarisub_remove_style','_akarisub_style_override_index','_akarisub_disable_style_override','_akarisub_get_track_color_space','_akarisub_event_get_int','_akarisub_event_set_int','_akarisub_event_get_str','_akarisub_event_set_str','_akarisub_pack_events','_akarisub_style_get_num','_akarisub_style_set_num','_akarisub_style_get_str','_akarisub_style_set_str','_akarisub_get_event_time_range','_akarisub_get_empty_window','_akarisub_render_blend_collect','_akarisub_render_image_collect','_akarisub_render_raw_collect','_akarisub_render_atlas_collect','_akarisub_atlas_reset']" \
+		-s EXPORTED_FUNCTIONS="['_malloc','_free','_akarisub_create','_akarisub_destroy','_akarisub_set_log_level','_akarisub_set_drop_animations','_akarisub_set_adaptive_blend_layouts','_akarisub_set_blend_threads','_akarisub_get_blend_threads','_akarisub_create_track_mem','_akarisub_get_static_until','_akarisub_remove_track','_akarisub_new_track','_akarisub_process_data','_akarisub_process_codec_private','_akarisub_process_chunk','_akarisub_flush_events','_akarisub_prune_events','_akarisub_configure_prune','_akarisub_set_check_readorder','_akarisub_resize_canvas','_akarisub_add_font','_akarisub_add_font_file','_akarisub_reload_fonts','_akarisub_set_default_font','_akarisub_set_fallback_fonts','_akarisub_set_use_fontconfig_provider','_akarisub_set_memory_limits','_akarisub_get_event_count','_akarisub_alloc_event','_akarisub_remove_event','_akarisub_get_style_count','_akarisub_alloc_style','_akarisub_remove_style','_akarisub_style_override_index','_akarisub_disable_style_override','_akarisub_get_track_color_space','_akarisub_event_get_int','_akarisub_event_set_int','_akarisub_event_get_str','_akarisub_event_set_str','_akarisub_pack_events','_akarisub_style_get_num','_akarisub_style_set_num','_akarisub_style_get_str','_akarisub_style_set_str','_akarisub_get_event_time_range','_akarisub_get_empty_window','_akarisub_render_blend_collect','_akarisub_render_image_collect','_akarisub_render_raw_collect','_akarisub_render_atlas_collect','_akarisub_atlas_reset']" \
 		-s EXPORTED_RUNTIME_METHODS="['FS_createPath', 'FS_createDataFile']" \
 		-s IMPORTED_MEMORY=1 \
 		-s MIN_CHROME_VERSION=114 \

@@ -413,7 +413,7 @@ export interface AkariSubOptions {
   useLocalFonts?: boolean
   /** Use libass fontconfig provider for virtual/packaged font lookup (default: true) */
   useFontconfigProvider?: boolean
-  /** libass bitmap cache memory limit in MiB */
+  /** libass bitmap cache memory limit in MiB (default: 64) */
   libassMemoryLimit?: number
   /** libass glyph cache limit */
   libassGlyphLimit?: number
@@ -421,6 +421,13 @@ export interface AkariSubOptions {
   onCanvasFallback?: () => void
   /** Additional time in seconds to render subtitles ahead, on top of adaptive timing (default: 0) */
   renderAhead?: number
+  /**
+   * Render the next frames of a playing video while the worker is idle, so that
+   * they are painted together with the video frame they belong to (default: true).
+   * Applies to rendering on demand with a `video`, without `frameTimeline`,
+   * `renderAhead` and worker-side canvases.
+   */
+  frameLookahead?: boolean
   /** Pre-render early track windows after load to warm libass caches (default: false) */
   fullTrackWarmup?: boolean
   /** Wait for fullTrackWarmup to finish before ready (default: false) */
@@ -531,7 +538,8 @@ export interface AkariSubModule extends EmscriptenModule {
   _akarisub_set_log_level?: (handle: number, level: number) => void
   _akarisub_set_drop_animations: (handle: number, value: number) => void
   _akarisub_set_adaptive_blend_layouts: (handle: number, value: number) => void
-  _akarisub_create_track_mem: (handle: number, contentPtr: number) => void
+  _akarisub_create_track_mem: (handle: number, contentPtr: number, size: number) => void
+  _akarisub_get_static_until?: (handle: number) => number
   _akarisub_remove_track: (handle: number) => void
   _akarisub_new_track: (handle: number) => void
   _akarisub_process_data: (handle: number, dataPtr: number, size: number) => void

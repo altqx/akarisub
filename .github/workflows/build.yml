@@ -80,7 +80,11 @@ jobs:
             libtool \
             make \
             pkg-config \
+            ninja-build \
+            pipx \
             python3
+          # Fontconfig needs a newer Meson than the distribution has
+          pipx install meson==1.13.1
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -90,7 +94,7 @@ jobs:
       - name: Setup Emscripten
         uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
         with:
-          version: 6.0.6
+          version: 7.0.5
           actions-cache-folder: emsdk-cache
 
       - name: Cache Bun dependencies

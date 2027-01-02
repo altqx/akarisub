@@ -1,6 +1,7 @@
 #include "../lib/libass/libass/ass.h"
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -12,12 +13,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <string>
+#include <vector>
 
 #include <emscripten.h>
 #include <wasm_simd128.h>
 
 #ifdef __EMSCRIPTEN_PTHREADS__
-#include <atomic>
 #include <pthread.h>
 #define AKARISUB_HAS_PTHREADS 1
 #else
@@ -83,7 +84,6 @@ void msg_callback(int level, const char *fmt, va_list va, void *data) {
   fprintf(stream, "\n");
 }
 
-const float INV_255 = 1.0f / 255.0f;
 static const size_t MAX_RENDER_IMAGES = 65536;
 // Total mask pixels libass may hand over for one frame. Overlapping signs add
 // up quickly: real typesetting exceeds 45 MiPx at 4K, and the masks exist
@@ -94,10 +94,16 @@ static const size_t MAX_BLEND_PIXELS = 64 * 1024 * 1024;
 static const size_t MAX_RENDER_BUFFER_BYTES = 256 * 1024 * 1024;
 static const size_t MAX_BLEND_PART_PIXELS =
     MAX_RENDER_BUFFER_BYTES / sizeof(unsigned int);
-// Blending works on bands of this many rows. The float scratch of a band stays
+// Blending works on bands of this many rows. The scratch of a band stays
 // in the CPU cache, and threads share the bands of all parts.
 static const int BLEND_BAND_ROWS = 32;
+static const int MIN_BLEND_BAND_ROWS = 4;
+// Bands per thread, as they do not all take the same time
+static const int BLEND_BANDS_PER_THREAD = 4;
+// Use all threads from this many output pixels, or mask pixels, as signs can
+// stack hundreds of layers on a small area.
 static const size_t MIN_PARALLEL_BLEND_PIXELS = 64 * 1024;
+static const size_t MIN_PARALLEL_MASK_PIXELS = 256 * 1024;
 static const int EVENT_BLOCK_SHIFT = 6;
 static const int EVENT_BLOCK_SIZE = 1 << EVENT_BLOCK_SHIFT;
 // Cap decompressed WOFF2 SFNT retention to 8 MiB and 8x compressed size
@@ -107,6 +113,37 @@ static const size_t MAX_WOFF2_EXPANSION_RATIO = 8;
 
 static void releaseFontData(void *opaque) {
   free(opaque);
+}
+
+#if defined(LIBASS_HAS_MEMORY_FONTS_FIRST) && defined(LIBASS_HAS_ADD_FONT_REF)
+#define AKARISUB_LAZY_FONT_FILES 1
+#endif
+
+// Create `dir_path`. Its parent must exist.
+static bool makeFontDir(const char *dir_path, bool *created) {
+  *created = mkdir(dir_path, 0777) == 0;
+  return *created || errno == EEXIST;
+}
+
+// Write `dir_path`/font, leaving nothing behind on failure.
+static bool writeFontFile(const char *dir_path, const char *data, size_t size) {
+  bool created_dir;
+  if (!makeFontDir(dir_path, &created_dir))
+    return false;
+  std::string file_path = std::string(dir_path) + "/font";
+  FILE *f = fopen(file_path.c_str(), "wb");
+  bool write_ok = false;
+  if (f) {
+    size_t written = fwrite(data, 1, size, f);
+    bool closed = (fclose(f) == 0);
+    write_ok = (written == size) && closed;
+  }
+  if (!write_ok) {
+    remove(file_path.c_str());
+    if (created_dir)
+      rmdir(dir_path);
+  }
+  return write_ok;
 }
 
 // Accept only normalized absolute POSIX directory paths (no empty/relative
@@ -681,6 +718,7 @@ private:
     const BlendPart *parts;
     int partCount;
     ASS_Image *img;
+    int bandRows;
     std::atomic<int> nextBand;
     std::atomic<bool> rendered;
   };
@@ -689,7 +727,7 @@ private:
     BlendBatch *batch = static_cast<BlendBatch *>(ctx);
     // One thread that gets its scratch is enough, it renders all bands left
     if (batch->self->renderBlendBands(batch->parts, batch->partCount, batch->img,
-                                      batch->nextBand, static_cast<int>(index)))
+                                      batch->bandRows, batch->nextBand, static_cast<int>(index)))
       batch->rendered.store(true, std::memory_order_relaxed);
   }
 
@@ -735,6 +773,28 @@ private:
   const char *defaultFont;
   std::string fallbackFonts; // comma-separated list of fallback font families
   bool useFontconfigProvider;
+#ifdef AKARISUB_LAZY_FONT_FILES
+  // Fonts that Fontconfig has not been given yet. libass owns the data, and
+  // keeps it as long as the library.
+  struct FontFile {
+    std::string dir;
+    const char *data;
+    size_t size;
+  };
+  std::vector<FontFile> pending_font_files;
+  bool fontconfig_started = false;
+
+  // libass asks for the files when a glyph or name lookup needs Fontconfig.
+  static void writePendingFontFiles(void *opaque) {
+    AkariSub *self = static_cast<AkariSub *>(opaque);
+    self->fontconfig_started = true;
+    for (const FontFile &file : self->pending_font_files) {
+      if (!writeFontFile(file.dir.c_str(), file.data, file.size))
+        fprintf(stderr, "AkariSub: failed to write font file in %s\n", file.dir.c_str());
+    }
+    std::vector<FontFile>().swap(self->pending_font_files);
+  }
+#endif
 
   EventBlockSummary *event_blocks;
   int event_blocks_capacity;
@@ -992,6 +1052,9 @@ public:
     }
 
     ass_set_message_cb(ass_library, msg_callback, NULL);
+#ifdef AKARISUB_LAZY_FONT_FILES
+    ass_set_memory_fonts_first(ass_library, 1, writePendingFontFiles, this);
+#endif
 
     ass_renderer = ass_renderer_init(ass_library);
     if (!ass_renderer) {
@@ -1163,6 +1226,16 @@ public:
     }
     updateStaticWindow(now_ms, img);
     return img;
+  }
+
+  // Time in ms until which the last rendered frame stays the same: 0 if it is
+  // animated, 1e300 if nothing follows.
+  double staticUntil() const {
+    if (!static_valid)
+      return 0;
+    return static_until_ms == std::numeric_limits<long long>::max()
+               ? 1e300
+               : static_cast<double>(static_until_ms);
   }
 
   // ass_read_memory copies the buffer internally, so the caller's heap
@@ -1610,25 +1683,17 @@ public:
       free(raw_data);
 
     if (require_dir) {
-      bool created_dir = false;
-      if (mkdir(dir_path, 0777) == 0) {
-        created_dir = true;
-      } else if (errno != EEXIST) {
-        free(embedded_data);
-        return 0;
-      }
-      std::string file_path = std::string(dir_path) + "/font";
-      FILE *f = fopen(file_path.c_str(), "wb");
-      bool write_ok = false;
-      if (f) {
-        size_t written = fwrite(embedded_data, 1, embedded_size, f);
-        bool closed = (fclose(f) == 0);
-        write_ok = (written == embedded_size) && closed;
-      }
-      if (!write_ok) {
-        remove(file_path.c_str());
-        if (created_dir)
-          rmdir(dir_path);
+#ifdef AKARISUB_LAZY_FONT_FILES
+      if (!fontconfig_started) {
+        bool created_dir;
+        if (!makeFontDir(dir_path, &created_dir)) {
+          free(embedded_data);
+          return 0;
+        }
+        pending_font_files.push_back({dir_path, embedded_data, embedded_size});
+      } else
+#endif
+      if (!writeFontFile(dir_path, embedded_data, embedded_size)) {
         free(embedded_data);
         return 0;
       }
@@ -1851,7 +1916,8 @@ public:
   }
 
   RenderResult *blendImages(ASS_Image *img) {
-    if (!validateImageList(img)) {
+    size_t maskPixels = 0;
+    if (!validateImageList(img, &maskPixels)) {
       fprintf(stderr, "AkariSub: render output exceeds safety limit\n");
       return NULL;
     }
@@ -1976,18 +2042,24 @@ public:
 
     BlendPart parts[MAX_BLEND_STORAGES];
     int partCount = 0;
-    int bandCount = 0;
+    int rowCount = 0;
     for (int i = 0; i < jobCount; i++) {
       if (!prepareBlendPart(boxes[jobBoxes[i]], jobBoxes[i], &parts[partCount]))
         continue;
-      bandCount += (parts[partCount].height + BLEND_BAND_ROWS - 1) / BLEND_BAND_ROWS;
+      rowCount += parts[partCount].height;
       partCount++;
     }
 
     bool blended;
 #if AKARISUB_HAS_PTHREADS
-    if (blend_threads > 1 && blendPixels >= MIN_PARALLEL_BLEND_PIXELS) {
-      BlendBatch batch = {this, parts, partCount, img, {0}, {false}};
+    if (blend_threads > 1 && (blendPixels >= MIN_PARALLEL_BLEND_PIXELS ||
+                              maskPixels >= MIN_PARALLEL_MASK_PIXELS)) {
+      const int bandRows = MAX(MIN_BLEND_BAND_ROWS,
+          MIN(BLEND_BAND_ROWS, rowCount / (blend_threads * BLEND_BANDS_PER_THREAD)));
+      int bandCount = 0;
+      for (int i = 0; i < partCount; i++)
+        bandCount += (parts[i].height + bandRows - 1) / bandRows;
+      BlendBatch batch = {this, parts, partCount, img, bandRows, {0}, {false}};
       m_pool.dispatch(blendBatchJobEntry, &batch,
                       static_cast<unsigned>(MIN(bandCount, blend_threads)),
                       blend_threads);
@@ -1996,7 +2068,7 @@ public:
 #endif
     {
       std::atomic<int> nextBand(0);
-      blended = renderBlendBands(parts, partCount, img, nextBand, 0);
+      blended = renderBlendBands(parts, partCount, img, BLEND_BAND_ROWS, nextBand, 0);
     }
     if (!blended) {
       fprintf(stderr, "AkariSub: cannot allocate buffer for blending\n");
@@ -2012,24 +2084,6 @@ public:
     }
 
     return renderResult;
-  }
-
-  static inline int skipZeroMask(const unsigned char *bitmap_row, int x,
-                                 int render_w) {
-    while (x + 16 <= render_w &&
-           !wasm_v128_any_true(wasm_v128_load(bitmap_row + x))) {
-      x += 16;
-    }
-    if (x < render_w && bitmap_row[x] == 0) {
-      if (x + 4 <= render_w) {
-        uint32_t mask4;
-        memcpy(&mask4, bitmap_row + x, sizeof(mask4));
-        if (mask4 == 0)
-          return x + 4;
-      }
-      ++x;
-    }
-    return x;
   }
 
   bool prepareBlendPart(const BoundingBox &rect, int storageIndex, BlendPart *part) {
@@ -2072,31 +2126,151 @@ public:
   // Render bands of the parts until nextBand runs out. Threads call this at the
   // same time, each with its own scratchIndex.
   bool renderBlendBands(const BlendPart *parts, int partCount, ASS_Image *img,
-                        std::atomic<int> &nextBand, int scratchIndex) {
+                        int bandRows, std::atomic<int> &nextBand, int scratchIndex) {
     int maxWidth = 0;
     for (int i = 0; i < partCount; i++)
       maxWidth = MAX(maxWidth, parts[i].width);
-    float *buf = (float *)m_blendScratch[scratchIndex].takeZeroed(
-        static_cast<size_t>(maxWidth) * BLEND_BAND_ROWS * 4 * sizeof(float));
+    uint16_t *buf = (uint16_t *)m_blendScratch[scratchIndex].takeZeroed(
+        static_cast<size_t>(maxWidth) * bandRows * 4 * sizeof(uint16_t));
     if (buf == NULL)
       return false;
 
     for (int i = 0, first = 0, band = nextBand.fetch_add(1, std::memory_order_relaxed);
          i < partCount; i++) {
-      const int bands = (parts[i].height + BLEND_BAND_ROWS - 1) / BLEND_BAND_ROWS;
+      const int bands = (parts[i].height + bandRows - 1) / bandRows;
       for (; band < first + bands; band = nextBand.fetch_add(1, std::memory_order_relaxed))
-        renderBlendBand(parts[i], img, (band - first) * BLEND_BAND_ROWS, buf);
+        renderBlendBand(parts[i], img, (band - first) * bandRows, bandRows, buf);
       first += bands;
     }
     return true;
   }
 
+  // Blending uses premultiplied RGBA with 16 bits per channel, where BLEND_ONE
+  // stands for 1. That is 7 bits more than the output has, so rounding does not
+  // show even with hundreds of layers, and a vector holds two pixels.
+  static constexpr int BLEND_ONE = 32767;
+
+  static inline int toBlendUnit(int value) {
+    return (value << 7) + (value >> 1);
+  }
+
+  struct BlendColor {
+    v128_t rgba;      // as in the buffer, of two pixels
+    v128_t alpha;
+    bool opaque;
+
+    explicit BlendColor(uint32_t color) {
+      const int a = 255 - (color & 0xFF);
+      const int r = toBlendUnit(color >> 24), g = toBlendUnit((color >> 16) & 0xFF),
+                b = toBlendUnit((color >> 8) & 0xFF);
+      rgba = wasm_i16x8_make(r, g, b, BLEND_ONE, r, g, b, BLEND_ONE);
+      alpha = wasm_i16x8_splat(toBlendUnit(a));
+      opaque = a == 255;
+    }
+  };
+
+  // Two pixels; mask has the value of each in all of its four lanes.
+  static inline v128_t blendPixels2(v128_t dst, v128_t mask, const BlendColor &color) {
+    v128_t alpha = wasm_i16x8_add(wasm_i16x8_shl(mask, 7), wasm_u16x8_shr(mask, 1));
+    if (!color.opaque)
+      alpha = wasm_i16x8_q15mulr_sat(alpha, color.alpha);
+    // Subtracting leaves pixels with an empty mask exactly as they are
+    return wasm_i16x8_add_sat(wasm_i16x8_sub(dst, wasm_i16x8_q15mulr_sat(dst, alpha)),
+                              wasm_i16x8_q15mulr_sat(alpha, color.rgba));
+  }
+
+  static inline void blendMaskRow(uint16_t *dst, const unsigned char *mask, int width,
+                                  const BlendColor &color) {
+    int x = 0;
+    while (x + 4 <= width) {
+      uint32_t mask4;
+      memcpy(&mask4, mask + x, sizeof(mask4));
+      if (mask4 == 0) {
+        x += 4;
+        while (x + 16 <= width && !wasm_v128_any_true(wasm_v128_load(mask + x)))
+          x += 16;
+        continue;
+      }
+      uint16_t *px = dst + (static_cast<size_t>(x) << 2);
+      if (mask4 == 0xFFFFFFFF && color.opaque) {
+        wasm_v128_store(px, color.rgba);
+        wasm_v128_store(px + 8, color.rgba);
+      } else {
+        const v128_t m = wasm_i32x4_splat(static_cast<int>(mask4));
+        const v128_t zero = wasm_i8x16_const_splat(0);
+        const v128_t low = wasm_i8x16_shuffle(m, zero, 0, 16, 0, 16, 0, 16, 0, 16,
+                                              1, 16, 1, 16, 1, 16, 1, 16);
+        const v128_t high = wasm_i8x16_shuffle(m, zero, 2, 16, 2, 16, 2, 16, 2, 16,
+                                               3, 16, 3, 16, 3, 16, 3, 16);
+        wasm_v128_store(px, blendPixels2(wasm_v128_load(px), low, color));
+        wasm_v128_store(px + 8, blendPixels2(wasm_v128_load(px + 8), high, color));
+      }
+      x += 4;
+    }
+    for (; x < width; x++) {
+      if (mask[x] == 0)
+        continue;
+      uint16_t *px = dst + (static_cast<size_t>(x) << 2);
+      wasm_v128_store64_lane(
+          px, blendPixels2(wasm_v128_load64_zero(px), wasm_i16x8_splat(mask[x]), color), 0);
+    }
+  }
+
+  // One pixel with straight alpha and 8 bits per channel
+  static inline uint32_t finishBlendPixel(v128_t px) {
+    const int alpha = wasm_u16x8_extract_lane(px, 3);
+    // Keep every contribution that rounds to a visible alpha. A higher cutoff
+    // truncates the low-coverage edge of libass blur masks.
+    if (alpha * 255 * 2 < BLEND_ONE)
+      return 0;
+    const float scale = 255.0f / alpha;
+    v128_t v = wasm_f32x4_mul(wasm_f32x4_convert_i32x4(wasm_u32x4_extend_low_u16x8(px)),
+                              wasm_f32x4_make(scale, scale, scale, 255.0f / BLEND_ONE));
+    v = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_add(v, wasm_f32x4_const_splat(0.5f)));
+    v = wasm_i16x8_narrow_i32x4(v, v);
+    return static_cast<uint32_t>(wasm_i32x4_extract_lane(wasm_u8x16_narrow_i16x8(v, v), 0));
+  }
+
+  // Convert a row of the scratch for output, and set it back to zero.
+  static inline void finishBlendRow(unsigned int *out, uint16_t *buf, int width) {
+    const v128_t zero = wasm_i8x16_const_splat(0);
+    int x = 0;
+    for (; x + 4 <= width; x += 4) {
+      uint16_t *px = buf + (static_cast<size_t>(x) << 2);
+      const v128_t low = wasm_v128_load(px), high = wasm_v128_load(px + 8);
+      if (!wasm_v128_any_true(wasm_v128_or(low, high))) {
+        wasm_v128_store(out + x, zero);
+        continue;
+      }
+      if (wasm_u16x8_extract_lane(low, 3) >= BLEND_ONE - 2 &&
+          wasm_u16x8_extract_lane(low, 7) >= BLEND_ONE - 2 &&
+          wasm_u16x8_extract_lane(high, 3) >= BLEND_ONE - 2 &&
+          wasm_u16x8_extract_lane(high, 7) >= BLEND_ONE - 2) {
+        const v128_t scale = wasm_i16x8_const_splat(255);
+        wasm_v128_store(out + x, wasm_u8x16_narrow_i16x8(wasm_i16x8_q15mulr_sat(low, scale),
+                                                         wasm_i16x8_q15mulr_sat(high, scale)));
+      } else {
+        out[x] = finishBlendPixel(low);
+        out[x + 1] = finishBlendPixel(wasm_i64x2_shuffle(low, low, 1, 1));
+        out[x + 2] = finishBlendPixel(high);
+        out[x + 3] = finishBlendPixel(wasm_i64x2_shuffle(high, high, 1, 1));
+      }
+      wasm_v128_store(px, zero);
+      wasm_v128_store(px + 8, zero);
+    }
+    for (; x < width; x++) {
+      uint16_t *px = buf + (static_cast<size_t>(x) << 2);
+      out[x] = finishBlendPixel(wasm_v128_load64_zero(px));
+      memset(px, 0, 4 * sizeof(*px));
+    }
+  }
+
   // Blend the images of one band and write its rows of part.result. buf must be
   // zero, and is zero again afterwards.
-  void renderBlendBand(const BlendPart &part, ASS_Image *img, int first_row, float *buf) {
+  void renderBlendBand(const BlendPart &part, ASS_Image *img, int first_row, int max_rows, uint16_t *buf) {
     const BoundingBox &rect = *part.rect;
     const int width = part.width;
-    const int height = MIN(BLEND_BAND_ROWS, part.height - first_row);
+    const int height = MIN(max_rows, part.height - first_row);
     const int actual_min_x = part.x;
     const int actual_min_y = part.y + first_row;
     const int actual_max_x = actual_min_x + width - 1;
@@ -2109,12 +2283,6 @@ public:
       row_min_x[y] = width;
       row_max_x[y] = -1;
     }
-
-    // Hoisted LUT reused across consecutive large bitmaps with the same color.
-    float lut_rgba[256][4] __attribute__((aligned(16)));
-    float lut_inv_rgba[256][4] __attribute__((aligned(16)));
-    bool lut_valid = false;
-    uint32_t lut_color = 0;
 
     for (ASS_Image *cur = img; cur != NULL; cur = cur->next) {
       int curx_abs = cur->dst_x, cury_abs = cur->dst_y;
@@ -2162,102 +2330,14 @@ public:
           row_max_x[row] = span_end;
       }
 
-      unsigned char *bitmap = cur->bitmap;
-      // Of the image in all bands, so that the split does not choose the method
-      const int64_t area = static_cast<int64_t>(render_w) *
-          (MIN(img_bottom, part.y + part.height - 1) - MAX(cury_abs, part.y) + 1);
-
-      if (area >= 512) {
-        if (!lut_valid || lut_color != cur->color) {
-          float normalized_a = a * INV_255;
-          float r = ((cur->color >> 24) & 0xFF) * INV_255;
-          float g = ((cur->color >> 16) & 0xFF) * INV_255;
-          float b_val = ((cur->color >> 8) & 0xFF) * INV_255;
-          float a_factor = normalized_a * INV_255;
-
-          // The LUT is laid out as RGBA vectors so each pixel blends with one
-          // SIMD multiply-add over all four channels.
-          for (int i = 0; i < 256; ++i) {
-            float pix_alpha = i * a_factor;
-            float inv_pix_alpha = 1.0f - pix_alpha;
-            lut_rgba[i][0] = r * pix_alpha;
-            lut_rgba[i][1] = g * pix_alpha;
-            lut_rgba[i][2] = b_val * pix_alpha;
-            lut_rgba[i][3] = pix_alpha;
-            lut_inv_rgba[i][0] = inv_pix_alpha;
-            lut_inv_rgba[i][1] = inv_pix_alpha;
-            lut_inv_rgba[i][2] = inv_pix_alpha;
-            lut_inv_rgba[i][3] = inv_pix_alpha;
-          }
-          lut_color = cur->color;
-          lut_valid = true;
-        }
-
-        for (int y = 0; y < render_h; y++) {
-          size_t buf_line_start =
-              static_cast<size_t>(dst_y + y) * static_cast<size_t>(width) +
-              static_cast<size_t>(dst_x);
-          unsigned char *bitmap_row = bitmap + (src_y_off + y) * curs + src_x_off;
-
-          for (int x = 0; x < render_w;) {
-            unsigned char mask = bitmap_row[x];
-            if (mask == 0) {
-              x = skipZeroMask(bitmap_row, x, render_w);
-              continue; // Early exit for transparent pixels
-            }
-
-            size_t buf_idx = (buf_line_start + static_cast<size_t>(x)) << 2;
-
-            // buf = contrib + buf * (1 - pix_alpha), all four channels at once
-            v128_t contrib = wasm_v128_load(lut_rgba[mask]);
-            v128_t inv_alpha = wasm_v128_load(lut_inv_rgba[mask]);
-            v128_t cur_v = wasm_v128_load(buf + buf_idx);
-            wasm_v128_store(buf + buf_idx,
-                            wasm_f32x4_add(contrib, wasm_f32x4_mul(cur_v, inv_alpha)));
-            ++x;
-          }
-        }
-      } else {
-        float normalized_a = a * INV_255;
-        float r = ((cur->color >> 24) & 0xFF) * INV_255;
-        float g = ((cur->color >> 16) & 0xFF) * INV_255;
-        float b_val = ((cur->color >> 8) & 0xFF) * INV_255;
-        float a_factor = normalized_a * INV_255;
-        const v128_t v_color = wasm_f32x4_make(r, g, b_val, 1.0f);
-
-        for (int y = 0; y < render_h; y++) {
-          size_t buf_line_start =
-              static_cast<size_t>(dst_y + y) * static_cast<size_t>(width) +
-              static_cast<size_t>(dst_x);
-          unsigned char *bitmap_row = bitmap + (src_y_off + y) * curs + src_x_off;
-
-          for (int x = 0; x < render_w;) {
-            unsigned char mask = bitmap_row[x];
-            if (mask == 0) {
-              x = skipZeroMask(bitmap_row, x, render_w);
-              continue; // Early exit for transparent pixels
-            }
-
-            size_t buf_idx = (buf_line_start + static_cast<size_t>(x)) << 2;
-            float pix_alpha = static_cast<float>(mask) * a_factor;
-            v128_t contrib = wasm_f32x4_mul(v_color, wasm_f32x4_splat(pix_alpha));
-            v128_t inv_alpha = wasm_f32x4_splat(1.0f - pix_alpha);
-            v128_t cur_v = wasm_v128_load(buf + buf_idx);
-            wasm_v128_store(buf + buf_idx,
-                            wasm_f32x4_add(contrib, wasm_f32x4_mul(cur_v, inv_alpha)));
-            ++x;
-          }
-        }
+      const BlendColor color(cur->color);
+      for (int y = 0; y < render_h; y++) {
+        blendMaskRow(buf + ((static_cast<size_t>(dst_y + y) * static_cast<size_t>(width) +
+                             static_cast<size_t>(dst_x)) << 2),
+                     cur->bitmap + static_cast<size_t>(src_y_off + y) * curs + src_x_off,
+                     render_w, color);
       }
     }
-
-    // Preserve every contribution that rounds to a visible 8-bit alpha.
-    // A higher cutoff truncates the low-coverage edge of libass blur masks.
-    const float MIN_ALPHA_THRESHOLD = 0.5f / 255.0f;
-
-    const v128_t v_zero = wasm_f32x4_splat(0.0f);
-    const v128_t v_255 = wasm_f32x4_splat(255.0f);
-    const v128_t v_half = wasm_f32x4_splat(0.5f);
 
     for (int y = 0; y < height; ++y) {
       unsigned int *out_row = result + static_cast<size_t>(y) * static_cast<size_t>(width);
@@ -2272,34 +2352,9 @@ public:
         memset(out_row, 0, static_cast<size_t>(min_x) * sizeof(unsigned int));
       }
 
-      float *buf_row = buf + (static_cast<size_t>(y) * static_cast<size_t>(width) << 2);
-      for (int x = min_x; x <= max_x; ++x) {
-        float *px = buf_row + (static_cast<size_t>(x) << 2);
-        float alpha = px[3];
-
-        if (alpha >= MIN_ALPHA_THRESHOLD) {
-          // un-multiply RGB (alpha lane scales by 1), scale to 0-255 with
-          // rounding, then narrow the four lanes to RGBA bytes. The final
-          // saturating narrows clamp to u8.
-          float inv_alpha = 1.0f / alpha;
-          v128_t v = wasm_f32x4_mul(
-              wasm_v128_load(px),
-              wasm_f32x4_make(inv_alpha, inv_alpha, inv_alpha, 1.0f));
-          v = wasm_f32x4_add(wasm_f32x4_mul(v, v_255), v_half);
-          v128_t u = wasm_i32x4_trunc_sat_f32x4(v);
-          v128_t n16 = wasm_i16x8_narrow_i32x4(u, u);
-          v128_t n8 = wasm_u8x16_narrow_i16x8(n16, n16);
-          out_row[x] = (unsigned int)wasm_i32x4_extract_lane(n8, 0);
-          // Clear touched float scratch back to zero so the retained buffer
-          // starts pre-zeroed on the next frame without a full-plane memset.
-          wasm_v128_store(px, v_zero);
-        } else {
-          out_row[x] = 0;
-          if (alpha != 0.0f) {
-            wasm_v128_store(px, v_zero);
-          }
-        }
-      }
+      finishBlendRow(out_row + min_x,
+                     buf + ((static_cast<size_t>(y) * static_cast<size_t>(width) + min_x) << 2),
+                     max_x - min_x + 1);
 
       int tail = width - 1 - max_x;
       if (tail > 0) {
@@ -2536,9 +2591,13 @@ EMSCRIPTEN_KEEPALIVE int akarisub_get_blend_threads(AkariSub *instance) {
   return instance ? instance->getBlendThreads() : 1;
 }
 
-EMSCRIPTEN_KEEPALIVE void akarisub_create_track_mem(AkariSub *instance, const char *content) {
+EMSCRIPTEN_KEEPALIVE void akarisub_create_track_mem(AkariSub *instance, const char *content, int size) {
   if (instance)
-    instance->createTrackMem(content, content ? strlen(content) : 0);
+    instance->createTrackMem(content, size > 0 ? size : content ? strlen(content) : 0);
+}
+
+EMSCRIPTEN_KEEPALIVE double akarisub_get_static_until(AkariSub *instance) {
+  return instance ? instance->staticUntil() : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE void akarisub_remove_track(AkariSub *instance) {
