@@ -434,8 +434,8 @@ interface AkariSubApi {
 let akariSubApi: AkariSubApi | null = null
 
 const MAX_POOLED_IMAGES = 128
-const RENDER_COLLECT_MAX_IMAGES = Math.max(MAX_POOLED_IMAGES, 4096)
-const PREWARM_MAX_IMAGES = RENDER_COLLECT_MAX_IMAGES
+// MAX_RENDER_IMAGES in AkariSub.cpp: a frame has at most this many, so none are cut off
+const RENDER_COLLECT_MAX_IMAGES = 65536
 const FULL_WARMUP_CAP_SECONDS = 30
 const FULL_WARMUP_STEP_SECONDS = 1
 const FULL_WARMUP_YIELD_EVERY = 24
@@ -587,7 +587,7 @@ const prewarmRenderer = (time: number, generation: number = trackLifecycle.gener
 
   const api = requireApi()
   const handle = requireHandle()
-  ensureRenderCollectBuffer(PREWARM_MAX_IMAGES)
+  ensureRenderCollectBuffer(MAX_POOLED_IMAGES)
 
   api.renderRawCollect(handle, time, 0, rrcBufPtr, RRC_HEADER_INTS)
 
@@ -2127,7 +2127,9 @@ const render = (
 
   const useRawAssImagePath = prepareId == null && !!rawAssGpuRenderer && offscreenRender === true
   const imageStride = useRawAssImagePath ? RAW_RRC_IMG_STRIDE : RRC_IMG_STRIDE
-  ensureRenderCollectBuffer(RENDER_COLLECT_MAX_IMAGES, imageStride)
+  // Blended frames only have a few large planes
+  const maxImages = useRawAssImagePath || blendMode !== 'wasm' ? RENDER_COLLECT_MAX_IMAGES : MAX_POOLED_IMAGES
+  ensureRenderCollectBuffer(maxImages, imageStride)
   // The atlas is the default raw path; the per-image upload stays as the
   // fallback for builds without the export and for frames that do not pack.
   const atlasOutPtr =
@@ -3146,7 +3148,9 @@ self.init = async (data: Record<string, any>): Promise<void> => {
     })
     requireApi().setLogLevel?.(akariSubHandle, debug ? 3 : 1)
     if (wasmThreads) {
-      requireApi().setBlendThreads?.(akariSubHandle, 4)
+      // Matches PTHREAD_POOL_SIZE in the Makefile: leave a core to the page
+      const cores = navigator.hardwareConcurrency || 4
+      requireApi().setBlendThreads?.(akariSubHandle, Math.max(2, Math.min(8, cores - 1)))
     }
 
     // Configure fallback list before any fonts are admitted (while Fontconfig is
@@ -3292,7 +3296,7 @@ self.init = async (data: Record<string, any>): Promise<void> => {
     }
 
     initPool()
-    ensureRenderCollectBuffer(PREWARM_MAX_IMAGES)
+    ensureRenderCollectBuffer(MAX_POOLED_IMAGES)
 
     try {
       prewarmRenderer(getCurrentTime())

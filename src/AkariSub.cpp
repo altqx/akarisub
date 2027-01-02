@@ -84,15 +84,20 @@ void msg_callback(int level, const char *fmt, va_list va, void *data) {
 }
 
 const float INV_255 = 1.0f / 255.0f;
-static const size_t MAX_RENDER_IMAGES = 8192;
-static const size_t MAX_RENDER_PIXELS = 32 * 1024 * 1024;
+static const size_t MAX_RENDER_IMAGES = 65536;
+// Total mask pixels libass may hand over for one frame. Overlapping signs add
+// up quickly: real typesetting exceeds 45 MiPx at 4K, and the masks exist
+// already, so this only guards the arithmetic behind it against absurd frames.
+static const size_t MAX_RENDER_PIXELS = 1024 * 1024 * 1024;
+// Blended output pixels of one frame, each part is at most the canvas.
+static const size_t MAX_BLEND_PIXELS = 64 * 1024 * 1024;
 static const size_t MAX_RENDER_BUFFER_BYTES = 256 * 1024 * 1024;
-// A blend part needs RGBA float scratch (16 bytes/pixel) plus 4 bytes of output.
 static const size_t MAX_BLEND_PART_PIXELS =
-    MAX_RENDER_BUFFER_BYTES / (4 * sizeof(float) + sizeof(unsigned int));
-static const size_t MAX_RETAINED_BLEND_SCRATCH_BYTES = 64 * 1024 * 1024;
-static const size_t MAX_RETAINED_BLEND_SCRATCH_BYTES_CEILING = 140 * 1024 * 1024;
-static const int OVERSIZED_SCRATCH_IDLE_FRAMES = 60;
+    MAX_RENDER_BUFFER_BYTES / sizeof(unsigned int);
+// Blending works on bands of this many rows. The float scratch of a band stays
+// in the CPU cache, and threads share the bands of all parts.
+static const int BLEND_BAND_ROWS = 32;
+static const size_t MIN_PARALLEL_BLEND_PIXELS = 64 * 1024;
 static const int EVENT_BLOCK_SHIFT = 6;
 static const int EVENT_BLOCK_SIZE = 1 << EVENT_BLOCK_SHIFT;
 // Cap decompressed WOFF2 SFNT retention to 8 MiB and 8x compressed size
@@ -438,8 +443,9 @@ static std::string getPrimaryFallbackFamily(const std::string &fonts) {
 #if AKARISUB_HAS_PTHREADS
 class PersistentPool {
 public:
-  // Up to 3 persistent workers + caller thread = 4 total threads (fits PTHREAD_POOL_SIZE=4).
-  static constexpr int MAX_WORKERS = 3;
+  // Up to 7 persistent workers + caller thread = 8 total threads. The worker
+  // sizes the pthread pool for the number of threads it asks for.
+  static constexpr int MAX_WORKERS = 7;
   typedef void (*TaskFn)(void *ctx, unsigned index);
 
 private:
@@ -654,27 +660,37 @@ class AkariSub {
 private:
   ReusableBuffer m_buffer;
   ReusableBuffer m_blendScratch[MAX_BLEND_STORAGES];
-  ReusableBuffer m_blendRowBounds[MAX_BLEND_STORAGES];
   RenderBlendStorage m_blendParts[MAX_BLEND_STORAGES];
   bool drop_animations;
   bool adaptive_blend_layouts;
   int blend_threads;
+
+  // One region of the blended output, its bands can be rendered in any order.
+  struct BlendPart {
+    const BoundingBox *rect;
+    int x, y, width, height;
+    unsigned int *result;
+    int storageIndex;
+  };
+
 #if AKARISUB_HAS_PTHREADS
   PersistentPool m_pool;
 
   struct BlendBatch {
     AkariSub *self;
-    const BoundingBox *boxes;
-    const int *jobBoxes;
+    const BlendPart *parts;
+    int partCount;
     ASS_Image *img;
-    RenderResult **parts;
+    std::atomic<int> nextBand;
+    std::atomic<bool> rendered;
   };
 
   static void blendBatchJobEntry(void *ctx, unsigned index) {
     BlendBatch *batch = static_cast<BlendBatch *>(ctx);
-    int boxIdx = batch->jobBoxes[index];
-    batch->parts[index] = batch->self->renderBlendPart(
-        batch->boxes[boxIdx], batch->img, boxIdx, boxIdx);
+    // One thread that gets its scratch is enough, it renders all bands left
+    if (batch->self->renderBlendBands(batch->parts, batch->partCount, batch->img,
+                                      batch->nextBand, static_cast<int>(index)))
+      batch->rendered.store(true, std::memory_order_relaxed);
   }
 
 #ifdef LIBASS_HAS_FRAME_DISPATCH
@@ -699,6 +715,9 @@ private:
       return;
     if (blend_threads > 1) {
       ass_set_frame_dispatch(ass_renderer, frameDispatchCallback, this);
+#ifdef LIBASS_HAS_FRAME_THREADS
+      ass_set_frame_threads(ass_renderer, blend_threads);
+#endif
     } else {
       ass_set_frame_dispatch(ass_renderer, NULL, NULL);
     }
@@ -734,7 +753,6 @@ private:
   bool last_images_valid;
   bool last_render_from_static_cache;
   long long prune_delay_ms;
-  int oversized_scratch_idle_frames;
 #ifdef LIBASS_HAS_FRAME_ATLAS
   const ASS_Atlas *last_atlas;
   ASS_Image *last_atlas_img;
@@ -742,24 +760,6 @@ private:
   int last_atlas_max_pages;
   bool last_atlas_valid;
 #endif
-
-  size_t retainedBlendScratchCap() const {
-    size_t cap = MAX_RETAINED_BLEND_SCRATCH_BYTES;
-    if (canvas_w > 0 && canvas_h > 0) {
-      const size_t w = static_cast<size_t>(canvas_w);
-      const size_t h = static_cast<size_t>(canvas_h);
-      const size_t maxPixels =
-          MAX_RETAINED_BLEND_SCRATCH_BYTES_CEILING / (4 * sizeof(float));
-      if (w <= maxPixels / h) {
-        const size_t canvasBytes = w * h * 4 * sizeof(float);
-        if (canvasBytes > cap)
-          cap = canvasBytes;
-      } else {
-        cap = MAX_RETAINED_BLEND_SCRATCH_BYTES_CEILING;
-      }
-    }
-    return MIN(cap, MAX_RETAINED_BLEND_SCRATCH_BYTES_CEILING);
-  }
 
   void rebuildEventBlock(int b) {
     const int start_i = b << EVENT_BLOCK_SHIFT;
@@ -877,37 +877,6 @@ private:
     }
   }
 
-  void releaseOversizedBlendScratch() {
-    for (int i = 0; i < MAX_BLEND_STORAGES; i++) {
-      if (m_blendScratch[i].size > MAX_RETAINED_BLEND_SCRATCH_BYTES)
-        m_blendScratch[i].clear();
-    }
-    oversized_scratch_idle_frames = 0;
-  }
-
-  void noteBlendScratchUsage(size_t maxPartScratchBytes) {
-    const size_t primaryRetainedCap = retainedBlendScratchCap();
-    if (m_blendScratch[0].size > primaryRetainedCap) {
-      m_blendScratch[0].clear();
-      oversized_scratch_idle_frames = 0;
-    } else if (m_blendScratch[0].size > MAX_RETAINED_BLEND_SCRATCH_BYTES) {
-      if (maxPartScratchBytes > MAX_RETAINED_BLEND_SCRATCH_BYTES) {
-        oversized_scratch_idle_frames = 0;
-      } else if (++oversized_scratch_idle_frames >=
-                 OVERSIZED_SCRATCH_IDLE_FRAMES) {
-        m_blendScratch[0].clear();
-        oversized_scratch_idle_frames = 0;
-      }
-    } else {
-      oversized_scratch_idle_frames = 0;
-    }
-    for (int i = 1; i < MAX_BLEND_STORAGES; i++) {
-      if (blend_threads <= 1 ||
-          m_blendScratch[i].size > MAX_RETAINED_BLEND_SCRATCH_BYTES)
-        m_blendScratch[i].clear();
-    }
-  }
-
   void updateStaticWindow(long long now_ms, ASS_Image *img) {
     static_valid = false;
     last_images = img;
@@ -1008,7 +977,6 @@ public:
     last_images_valid = false;
     last_render_from_static_cache = false;
     prune_delay_ms = -1;
-    oversized_scratch_idle_frames = 0;
 #ifdef LIBASS_HAS_FRAME_ATLAS
     last_atlas = NULL;
     last_atlas_img = NULL;
@@ -1125,7 +1093,6 @@ public:
     if (blend_threads <= 1) {
       for (int i = 1; i < MAX_BLEND_STORAGES; i++) {
         m_blendScratch[i].clear();
-        m_blendRowBounds[i].clear();
       }
     }
     syncFrameDispatch();
@@ -1220,7 +1187,6 @@ public:
 
   void removeTrack() {
     invalidateAllTrackCaches();
-    releaseOversizedBlendScratch();
     prune_delay_ms = -1;
     trackColorSpace = YCBCR_DEFAULT;
     changed = 0;
@@ -1237,11 +1203,6 @@ public:
     ass_set_frame_size(ass_renderer, canvas_w, canvas_h);
     this->canvas_h = canvas_h;
     this->canvas_w = canvas_w;
-    const size_t primaryCap = retainedBlendScratchCap();
-    if (m_blendScratch[0].size > primaryCap) {
-      m_blendScratch[0].clear();
-      oversized_scratch_idle_frames = 0;
-    }
   }
   // Shared admission check for every compositor path: bounded image count and
   // total pixels, with overflow-safe arithmetic.
@@ -1436,6 +1397,11 @@ public:
     if (debug)
       time = emscripten_get_now();
 
+    // Too many pixels for one RGBA buffer per image: blend them together, which
+    // only needs memory for the canvas.
+    size_t bufferSize;
+    if (!getBufferSize(imgs, &bufferSize))
+      return blendImages(imgs);
     return processImages(imgs);
   }
 
@@ -1525,7 +1491,6 @@ public:
     m_buffer.clear();
     for (int i = 0; i < MAX_BLEND_STORAGES; i++) {
       m_blendScratch[i].clear();
-      m_blendRowBounds[i].clear();
       m_blendParts[i].buf.clear();
     }
     free(event_blocks);
@@ -1746,7 +1711,6 @@ public:
     if (!track)
       return;
     invalidateAllTrackCaches();
-    releaseOversizedBlendScratch();
     ass_flush_events(track);
     scanned_events = 0;
   }
@@ -1881,10 +1845,12 @@ public:
     count = 0;
 
     ASS_Image *img = renderFrame(tm, &changed, force);
-    if (img == NULL || (changed == 0 && !force)) {
-      noteBlendScratchUsage(0);
+    if (img == NULL || (changed == 0 && !force))
       return NULL;
-    }
+    return blendImages(img);
+  }
+
+  RenderResult *blendImages(ASS_Image *img) {
     if (!validateImageList(img)) {
       fprintf(stderr, "AkariSub: render output exceeds safety limit\n");
       return NULL;
@@ -1991,7 +1957,6 @@ public:
     int jobBoxes[MAX_BLEND_STORAGES];
     int jobCount = 0;
     size_t blendPixels = 0;
-    size_t maxPartScratchBytes = 0;
     for (int box = 0; box < MAX_BLEND_STORAGES; box++) {
       if (boxes[box].empty())
         continue;
@@ -2000,57 +1965,51 @@ public:
       if (w > 0 && h > 0) {
         const size_t partPixels = static_cast<size_t>(w) * static_cast<size_t>(h);
         if (partPixels > MAX_BLEND_PART_PIXELS ||
-            blendPixels > MAX_RENDER_PIXELS - partPixels) {
+            blendPixels > MAX_BLEND_PIXELS - partPixels) {
           fprintf(stderr, "AkariSub: blend output exceeds safety limit\n");
           return NULL;
         }
         blendPixels += partPixels;
-        const size_t partScratchBytes = partPixels * 4 * sizeof(float);
-        if (partScratchBytes > maxPartScratchBytes)
-          maxPartScratchBytes = partScratchBytes;
       }
       jobBoxes[jobCount++] = box;
     }
 
-    RenderResult *parts[MAX_BLEND_STORAGES];
-    for (int i = 0; i < jobCount; i++)
-      parts[i] = NULL;
+    BlendPart parts[MAX_BLEND_STORAGES];
+    int partCount = 0;
+    int bandCount = 0;
+    for (int i = 0; i < jobCount; i++) {
+      if (!prepareBlendPart(boxes[jobBoxes[i]], jobBoxes[i], &parts[partCount]))
+        continue;
+      bandCount += (parts[partCount].height + BLEND_BAND_ROWS - 1) / BLEND_BAND_ROWS;
+      partCount++;
+    }
 
+    bool blended;
 #if AKARISUB_HAS_PTHREADS
-    if (blend_threads > 1 && jobCount > 1) {
-      BlendBatch batch = {this, boxes, jobBoxes, img, parts};
-      m_pool.dispatch(blendBatchJobEntry, &batch, static_cast<unsigned>(jobCount),
+    if (blend_threads > 1 && blendPixels >= MIN_PARALLEL_BLEND_PIXELS) {
+      BlendBatch batch = {this, parts, partCount, img, {0}, {false}};
+      m_pool.dispatch(blendBatchJobEntry, &batch,
+                      static_cast<unsigned>(MIN(bandCount, blend_threads)),
                       blend_threads);
+      blended = batch.rendered.load(std::memory_order_relaxed);
     } else
 #endif
     {
-      // Single-threaded path: reuse m_blendScratch[0] across all parts to
-      // avoid retaining up to 16 separate scratch planes.
-      for (int i = 0; i < jobCount; i++)
-        parts[i] = renderBlendPart(boxes[jobBoxes[i]], img, jobBoxes[i], 0);
+      std::atomic<int> nextBand(0);
+      blended = renderBlendBands(parts, partCount, img, nextBand, 0);
+    }
+    if (!blended) {
+      fprintf(stderr, "AkariSub: cannot allocate buffer for blending\n");
+      return NULL;
     }
 
     RenderResult *renderResult = NULL;
-    RenderResult *renderTail = NULL;
-    for (int i = 0; i < jobCount; i++) {
-      RenderResult *part = parts[i];
-      if (part == NULL)
-        continue;
-      part->next = NULL;
-      if (renderTail) {
-        renderTail->next = part;
-      } else {
-        renderResult = part;
-      }
-      renderTail = part;
+    for (int i = partCount - 1; i >= 0; i--) {
+      RenderResult *part = &m_blendParts[parts[i].storageIndex].next;
+      part->next = renderResult;
+      renderResult = part;
       ++count;
     }
-
-    // Retain the primary scratch buffer up to one full-canvas float plane
-    // (capped at 140 MiB) during active 4K full-screen playback, releasing it
-    // after OVERSIZED_SCRATCH_IDLE_FRAMES consecutive smaller/empty frames
-    // while keeping secondary multi-thread scratch slots bounded at 64 MiB.
-    noteBlendScratchUsage(maxPartScratchBytes);
 
     return renderResult;
   }
@@ -2073,59 +2032,79 @@ public:
     return x;
   }
 
-  RenderResult *renderBlendPart(const BoundingBox &rect, ASS_Image *img,
-                                int storageIndex, int scratchIndex) {
-    int actual_min_x = MAX(rect.min_x, 0);
-    int actual_min_y = MAX(rect.min_y, 0);
-    int actual_max_x = MIN(rect.max_x, canvas_w - 1);
-    int actual_max_y = MIN(rect.max_y, canvas_h - 1);
-
-    int width = actual_max_x - actual_min_x + 1;
-    int height = actual_max_y - actual_min_y + 1;
-
+  bool prepareBlendPart(const BoundingBox &rect, int storageIndex, BlendPart *part) {
+    const int min_x = MAX(rect.min_x, 0);
+    const int min_y = MAX(rect.min_y, 0);
+    const int width = MIN(rect.max_x, canvas_w - 1) - min_x + 1;
+    const int height = MIN(rect.max_y, canvas_h - 1) - min_y + 1;
     if (width <= 0 || height <= 0)
-      return NULL;
+      return false;
 
     const size_t part_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
     if (part_pixels > MAX_BLEND_PART_PIXELS)
-      return NULL;
+      return false;
     RenderBlendStorage *storage =
         storageIndex >= 0 && storageIndex < MAX_BLEND_STORAGES
             ? &m_blendParts[storageIndex]
             : NULL;
     if (storage == NULL || storage->taken) {
       printf("AkariSub: cannot get a buffer for rendering part!\n");
-      return NULL;
+      return false;
     }
 
-    const size_t needed = sizeof(unsigned int) * part_pixels;
-    unsigned int *result = (unsigned int *)storage->buf.take(needed);
+    unsigned int *result = (unsigned int *)storage->buf.take(sizeof(unsigned int) * part_pixels);
     if (result == NULL) {
       printf("AkariSub: cannot make a buffer for rendering part!\n");
-      return NULL;
-    }
-
-    int *row_bounds = (int *)m_blendRowBounds[storageIndex].take(
-        static_cast<size_t>(height) * 2 * sizeof(int));
-    if (row_bounds == NULL) {
-      fprintf(stderr, "AkariSub: cannot allocate row bounds for blending\n");
-      return NULL;
-    }
-
-    const size_t buffer_size = part_pixels * 4 * sizeof(float);
-    ReusableBuffer &scratch =
-        scratchIndex >= 0 && scratchIndex < MAX_BLEND_STORAGES
-            ? m_blendScratch[scratchIndex]
-            : m_buffer;
-    float *buf = (float *)scratch.takeZeroed(buffer_size);
-    if (buf == NULL) {
-      fprintf(stderr, "AkariSub: cannot allocate buffer for blending\n");
-      return NULL;
+      return false;
     }
     storage->taken = true;
+    storage->next.x = min_x;
+    storage->next.y = min_y;
+    storage->next.w = width;
+    storage->next.h = height;
+    storage->next.image = (size_t)result;
+    storage->next.next = NULL;
 
-    int *row_min_x = row_bounds;
-    int *row_max_x = row_bounds + height;
+    *part = {&rect, min_x, min_y, width, height, result, storageIndex};
+    return true;
+  }
+
+  // Render bands of the parts until nextBand runs out. Threads call this at the
+  // same time, each with its own scratchIndex.
+  bool renderBlendBands(const BlendPart *parts, int partCount, ASS_Image *img,
+                        std::atomic<int> &nextBand, int scratchIndex) {
+    int maxWidth = 0;
+    for (int i = 0; i < partCount; i++)
+      maxWidth = MAX(maxWidth, parts[i].width);
+    float *buf = (float *)m_blendScratch[scratchIndex].takeZeroed(
+        static_cast<size_t>(maxWidth) * BLEND_BAND_ROWS * 4 * sizeof(float));
+    if (buf == NULL)
+      return false;
+
+    for (int i = 0, first = 0, band = nextBand.fetch_add(1, std::memory_order_relaxed);
+         i < partCount; i++) {
+      const int bands = (parts[i].height + BLEND_BAND_ROWS - 1) / BLEND_BAND_ROWS;
+      for (; band < first + bands; band = nextBand.fetch_add(1, std::memory_order_relaxed))
+        renderBlendBand(parts[i], img, (band - first) * BLEND_BAND_ROWS, buf);
+      first += bands;
+    }
+    return true;
+  }
+
+  // Blend the images of one band and write its rows of part.result. buf must be
+  // zero, and is zero again afterwards.
+  void renderBlendBand(const BlendPart &part, ASS_Image *img, int first_row, float *buf) {
+    const BoundingBox &rect = *part.rect;
+    const int width = part.width;
+    const int height = MIN(BLEND_BAND_ROWS, part.height - first_row);
+    const int actual_min_x = part.x;
+    const int actual_min_y = part.y + first_row;
+    const int actual_max_x = actual_min_x + width - 1;
+    const int actual_max_y = actual_min_y + height - 1;
+    unsigned int *result = part.result + static_cast<size_t>(first_row) * static_cast<size_t>(width);
+
+    int row_min_x[BLEND_BAND_ROWS];
+    int row_max_x[BLEND_BAND_ROWS];
     for (int y = 0; y < height; ++y) {
       row_min_x[y] = width;
       row_max_x[y] = -1;
@@ -2184,7 +2163,9 @@ public:
       }
 
       unsigned char *bitmap = cur->bitmap;
-      const int64_t area = static_cast<int64_t>(render_w) * static_cast<int64_t>(render_h);
+      // Of the image in all bands, so that the split does not choose the method
+      const int64_t area = static_cast<int64_t>(render_w) *
+          (MIN(img_bottom, part.y + part.height - 1) - MAX(cury_abs, part.y) + 1);
 
       if (area >= 512) {
         if (!lut_valid || lut_color != cur->color) {
@@ -2326,14 +2307,6 @@ public:
       }
     }
 
-    storage->next.x = actual_min_x;
-    storage->next.y = actual_min_y;
-    storage->next.w = width;
-    storage->next.h = height;
-    storage->next.image = (size_t)result;
-    storage->next.next = NULL;
-
-    return &storage->next;
   }
 
   void styleOverride(ASS_Style style) {

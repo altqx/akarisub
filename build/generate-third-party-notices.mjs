@@ -79,6 +79,14 @@ const runtimeComponents = [
     version: readMiseToolVersion('emsdk'),
     licenseFile: 'third_party/emscripten/LICENSE',
     normalizedLicenseSha256: '55009efbae65cad4741da6d66d859a4ad471db7b513d4e8451272b0b49e87e20'
+  },
+  {
+    name: 'mimalloc',
+    source: 'emscripten/system/lib/mimalloc',
+    license: 'MIT',
+    use: 'Memory allocator of the pthread WebAssembly worker, linked from the Emscripten system libraries.',
+    version: `Emscripten ${readMiseToolVersion('emsdk')}`,
+    licenseFile: 'third_party/mimalloc/LICENSE'
   }
 ]
 
